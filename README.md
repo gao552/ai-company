@@ -1,8 +1,8 @@
 # AI Company — Stage 1
 
-第一阶段“公司内核”的 Rust 实现。当前完成 T01 工程骨架与 T02 领域层；T03 的数据库迁移尚未加入。
+第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。当前完成 T01 工程骨架与 T02 领域层；T03 的数据库迁移尚未加入。
 
-设计依据在同工作区的 `../ai-company-framework/ai_company_framework_v0.2.md`。
+设计依据见 [第一阶段设计文档](docs/ai_company_framework_v0.2.md)。
 
 ## 当前已实现
 

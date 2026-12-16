@@ -1,4 +1,4 @@
-//! 全局身份类型。
+//! 领域身份类型。
 //!
 //! 每个实体使用独立的 ID newtype，避免把不同实体的 UUID 混用。
 
@@ -52,15 +52,15 @@ macro_rules! define_id {
 }
 
 define_id!(
-    /// 真实人类管理主体的全局身份。
+    /// 人类所有者身份。
     HumanId
 );
 define_id!(
-    /// 公司边界。
+    /// 公司自身的标识。
     CompanyId
 );
 define_id!(
-    /// 员工的全局身份，不隶属于某家公司。
+    /// 员工的稳定身份，重新入职时保留。
     AgentId
 );
 define_id!(

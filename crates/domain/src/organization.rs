@@ -31,7 +31,6 @@ pub struct Company {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Department {
     pub id: DepartmentId,
-    pub company_id: CompanyId,
     pub parent_id: Option<DepartmentId>,
     pub name: String,
     pub description: String,
@@ -54,7 +53,6 @@ impl Department {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position {
     pub id: PositionId,
-    pub company_id: CompanyId,
     pub title: String,
     pub responsibilities: Vec<String>,
     pub status: EntityStatus,
@@ -111,7 +109,6 @@ pub struct Employment(EmploymentSnapshot);
 pub struct EmploymentSnapshot {
     pub id: EmploymentId,
     pub agent_id: AgentId,
-    pub company_id: CompanyId,
     pub department_id: DepartmentId,
     pub position_id: PositionId,
     pub manager_employment_id: Option<EmploymentId>,
@@ -126,7 +123,6 @@ pub struct EmploymentSnapshot {
 impl Employment {
     pub fn new(
         agent_id: AgentId,
-        company_id: CompanyId,
         department_id: DepartmentId,
         position_id: PositionId,
         manager_employment_id: Option<EmploymentId>,
@@ -135,7 +131,6 @@ impl Employment {
         Self::restore(EmploymentSnapshot {
             id: EmploymentId::generate(),
             agent_id,
-            company_id,
             department_id,
             position_id,
             manager_employment_id,
@@ -161,7 +156,7 @@ impl Employment {
 
     /// 校验仅依赖单条任职即可判断的不变量。
     ///
-    /// 跨任职、跨部门、跨公司的约束（汇报环、负责人有效性、唯一根负责人等）
+    /// 跨任职和跨部门的约束（汇报环、负责人有效性、唯一根负责人等）
     /// 由服务层在事务中校验。
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.0.version <= 0 {
@@ -263,7 +258,6 @@ mod tests {
     fn active_employment() -> Employment {
         Employment::new(
             AgentId::generate(),
-            CompanyId::generate(),
             DepartmentId::generate(),
             PositionId::generate(),
             None,
@@ -276,7 +270,6 @@ mod tests {
     fn department_cannot_be_its_own_parent() {
         let mut department = Department {
             id: DepartmentId::generate(),
-            company_id: CompanyId::generate(),
             parent_id: None,
             name: "Engineering".into(),
             description: String::new(),
@@ -305,7 +298,6 @@ mod tests {
         assert_eq!(restored.snapshot(), &saved);
         let new = Employment::new(
             saved.agent_id,
-            CompanyId::generate(),
             DepartmentId::generate(),
             PositionId::generate(),
             None,
