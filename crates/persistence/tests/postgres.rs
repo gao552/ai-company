@@ -1,3 +1,6 @@
+#[path = "postgres/organization.rs"]
+mod organization;
+
 use ai_company_application::ports::{
     Actor, AuditEntry, OrganizationStore, OrganizationTransaction, StoreError,
 };

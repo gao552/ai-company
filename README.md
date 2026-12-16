@@ -1,6 +1,6 @@
 # AI Company — Stage 1
 
-第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。当前完成 T01 工程骨架与 T02 领域层；T03 的数据库迁移尚未加入。
+第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。已完成 T01 工程骨架、T02 领域层、T03 数据库迁移与仓储和 T04 组织管理服务。
 
 设计依据见 [第一阶段设计文档](docs/ai_company_framework_v0.2.md)。
 
@@ -11,7 +11,7 @@
   - 环境变量配置（支持 `.env`）
   - Tracing 日志
   - PostgreSQL 连接池（SQLx）
-  - 启动时可选执行迁移（目前没有业务迁移，SQLx 仍会检查或创建 `_sqlx_migrations` 表）
+  - 启动时可选执行迁移，详见[迁移说明](migrations/README.md)
   - `GET /health`，返回数据库连通状态
   - Ctrl+C 优雅退出
 - T02：
@@ -20,6 +20,15 @@
   - 状态：`EntityStatus`、`EmploymentStatus`
   - 领域错误与任职状态转换：`Active ↔ Suspended`，`Active/Suspended → Ended`，`Ended` 不可恢复
   - 纯领域单元测试
+- T03
+  - SQLx 迁移创建 9 张业务表及对应约束、索引和审计保护触发器
+  - 公司、部门、岗位、员工、任职的新增、按 ID 查询和版本化更新，公司按单例读取
+  - 组织事务、公司行锁和审计追加，支持提交和回滚
+- T04
+  - 人类所有者初始化公司和唯一根部门，查询公司资料
+  - 创建、修改、移动、查询及归档部门，查询当前部门树
+  - 创建、修改、查询及归档公司级岗位，维护职责列表
+  - 每次成功变更与审计在同一事务中提交
 - 应用端口：`HealthProbe`
 - API 路由及 `HealthProbe` 成功/失败关系测试
 
@@ -63,6 +72,14 @@
 
    正常返回 `{"status":"ok","database":"up"}`。启动时数据库连接或迁移失败会导致进程退出，HTTP 端口不会监听。启动后若探测失败，接口返回 HTTP 503 和 `{"status":"degraded","database":"down"}`。
 
+## 组织管理服务
+
+[OrganizationService](crates/application/src/organization/mod.rs) 是 Rust 应用层入口。调用方从可信身份上下文传入已存在且启用的人类 ID。初始化时指定公司名称、描述和根部门名称，之后仅所有者可管理组织。当前 HTTP 服务仅提供 `/health`，认证及管理接口在 T07 接入。
+
+`create_department` 必须指定父部门。`update_department` 接收更新后的名称、描述和父部门 ID，只有根部门的父部门可以为空。部门树只显示未归档部门，部门和岗位列表包含归档记录。修改与归档均需传入当前版本。未归档子部门或未结束任职会阻止部门归档，未结束任职也会阻止岗位归档。
+
+[组织服务集成测试](crates/persistence/tests/postgres/organization.rs) 包含初始化、调整部门层级和维护岗位的调用示例。
+
 ## 任职与持久化
 
 入职和重新入职使用 `Employment::new` 生成新任职 ID。通过 `snapshot()` 只读访问当前记录，仓储读取已有记录时使用 `Employment::restore` 校验快照。离职后不能恢复任职或修改上级。部门写入前调用 `Department::validate` 检查自身引用。
@@ -83,9 +100,12 @@
 
 ## 验证命令
 
+使用单独的 PostgreSQL 16+ 测试库。用 psql 执行 `CREATE DATABASE ai_company_test OWNER ai_company;` 后，在运行测试的终端设置下方连接串并替换密码。测试角色需要建 schema 的权限。每个数据库测试在独立的随机 schema 中迁移和验证，结束后清理。未配置 `TEST_DATABASE_URL` 或数据库连接失败时测试会报错。
+
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+$env:TEST_DATABASE_URL = 'postgres://ai_company:REPLACE_WITH_PASSWORD@127.0.0.1:5432/ai_company_test'
 cargo test --workspace
 ```
 
@@ -102,10 +122,10 @@ Invoke-RestMethod http://127.0.0.1:8080/health
 ```text
 apps/server                 # 组合根：配置、启动、优雅退出
 crates/domain               # 纯领域模型，不依赖 axum/sqlx
-crates/application          # 应用端口与用例边界（当前只有 HealthProbe）
+crates/application          # 组织管理服务、健康检查、仓储和事务接口
 crates/persistence          # SQLx/PostgreSQL 实现
 crates/api                  # HTTP 路由与传输层
-migrations                  # T03 加入第一阶段 SQLx 迁移
+migrations                  # 第一阶段 SQLx 迁移
 ```
 
 依赖方向：`api → application → domain`；`persistence` 实现 `application` 端口；`apps/server` 负责装配。
