@@ -452,6 +452,16 @@ impl OrganizationTransaction for PgOrganization {
             .transpose()
     }
 
+    async fn unended_employments(&mut self) -> StoreResult<Vec<Employment>> {
+        sqlx::query("SELECT * FROM employments WHERE ended_at IS NULL ORDER BY id")
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(read_employment)
+            .collect()
+    }
+
     async fn active_root(&mut self) -> StoreResult<Option<EmploymentId>> {
         sqlx::query_scalar(
             "SELECT id FROM employments WHERE status='active' AND manager_employment_id IS NULL",

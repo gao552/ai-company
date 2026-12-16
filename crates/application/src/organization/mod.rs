@@ -3,6 +3,7 @@
 mod departments;
 mod employees;
 mod positions;
+mod reporting;
 
 pub use employees::{Assignment, EmployeeDetail, EmployeeProfile};
 

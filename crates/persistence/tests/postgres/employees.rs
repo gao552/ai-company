@@ -14,7 +14,7 @@ const PAGE: Page = Page {
     offset: 0,
     limit: 20,
 };
-fn profile(name: &str) -> EmployeeProfile {
+pub(super) fn profile(name: &str) -> EmployeeProfile {
     EmployeeProfile {
         name: name.into(),
         biography: "开发经验".into(),
@@ -22,7 +22,9 @@ fn profile(name: &str) -> EmployeeProfile {
     }
 }
 
-async fn setup(db: &Database) -> (OrganizationService<'_, Database>, Assignment, EmploymentId) {
+pub(super) async fn setup(
+    db: &Database,
+) -> (OrganizationService<'_, Database>, Assignment, EmploymentId) {
     let service = OrganizationService::new(db, human(db).await);
     let (_, root) = service.initialize("公司", "", "总部").await.unwrap();
     let position = service.create_position("经理", vec![]).await.unwrap();

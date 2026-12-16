@@ -103,6 +103,7 @@ pub trait OrganizationTransaction: Send + Sized {
         page: Page,
     ) -> StoreResult<Vec<Employment>>;
     async fn current_employment(&mut self, agent: AgentId) -> StoreResult<Option<Employment>>;
+    async fn unended_employments(&mut self) -> StoreResult<Vec<Employment>>;
     async fn active_root(&mut self) -> StoreResult<Option<EmploymentId>>;
     async fn has_reports(&mut self, manager: EmploymentId) -> StoreResult<bool>;
     async fn employment(&mut self, id: EmploymentId) -> StoreResult<Option<Employment>>;

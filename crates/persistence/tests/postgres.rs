@@ -2,6 +2,8 @@
 mod employees;
 #[path = "postgres/organization.rs"]
 mod organization;
+#[path = "postgres/reporting.rs"]
+mod reporting;
 
 use ai_company_application::ports::{
     Actor, AuditEntry, OrganizationStore, OrganizationTransaction, StoreError,

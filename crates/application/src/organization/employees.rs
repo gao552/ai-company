@@ -105,6 +105,7 @@ async fn appoint(
 
 enum Change {
     Reassign(Assignment),
+    Manager(EmploymentId),
     Suspend,
     Resume,
     End,
@@ -229,6 +230,16 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
             .await
     }
 
+    pub async fn set_manager(
+        &self,
+        id: EmploymentId,
+        version: i32,
+        manager: EmploymentId,
+    ) -> Result<Employment> {
+        self.change_employment(id, version, Change::Manager(manager))
+            .await
+    }
+
     pub async fn suspend(&self, id: EmploymentId, version: i32) -> Result<Employment> {
         self.change_employment(id, version, Change::Suspend).await
     }
@@ -259,6 +270,10 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
                 item.reassign(a.department_id, a.position_id, a.manager_id)?;
                 "employment.reassigned"
             }
+            Change::Manager(manager) => {
+                item.set_manager(Some(manager))?;
+                "employment.manager_changed"
+            }
             Change::Suspend => {
                 item.suspend()?;
                 "employment.suspended"
@@ -284,7 +299,10 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
                 return Err(Error::DepartmentLeader);
             }
         }
-        if matches!(change, Change::Reassign(_) | Change::Resume) {
+        if matches!(
+            change,
+            Change::Reassign(_) | Change::Manager(_) | Change::Resume
+        ) {
             validate_assignment(&mut tx, &item).await?;
         }
         let saved = tx.update_employment(&item).await?;
