@@ -16,14 +16,17 @@ name = "ai-company-api"
 version = "0.1.0"
 dependencies = [
  "ai-company-application",
+ "ai-company-domain",
  "async-trait",
  "axum",
  "http-body-util",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 //! HTTP 传输层。
 
 pub mod auth;
+pub mod error;
 
 use std::sync::Arc;
 

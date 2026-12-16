@@ -8,10 +8,13 @@ ai-company-application = { path = "../application" }
 axum.workspace = true
 serde.workspace = true
 tracing.workspace = true
+ai-company-domain = { path = "../domain" }
+uuid.workspace = true
+sha2 = "0.10"
+serde_json.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 http-body-util.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
 tower.workspace = true
