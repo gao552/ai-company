@@ -94,3 +94,43 @@ async fn department_leader_must_be_an_active_member() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn disconnected_cycle_is_detected() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let (_, a) = svc
+            .hire(
+                profile("甲"),
+                Assignment {
+                    manager_id: Some(root),
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        let (_, b) = svc
+            .hire(
+                profile("乙"),
+                Assignment {
+                    manager_id: Some(a.snapshot().id),
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        svc.validate_reporting().await.unwrap();
+        // 模拟绕过应用层写入的孤立环，根负责人仍存在。
+        sqlx::query("UPDATE employments SET manager_employment_id=$1 WHERE id=$2")
+            .bind(b.snapshot().id.into_uuid())
+            .bind(a.snapshot().id.into_uuid())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.validate_reporting().await,
+            Err(Error::ReportingCycle)
+        ));
+    }
+    with_db(check).await;
+}
