@@ -196,3 +196,95 @@ async fn batch_uses_final_graph_and_rolls_back_all_changes() {
     }
     with_db(check).await;
 }
+
+use ai_company_application::organization::{Departure, Succession};
+
+#[tokio::test]
+async fn handover_replaces_leader_and_reassigns_suspended_reports() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let dept = svc
+            .create_department(job.department_id, "技术部", "")
+            .await
+            .unwrap();
+        let (_, head) = svc
+            .hire(
+                profile("主管"),
+                Assignment {
+                    department_id: dept.id,
+                    manager_id: Some(root),
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        let outgoing = head.snapshot().id;
+        svc.set_department_leader(dept.id, 1, Some(outgoing))
+            .await
+            .unwrap();
+        let post = Assignment {
+            department_id: dept.id,
+            manager_id: Some(outgoing),
+            ..job
+        };
+        let (_, next) = svc.hire(profile("接任"), post).await.unwrap();
+        let successor = next.snapshot().id;
+        let (_, worker) = svc.hire(profile("员工"), post).await.unwrap();
+        let w = worker.snapshot().id;
+        svc.suspend(w, 1).await.unwrap();
+        let role = svc.create_position("技术主管", vec![]).await.unwrap();
+        let plan = Succession {
+            outgoing,
+            outgoing_version: 1,
+            successor,
+            successor_version: 1,
+            successor_position: Some(role.id),
+            department_version: Some(2),
+            departure: Departure::End,
+        };
+        let count = super::organization::audits(db).await;
+        assert!(svc
+            .handover(Succession {
+                department_version: Some(1),
+                ..plan
+            })
+            .await
+            .is_err());
+        let saved = svc.handover(plan).await.unwrap();
+        assert_eq!(saved.snapshot().position_id, role.id);
+        assert_eq!(svc.direct_manager(successor).await.unwrap(), Some(root));
+        assert_eq!(svc.direct_manager(w).await.unwrap(), Some(successor));
+        assert_eq!(
+            svc.department_leader(dept.id).await.unwrap(),
+            Some(successor)
+        );
+        assert!(svc
+            .employee(head.snapshot().agent_id)
+            .await
+            .unwrap()
+            .current
+            .is_none());
+        assert_eq!(super::organization::audits(db).await, count + 1);
+        svc.resume(w, 3).await.unwrap();
+        svc.handover(Succession {
+            outgoing: successor,
+            outgoing_version: 2,
+            successor: w,
+            successor_version: 4,
+            successor_position: None,
+            department_version: Some(3),
+            departure: Departure::Suspend,
+        })
+        .await
+        .unwrap();
+        assert_eq!(svc.department_leader(dept.id).await.unwrap(), Some(w));
+        assert!(!svc
+            .employee(next.snapshot().agent_id)
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+            .is_active());
+    }
+    with_db(check).await;
+}

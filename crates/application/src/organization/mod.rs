@@ -4,7 +4,9 @@ mod departments;
 mod employees;
 mod positions;
 mod reporting;
+mod succession;
 pub use reporting::ManagerChange;
+pub use succession::{Departure, Succession};
 
 pub use employees::{Assignment, EmployeeDetail, EmployeeProfile};
 
@@ -36,6 +38,8 @@ pub enum OrganizationError {
     InactiveManager,
     #[error("an active root leader must remain in the root department")]
     InvalidRootLeader,
+    #[error("invalid successor")]
+    InvalidSuccessor,
     #[error("reporting cycle")]
     ReportingCycle,
     #[error("empty batch or repeated employment")]
