@@ -134,3 +134,65 @@ async fn disconnected_cycle_is_detected() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn batch_uses_final_graph_and_rolls_back_all_changes() {
+    use ai_company_application::organization::ManagerChange;
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let (_, a) = svc
+            .hire(
+                profile("甲"),
+                Assignment {
+                    manager_id: Some(root),
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        let a = a.snapshot().id;
+        let (_, b) = svc
+            .hire(
+                profile("乙"),
+                Assignment {
+                    manager_id: Some(a),
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        let b = b.snapshot().id;
+        let first = ManagerChange {
+            employee: a,
+            version: 1,
+            manager: b,
+        };
+        let second = ManagerChange {
+            employee: b,
+            version: 1,
+            manager: root,
+        };
+        let count = super::organization::audits(db).await;
+        assert!(matches!(
+            svc.reassign_reports(&[first]).await,
+            Err(Error::ReportingCycle)
+        ));
+        assert!(svc
+            .reassign_reports(&[
+                first,
+                ManagerChange {
+                    version: 2,
+                    ..second
+                }
+            ])
+            .await
+            .is_err());
+        assert_eq!(svc.direct_manager(a).await.unwrap(), Some(root));
+        assert_eq!(super::organization::audits(db).await, count);
+        svc.reassign_reports(&[first, second]).await.unwrap();
+        assert_eq!(svc.direct_manager(a).await.unwrap(), Some(b));
+        assert_eq!(svc.direct_manager(b).await.unwrap(), Some(root));
+        assert_eq!(super::organization::audits(db).await, count + 1);
+    }
+    with_db(check).await;
+}

@@ -122,3 +122,47 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         Ok(())
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct ManagerChange {
+    pub employee: EmploymentId,
+    pub version: i32,
+    pub manager: EmploymentId,
+}
+
+impl<S: OrganizationStore> OrganizationService<'_, S> {
+    /// 所有变更按同一事务的最终状态校验，允许批次中交换上下级。
+    pub async fn reassign_reports(&self, changes: &[ManagerChange]) -> Result<Vec<Employment>> {
+        if changes.is_empty() {
+            return Err(Error::InvalidBatch);
+        }
+        let (mut tx, self_company) = self.owner_transaction().await?;
+        let mut seen = HashSet::new();
+        let mut before = Vec::new();
+        let mut saved = Vec::new();
+        for change in changes {
+            if !seen.insert(change.employee) {
+                return Err(Error::InvalidBatch);
+            }
+            let mut item = current(&mut tx, change.employee).await?;
+            if item.snapshot().version != change.version {
+                return Err(crate::ports::StoreError::StaleVersion.into());
+            }
+            before.push(super::employees::snapshot(&item));
+            item.set_manager(Some(change.manager))?;
+            saved.push(tx.update_employment(&item).await?);
+        }
+        validate_graph(&mut tx).await?;
+        let after: Vec<_> = saved.iter().map(super::employees::snapshot).collect();
+        self.record(
+            tx,
+            "company.reports_reassigned",
+            "company",
+            self_company.id.into_uuid(),
+            Some(serde_json::Value::Array(before)),
+            serde_json::Value::Array(after),
+        )
+        .await?;
+        Ok(saved)
+    }
+}

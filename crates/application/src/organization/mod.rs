@@ -4,6 +4,7 @@ mod departments;
 mod employees;
 mod positions;
 mod reporting;
+pub use reporting::ManagerChange;
 
 pub use employees::{Assignment, EmployeeDetail, EmployeeProfile};
 
@@ -37,6 +38,8 @@ pub enum OrganizationError {
     InvalidRootLeader,
     #[error("reporting cycle")]
     ReportingCycle,
+    #[error("empty batch or repeated employment")]
+    InvalidBatch,
     #[error("reassign direct reports first")]
     HasReports,
     #[error("replace or clear the department leader first")]

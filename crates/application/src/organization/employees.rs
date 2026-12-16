@@ -33,7 +33,7 @@ fn profile_snapshot(a: &Agent) -> Value {
         "personality":a.personality,"version":a.version})
 }
 
-fn snapshot(e: &Employment) -> Value {
+pub(super) fn snapshot(e: &Employment) -> Value {
     let s = e.snapshot();
     let status = match s.status {
         EmploymentStatus::Active => "active",
