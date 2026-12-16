@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub enum StoreError {
     #[error("company is not initialized")]
     NotInitialized,
+    #[error("organization lock unavailable")]
+    LockUnavailable,
     #[error("company already exists")]
     CompanyExists,
     #[error("root department already exists")]

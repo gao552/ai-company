@@ -19,6 +19,9 @@ pub struct PgOrganization {
 
 fn db_error(error: sqlx::Error) -> StoreError {
     if let Some(db) = error.as_database_error() {
+        if db.code().as_deref() == Some("55P03") {
+            return StoreError::LockUnavailable;
+        }
         if let Some(name) = db.constraint() {
             return match name {
                 "companies_singleton_uq" | "companies_pkey" => StoreError::CompanyExists,

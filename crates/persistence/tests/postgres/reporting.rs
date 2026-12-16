@@ -355,3 +355,255 @@ async fn replace_root_and_keep_one_connected_tree() {
     }
     with_db(check).await;
 }
+
+use ai_company_application::ports::StoreError;
+use tokio::sync::Barrier;
+
+#[tokio::test]
+async fn concurrent_manager_changes_cannot_create_a_cycle() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let post = Assignment {
+            manager_id: Some(root),
+            ..job
+        };
+        let (_, a) = svc.hire(profile("甲"), post).await.unwrap();
+        let (_, b) = svc.hire(profile("乙"), post).await.unwrap();
+        let a = a.snapshot().id;
+        let b = b.snapshot().id;
+        let gate = Barrier::new(2);
+        let attempt = async |from, to| {
+            gate.wait().await;
+            svc.set_manager(from, 1, to).await
+        };
+        let count = super::organization::audits(db).await;
+        let result = tokio::join!(attempt(a, b), attempt(b, a));
+        assert!(matches!(
+            result,
+            (Ok(_), Err(Error::ReportingCycle)) | (Err(Error::ReportingCycle), Ok(_))
+        ));
+        svc.validate_reporting().await.unwrap();
+        assert_eq!(super::organization::audits(db).await, count + 1);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn concurrent_leader_changes_and_root_succession_are_serialized() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let post = Assignment {
+            manager_id: Some(root),
+            ..job
+        };
+        let (_, a) = svc.hire(profile("甲"), post).await.unwrap();
+        let (_, b) = svc.hire(profile("乙"), post).await.unwrap();
+        let a = a.snapshot().id;
+        let b = b.snapshot().id;
+        let gate = Barrier::new(2);
+        let attempt = async |id| {
+            gate.wait().await;
+            svc.set_department_leader(job.department_id, 1, Some(id))
+                .await
+        };
+        let count = super::organization::audits(db).await;
+        let result = tokio::join!(attempt(a), attempt(b));
+        assert!(matches!(
+            result,
+            (Ok(_), Err(Error::Store(StoreError::StaleVersion)))
+                | (Err(Error::Store(StoreError::StaleVersion)), Ok(_))
+        ));
+        let replace = async |successor| {
+            gate.wait().await;
+            svc.handover(Succession {
+                outgoing: root,
+                outgoing_version: 1,
+                successor,
+                successor_version: 1,
+                successor_position: None,
+                department_version: None,
+                departure: Departure::End,
+            })
+            .await
+        };
+        let (left, right) = tokio::join!(replace(a), replace(b));
+        assert_ne!(left.is_ok(), right.is_ok());
+        let winner = left.or(right).unwrap();
+        assert_eq!(svc.root_leader().await.unwrap(), Some(winner.snapshot().id));
+        svc.validate_reporting().await.unwrap();
+        assert_eq!(super::organization::audits(db).await, count + 2);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn concurrent_departure_and_hiring_never_leave_dangling_reports() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let (_, mgr) = svc
+            .hire(
+                profile("主管"),
+                Assignment {
+                    manager_id: Some(root),
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        let m = mgr.snapshot().id;
+        let gate = Barrier::new(2);
+        let count = super::organization::audits(db).await;
+        let leave = async {
+            gate.wait().await;
+            svc.end_employment(m, 1).await
+        };
+        let hire = async {
+            gate.wait().await;
+            svc.hire(
+                profile("新员工"),
+                Assignment {
+                    manager_id: Some(m),
+                    ..job
+                },
+            )
+            .await
+        };
+        assert!(matches!(
+            tokio::join!(leave, hire),
+            (Ok(_), Err(Error::InactiveManager)) | (Err(Error::HasReports), Ok(_))
+        ));
+        svc.validate_reporting().await.unwrap();
+        assert_eq!(super::organization::audits(db).await, count + 1);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn failed_handover_rolls_back_all_rows() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let post = Assignment {
+            manager_id: Some(root),
+            ..job
+        };
+        let (_, next) = svc.hire(profile("接任"), post).await.unwrap();
+        let (_, worker) = svc.hire(profile("下属"), post).await.unwrap();
+        svc.set_department_leader(job.department_id, 1, Some(root))
+            .await
+            .unwrap();
+        let plan = Succession {
+            outgoing: root,
+            outgoing_version: 1,
+            successor: next.snapshot().id,
+            successor_version: 1,
+            successor_position: None,
+            department_version: Some(2),
+            departure: Departure::End,
+        };
+        let count = super::organization::audits(db).await;
+        sqlx::query("ALTER TABLE audit_records ADD CONSTRAINT fail_handover CHECK(action <> 'employment.handover')")
+            .execute(db.pool()).await.unwrap();
+        assert!(matches!(
+            svc.handover(plan).await,
+            Err(Error::Store(StoreError::Constraint(_)))
+        ));
+        assert_eq!(svc.root_leader().await.unwrap(), Some(root));
+        assert_eq!(
+            svc.department_leader(job.department_id).await.unwrap(),
+            Some(root)
+        );
+        assert_eq!(
+            svc.direct_manager(worker.snapshot().id).await.unwrap(),
+            Some(root)
+        );
+        assert_eq!(
+            svc.employee(next.snapshot().agent_id)
+                .await
+                .unwrap()
+                .current,
+            Some(next)
+        );
+        assert_eq!(super::organization::audits(db).await, count);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn leader_appointment_and_transfer_do_not_leave_invalid_membership() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let d = svc
+            .create_department(job.department_id, "新部门", "")
+            .await
+            .unwrap();
+        let (_, person) = svc
+            .hire(
+                profile("甲"),
+                Assignment {
+                    manager_id: Some(root),
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        let id = person.snapshot().id;
+        let gate = Barrier::new(2);
+        let assign = async {
+            gate.wait().await;
+            svc.set_department_leader(job.department_id, 1, Some(id))
+                .await
+        };
+        let transfer = async {
+            gate.wait().await;
+            svc.reassign(
+                id,
+                1,
+                Assignment {
+                    department_id: d.id,
+                    manager_id: Some(root),
+                    ..job
+                },
+            )
+            .await
+        };
+        let result = tokio::join!(assign, transfer);
+        assert!(matches!(
+            result,
+            (Ok(_), Err(Error::DepartmentLeader)) | (Err(Error::InvalidDepartmentLeader), Ok(_))
+        ));
+        svc.validate_reporting().await.unwrap();
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn lock_timeout_is_distinct_from_a_version_conflict() {
+    use ai_company_application::ports::OrganizationStore;
+    async fn check(db: &Database) {
+        let (svc, _, root) = setup(db).await;
+        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let other = Database::connect(
+            &format!("{url}{sep}options[search_path]={schema}&options[lock_timeout]=100ms"),
+            1,
+        )
+        .await
+        .unwrap();
+        let mut hold = db.pool().begin().await.unwrap();
+        sqlx::query("SELECT id FROM companies FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        assert!(matches!(
+            other.begin().await,
+            Err(StoreError::LockUnavailable)
+        ));
+        hold.rollback().await.unwrap();
+        assert_eq!(svc.root_leader().await.unwrap(), Some(root));
+    }
+    with_db(check).await;
+}

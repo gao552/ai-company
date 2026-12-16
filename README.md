@@ -1,6 +1,6 @@
 # AI Company — Stage 1
 
-第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。已完成 T01 工程骨架、T02 领域层、T03 数据库迁移与仓储、T04 组织管理和 T05 员工任职服务。
+第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。已完成 T01 工程骨架、T02 领域层、T03 数据库迁移与仓储、T04 组织管理、T05 员工任职服务和 T06 汇报关系与继任。
 
 设计依据见 [第一阶段设计文档](docs/ai_company_framework_v0.2.md)。
 
@@ -32,6 +32,10 @@
 - T05
   - 招聘、档案查询与修改、调岗晋升、停用恢复、离职和重新入职
   - 员工与任职历史分页筛选，保留离职档案及历史记录
+- T06
+  - 查询上级、直属下属、汇报链与根负责人，任免部门负责人
+  - 批量调整汇报关系，校验连通性与循环引用
+  - 管理者离职、停用或调岗时在同一事务内完成继任，支持根负责人更换
 - 应用端口：`HealthProbe`
 - API 路由及 `HealthProbe` 成功/失败关系测试
 
@@ -85,9 +89,17 @@
 
 ## 员工与任职
 
-[员工服务](crates/application/src/organization/employees.rs) 复用 `OrganizationService` 的所有者校验与事务。首次招聘在根部门创建无上级的有效任职。其他员工需要指定有效上级的任职 ID。岗位名称不决定权限。调岗或晋升通过 `reassign` 提交完整的部门、岗位和上级信息。涉及部门负责人或下属的变更若需要继任、清除负责人或重新分配，当前会拒绝，批量调整留给 T06。
+[员工服务](crates/application/src/organization/employees.rs) 复用 `OrganizationService` 的所有者校验与事务。首次招聘在根部门创建无上级的有效任职。其他员工需要指定有效上级的任职 ID。岗位名称不决定权限。调岗或晋升通过 `reassign` 提交完整的部门、岗位和上级信息。单人变更若会留下失效的负责人或汇报关系，必须先调整关系或使用交接服务。
 
 `employee` 返回档案和当前未结束任职。离职后保留只读档案，重新入职复用身份。`employees` 默认包含离职员工，按当前任职或离职前最后一次任职筛选，每人只出现一次。`employment_history` 则对历次任职逐条筛选。两者都支持按员工、部门、岗位和状态过滤，使用 `Page { offset, limit }` 分页。[集成测试](crates/persistence/tests/postgres/employees.rs) 包含完整调用示例。
+
+## 汇报关系与继任
+
+[汇报服务](crates/application/src/organization/reporting.rs) 使用任职 ID。`reporting_chain` 从直属上级返回到根负责人，不含本人。`direct_reports` 包含停用的下属，不含离职记录。部门负责人由 `set_department_leader` 单独任命或清除，不改变汇报链。`reassign_reports` 接收每个下属的任职 ID、版本和新上级，按整批最终状态检查汇报环与连通性。
+
+[交接服务](crates/application/src/organization/succession.rs) 的 `handover` 需要原管理者和继任者的任职 ID 与版本。继任者必须在职，接替原管理者的部门和上级，默认保留自己的岗位，也可以指定新岗位。跨部门接任前必须先交接继任者原有的部门负责人职责。原管理者若兼任部门负责人，还需传入部门版本。原管理者可以离职、停用或调往明确指定的新任职位置。
+
+交接以获得公司锁时的未结束直属下属为准，包含停用人员，排除继任者本人。根负责人交接会先释放旧根再任命新根。批量调整和继任各写一条汇总审计，包含变更前后的记录，任一步失败则整体回滚。数据库配置了锁超时时，锁等待失败返回 `StoreError::LockUnavailable`。见[真实数据库测试](crates/persistence/tests/postgres/reporting.rs)。
 
 ## 任职与持久化
 
