@@ -63,9 +63,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
     pub async fn handover(&self, plan: Succession) -> Result<Employment> {
         let (mut tx, _) = self.owner_transaction().await?;
         let mut old = active(&mut tx, plan.outgoing, plan.outgoing_version).await?;
-        if old.is_active_root() {
-            return Err(Error::InvalidRootLeader);
-        }
+        let changing_root = old.is_active_root();
         if plan.outgoing == plan.successor {
             return Err(Error::InvalidSuccessor);
         }
@@ -110,13 +108,25 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
             }
         }
         let reports = tx.unended_employments().await?;
-        // 先让继任者进入目标部门，再更新负责人外键，最后原负责人才能调离。
+        // 根负责人部分唯一索引立即生效，先释放旧根。跨部门调出前还需释放负责人外键。
+        let former = if changing_root {
+            if replace && old.snapshot().department_id != dept_id {
+                dept.leader_employment_id = None;
+                dept = tx.update_department(&dept).await?;
+            }
+            Some(tx.update_employment(&old).await?)
+        } else {
+            None
+        };
         let saved = tx.update_employment(&next).await?;
         if replace {
             dept.leader_employment_id = Some(plan.successor);
             dept = tx.update_department(&dept).await?;
         }
-        let former = tx.update_employment(&old).await?;
+        let former = match former {
+            Some(saved) => saved,
+            None => tx.update_employment(&old).await?,
+        };
         let mut after = vec![snapshot(&former), snapshot(&saved)];
         for mut report in reports {
             let row = report.snapshot();

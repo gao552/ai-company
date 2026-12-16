@@ -288,3 +288,70 @@ async fn handover_replaces_leader_and_reassigns_suspended_reports() {
     }
     with_db(check).await;
 }
+#[tokio::test]
+async fn replace_root_and_keep_one_connected_tree() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let child = svc
+            .create_department(job.department_id, "分部", "")
+            .await
+            .unwrap();
+        let post = Assignment {
+            department_id: child.id,
+            manager_id: Some(root),
+            ..job
+        };
+        let (_, a) = svc.hire(profile("甲"), post).await.unwrap();
+        let (_, b) = svc.hire(profile("乙"), post).await.unwrap();
+        let a = a.snapshot().id;
+        let b = b.snapshot().id;
+        svc.set_department_leader(job.department_id, 1, Some(root))
+            .await
+            .unwrap();
+        let mut plan = Succession {
+            outgoing: root,
+            outgoing_version: 1,
+            successor: a,
+            successor_version: 1,
+            successor_position: None,
+            department_version: Some(2),
+            departure: Departure::Transfer(Assignment {
+                manager_id: Some(a),
+                ..post
+            }),
+        };
+        let next = svc.handover(plan).await.unwrap();
+        assert_eq!(next.snapshot().department_id, job.department_id);
+        assert_eq!(svc.root_leader().await.unwrap(), Some(a));
+        assert_eq!(svc.direct_manager(root).await.unwrap(), Some(a));
+        assert_eq!(svc.direct_manager(b).await.unwrap(), Some(a));
+        for (from, to, departure) in [(a, b, Departure::Suspend), (b, root, Departure::End)] {
+            let dept = svc.department(job.department_id).await.unwrap();
+            let reports = svc.direct_reports(from).await.unwrap();
+            let version = reports
+                .iter()
+                .find(|e| e.snapshot().id == to)
+                .unwrap()
+                .snapshot()
+                .version;
+            plan = Succession {
+                outgoing: from,
+                outgoing_version: plan.successor_version + 1,
+                successor: to,
+                successor_version: version,
+                department_version: Some(dept.version),
+                departure,
+                ..plan
+            };
+            svc.handover(plan).await.unwrap();
+            assert_eq!(svc.root_leader().await.unwrap(), Some(to));
+            assert_eq!(
+                svc.department_leader(job.department_id).await.unwrap(),
+                Some(to)
+            );
+            svc.validate_reporting().await.unwrap();
+        }
+        assert!(svc.resume(a, 3).await.is_err());
+    }
+    with_db(check).await;
+}
