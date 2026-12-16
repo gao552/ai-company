@@ -33,6 +33,9 @@ pub async fn authenticate<S: CredentialStore>(
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    if !principal.owner {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     request.extensions_mut().insert(principal);
     next.run(request).await
 }

@@ -164,6 +164,16 @@ impl OrganizationStore for Database {
 
 #[async_trait]
 impl OrganizationTransaction for PgOrganization {
+    async fn valid_owner(
+        &mut self,
+        principal: ai_company_application::ports::Principal,
+    ) -> StoreResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM human_principals h JOIN human_credentials c ON h.id=c.human_id
+           WHERE h.id=$1 AND h.is_owner AND h.status='active' AND c.id=$2 AND c.revoked_at IS NULL
+           AND c.credential_type='bearer_token' AND (c.expires_at IS NULL OR c.expires_at>clock_timestamp()) FOR SHARE)")
+            .bind(principal.human.into_uuid()).bind(principal.credential).fetch_one(&mut *self.tx).await.map_err(db_error)
+    }
+
     async fn active_human(&mut self, id: HumanId) -> StoreResult<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM human_principals WHERE id=$1 AND status='active' FOR SHARE)")
             .bind(id.into_uuid()).fetch_one(&mut *self.tx).await.map_err(db_error)

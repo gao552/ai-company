@@ -21,6 +21,10 @@ async fn main() -> Result<()> {
         .init();
 
     let config = config::Config::from_env()?;
+    anyhow::ensure!(
+        config.host.is_loopback(),
+        "local management requires a loopback HOST"
+    );
     tracing::info!(
         host = %config.host,
         port = config.port,
