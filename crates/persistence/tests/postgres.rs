@@ -65,7 +65,7 @@ async fn migration_is_repeatable_and_enforces_constraints() {
             .fetch_one(pool)
             .await
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_tables
             WHERE schemaname=current_schema() AND tablename <> '_sqlx_migrations'",
@@ -358,6 +358,30 @@ async fn concurrent_inserts_and_invalid_employment_edges() {
             "employments_one_active_root_uq",
         )
         .await;
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn credential_lifecycle() {
+    async fn check(db: &Database) {
+        let token = db.init_owner("owner").await.unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(db.init_owner("duplicate").await.is_err());
+        let stored: String = sqlx::query_scalar("SELECT secret_hash FROM human_credentials")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_ne!(stored, token);
+        let second = db.rotate_owner_token().await.unwrap();
+        assert_ne!(second, token);
+        db.revoke_owner_tokens().await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM human_credentials WHERE revoked_at IS NULL")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
     with_db(check).await;
 }

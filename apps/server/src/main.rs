@@ -15,7 +15,10 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
 
     let config = config::Config::from_env()?;
     tracing::info!(
@@ -46,6 +49,29 @@ async fn main() -> Result<()> {
         );
     }
 
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {}
+        [cmd, name] if cmd == "init-owner" && !name.trim().is_empty() => {
+            println!(
+                "{}",
+                database
+                    .init_owner(name)
+                    .await
+                    .context("owner initialization failed")?
+            );
+            return Ok(());
+        }
+        [cmd] if cmd == "rotate-token" => {
+            println!("{}", database.rotate_owner_token().await?);
+            return Ok(());
+        }
+        [cmd] if cmd == "revoke-token" => {
+            database.revoke_owner_tokens().await?;
+            return Ok(());
+        }
+        _ => anyhow::bail!("expected init-owner <name>, rotate-token or revoke-token"),
+    }
     let health: Arc<dyn HealthProbe> = database;
     let app = router(AppState::new(health));
 

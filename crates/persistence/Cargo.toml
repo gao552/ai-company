@@ -10,6 +10,10 @@ ai-company-domain = { path = "../domain" }
 sqlx = { workspace = true, features = ["chrono", "uuid", "json"] }
 uuid.workspace = true
 
+sha2 = "0.10"
+rand = "0.8"
+hex = "0.4"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync"] }
 chrono.workspace = true

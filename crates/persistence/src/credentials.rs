@@ -1,0 +1,71 @@
+use crate::Database;
+use rand::{rngs::OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+fn digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+async fn issue(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<String, sqlx::Error> {
+    let mut random = [0u8; 32];
+    OsRng.fill_bytes(&mut random);
+    let token = hex::encode(random);
+    sqlx::query(
+        "INSERT INTO human_credentials(human_id,credential_type,secret_hash,expires_at)
+        VALUES ($1,'bearer_token',$2,clock_timestamp()+interval '90 days')",
+    )
+    .bind(owner)
+    .bind(digest(&token))
+    .execute(&mut **tx)
+    .await?;
+    Ok(token)
+}
+
+impl Database {
+    /// 仅供本地管理命令调用，明文只在签发时返回一次。
+    pub async fn init_owner(&self, name: &str) -> Result<String, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let id = sqlx::query_scalar(
+            "INSERT INTO human_principals(display_name,is_owner) VALUES ($1,true) RETURNING id",
+        )
+        .bind(name.trim())
+        .fetch_one(&mut *tx)
+        .await?;
+        let token = issue(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(token)
+    }
+
+    pub async fn revoke_owner_tokens(&self) -> Result<(), sqlx::Error> {
+        self.replace_tokens(false).await?;
+        Ok(())
+    }
+
+    pub async fn rotate_owner_token(&self) -> Result<String, sqlx::Error> {
+        self.replace_tokens(true)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    async fn replace_tokens(&self, rotate: bool) -> Result<Option<String>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let id:Uuid=sqlx::query_scalar("SELECT id FROM human_principals WHERE is_owner AND (NOT $1 OR status='active') FOR UPDATE")
+          .bind(rotate).fetch_one(&mut *tx).await?;
+        sqlx::query(
+            "UPDATE human_credentials SET revoked_at=clock_timestamp()
+            WHERE human_id=$1 AND credential_type='bearer_token' AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        let token = if rotate {
+            Some(issue(&mut tx, id).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(token)
+    }
+}

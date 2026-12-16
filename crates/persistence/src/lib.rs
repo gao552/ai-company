@@ -1,5 +1,6 @@
 //! SQLx/PostgreSQL 持久化实现。
 
+mod credentials;
 mod repository;
 
 pub use repository::PgOrganization;
