@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod company;
+mod employees;
 pub mod error;
 pub mod request;
 
@@ -76,6 +77,7 @@ where
 {
     use axum::middleware::{from_fn, from_fn_with_state};
     let routes = company::routes::<S::Transaction>()
+        .merge(employees::routes::<S::Transaction>())
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(from_fn_with_state(store.clone(), request::transaction::<S>))
         .layer(from_fn_with_state(store, auth::authenticate::<S>))

@@ -177,6 +177,13 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         Ok(employees)
     }
 
+    pub async fn employment(&self, id: EmploymentId) -> Result<Employment> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let value = tx.employment(id).await?.ok_or(Error::EmploymentNotFound)?;
+        self.store.finish(tx).await?;
+        Ok(value)
+    }
+
     pub async fn employment_history(
         &self,
         filter: EmploymentFilter,
