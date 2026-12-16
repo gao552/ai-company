@@ -3,5 +3,6 @@
 pub mod health;
 pub mod organization;
 pub mod ports;
+pub mod request;
 
 pub use health::{HealthError, HealthProbe};

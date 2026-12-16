@@ -99,7 +99,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
     pub async fn department(&self, id: DepartmentId) -> Result<Department> {
         let (mut tx, _) = self.owner_transaction().await?;
         let item = get(&mut tx, id).await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(item)
     }
 
@@ -107,7 +107,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
     pub async fn departments(&self) -> Result<Vec<Department>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let all = tx.departments().await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(all)
     }
 

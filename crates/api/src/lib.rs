@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod request;
 
 use std::sync::Arc;
 

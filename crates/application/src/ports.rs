@@ -15,6 +15,10 @@ pub enum StoreError {
     NotInitialized,
     #[error("organization lock unavailable")]
     LockUnavailable,
+    #[error("idempotency key already used with different input")]
+    IdempotencyConflict,
+    #[error("request transaction already consumed")]
+    MissingTransaction,
     #[error("company already exists")]
     CompanyExists,
     #[error("root department already exists")]
@@ -73,6 +77,12 @@ pub trait OrganizationStore: Send + Sync {
 
     /// 锁定唯一公司行直至事务结束。尚未初始化时通过唯一索引串行化创建。
     async fn begin(&self) -> StoreResult<Self::Transaction>;
+    fn request_id(&self) -> Uuid {
+        Uuid::new_v4()
+    }
+    async fn finish(&self, tx: Self::Transaction) -> StoreResult<()> {
+        tx.commit().await
+    }
 }
 
 #[async_trait]
@@ -113,6 +123,17 @@ pub trait OrganizationTransaction: Send + Sized {
     async fn insert_employment(&mut self, value: &Employment) -> StoreResult<Employment>;
     async fn update_employment(&mut self, value: &Employment) -> StoreResult<Employment>;
 
+    async fn reserve(
+        &mut self,
+        principal: HumanId,
+        request: &crate::request::WriteRequest,
+    ) -> StoreResult<Option<crate::request::SavedResponse>>;
+    async fn complete(
+        &mut self,
+        principal: HumanId,
+        key: &str,
+        response: &crate::request::SavedResponse,
+    ) -> StoreResult<()>;
     async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()>;
     async fn commit(self) -> StoreResult<()>;
     async fn rollback(self) -> StoreResult<()>;

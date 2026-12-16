@@ -9,7 +9,7 @@ axum.workspace = true
 serde.workspace = true
 tracing.workspace = true
 ai-company-domain = { path = "../domain" }
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 sha2 = "0.10"
 serde_json.workspace = true
 

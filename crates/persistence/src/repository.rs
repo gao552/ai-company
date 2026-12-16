@@ -2,6 +2,7 @@ use ai_company_application::ports::{
     Actor, AuditEntry, EmploymentFilter, OrganizationStore, OrganizationTransaction, Page,
     StoreError, StoreResult,
 };
+use ai_company_application::request::{SavedResponse, WriteRequest};
 use ai_company_domain::{
     Agent, AgentId, Company, CompanyId, Department, DepartmentId, Employment, EmploymentId,
     EmploymentSnapshot, EmploymentStatus, EntityStatus, HumanId, Position, PositionId,
@@ -531,6 +532,62 @@ impl OrganizationTransaction for PgOrganization {
         .bind(value.id.into_uuid()).bind(value.version).bind(value.agent_id.into_uuid())
         .fetch_optional(&mut *self.tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
         read_employment(row)
+    }
+
+    async fn reserve(
+        &mut self,
+        principal: HumanId,
+        req: &WriteRequest,
+    ) -> StoreResult<Option<SavedResponse>> {
+        let inserted = sqlx::query(
+            "INSERT INTO api_idempotency_keys
+            (principal_type,principal_id,idempotency_key,request_method,request_path,request_hash)
+            VALUES ('human',$1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+        )
+        .bind(principal.into_uuid())
+        .bind(&req.key)
+        .bind(&req.method)
+        .bind(&req.path)
+        .bind(req.hash.as_slice())
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+        if inserted == 1 {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT response_status,response_body FROM api_idempotency_keys
+            WHERE principal_type='human' AND principal_id=$1 AND idempotency_key=$2
+              AND request_method=$3 AND request_path=$4 AND request_hash=$5 AND state='completed'",
+        )
+        .bind(principal.into_uuid())
+        .bind(&req.key)
+        .bind(&req.method)
+        .bind(&req.path)
+        .bind(req.hash.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(StoreError::IdempotencyConflict)?;
+        Ok(Some(SavedResponse {
+            status: row.try_get("response_status").map_err(db_error)?,
+            body: row.try_get("response_body").map_err(db_error)?,
+        }))
+    }
+
+    async fn complete(
+        &mut self,
+        principal: HumanId,
+        key: &str,
+        response: &SavedResponse,
+    ) -> StoreResult<()> {
+        sqlx::query("UPDATE api_idempotency_keys SET state='completed',response_status=$3,
+             response_body=$4,completed_at=clock_timestamp()
+             WHERE principal_type='human' AND principal_id=$1 AND idempotency_key=$2 AND state='in_progress' RETURNING principal_id")
+            .bind(principal.into_uuid()).bind(key).bind(response.status).bind(&response.body)
+            .fetch_one(&mut *self.tx).await.map_err(db_error)?;
+        Ok(())
     }
 
     async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()> {

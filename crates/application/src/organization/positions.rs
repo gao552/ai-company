@@ -19,14 +19,14 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
     pub async fn position(&self, id: PositionId) -> Result<Position> {
         let (mut tx, _) = self.owner_transaction().await?;
         let item = get(&mut tx, id).await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(item)
     }
 
     pub async fn positions(&self) -> Result<Vec<Position>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let all = tx.positions().await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(all)
     }
 

@@ -390,3 +390,53 @@ async fn credential_lifecycle() {
     }
     with_db(check).await;
 }
+#[tokio::test]
+async fn idempotent_request_commits_only_with_response() {
+    use ai_company_application::{
+        ports::CredentialStore,
+        request::{RequestStore, SavedResponse, WriteRequest},
+    };
+    async fn check(db: &Database) {
+        let token = db.init_owner("owner").await.unwrap();
+        let p = db.authenticate(&token).await.unwrap().unwrap();
+        let req = WriteRequest {
+            key: "init".into(),
+            method: "POST".into(),
+            path: "/company".into(),
+            hash: [1; 32],
+        };
+        let begin = async || {
+            RequestStore::start(db.begin().await.unwrap(), p, Uuid::new_v4(), Some(&req))
+                .await
+                .unwrap()
+        };
+        let abandoned = begin().await.ok().unwrap();
+        abandoned
+            .service()
+            .initialize("公司", "", "根")
+            .await
+            .unwrap();
+        drop(abandoned);
+        let live = begin().await.ok().unwrap();
+        live.service().initialize("公司", "", "根").await.unwrap();
+        live.commit(Some((
+            &req.key,
+            &SavedResponse {
+                status: 200,
+                body: json!({"first":true}),
+            },
+        )))
+        .await
+        .unwrap();
+        let replay = begin().await.err().unwrap();
+        assert_eq!(replay.body, json!({"first":true}));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_records")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    with_db(check).await;
+}

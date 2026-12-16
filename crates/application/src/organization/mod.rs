@@ -120,10 +120,10 @@ impl<'a, S: OrganizationStore> OrganizationService<'a, S> {
             before,
             after: Some(after),
             reason: None,
-            request_id: Uuid::new_v4(),
+            request_id: self.store.request_id(),
         })
         .await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(())
     }
 
@@ -165,7 +165,7 @@ impl<'a, S: OrganizationStore> OrganizationService<'a, S> {
 
     pub async fn company(&self) -> Result<Company> {
         let (tx, company) = self.owner_transaction().await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(company)
     }
 }

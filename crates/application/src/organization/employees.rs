@@ -166,14 +166,14 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         let (mut tx, _) = self.owner_transaction().await?;
         let agent = tx.agent(id).await?.ok_or(Error::AgentNotFound)?;
         let current = tx.current_employment(id).await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(EmployeeDetail { agent, current })
     }
 
     pub async fn employees(&self, filter: EmploymentFilter, page: Page) -> Result<Vec<Agent>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let employees = tx.agents(filter, page).await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(employees)
     }
 
@@ -184,7 +184,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
     ) -> Result<Vec<Employment>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let history = tx.employment_history(filter, page).await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(history)
     }
 

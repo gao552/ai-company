@@ -14,14 +14,14 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
     pub async fn root_leader(&self) -> Result<Option<EmploymentId>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let root = tx.active_root().await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(root)
     }
 
     pub async fn direct_manager(&self, id: EmploymentId) -> Result<Option<EmploymentId>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let manager = current(&mut tx, id).await?.snapshot().manager_employment_id;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(manager)
     }
 
@@ -42,7 +42,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
             next = item.snapshot().manager_employment_id;
             chain.push(item);
         }
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(chain)
     }
 
@@ -56,7 +56,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
             .into_iter()
             .filter(|e| e.snapshot().manager_employment_id == Some(id))
             .collect();
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(reports)
     }
 }
@@ -118,7 +118,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
     pub async fn validate_reporting(&self) -> Result<()> {
         let (mut tx, _) = self.owner_transaction().await?;
         validate_graph(&mut tx).await?;
-        tx.commit().await?;
+        self.store.finish(tx).await?;
         Ok(())
     }
 }

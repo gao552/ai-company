@@ -23,7 +23,8 @@ impl IntoResponse for ApiError {
 impl From<Org> for ApiError {
     fn from(error: Org) -> Self {
         let code = match error {
-            Org::Store(StoreError::Database(_)) => {
+            Org::Store(StoreError::IdempotencyConflict) => "IDEMPOTENCY_KEY_CONFLICT",
+            Org::Store(StoreError::MissingTransaction) | Org::Store(StoreError::Database(_)) => {
                 return Self(Status::INTERNAL_SERVER_ERROR, "DATABASE_ERROR")
             }
             Org::Store(StoreError::LockUnavailable) => {
