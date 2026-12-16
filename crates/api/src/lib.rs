@@ -1,6 +1,7 @@
 //! HTTP 传输层。
 
 pub mod auth;
+mod company;
 pub mod error;
 pub mod request;
 
@@ -57,6 +58,29 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRespon
             )
         }
     }
+}
+
+// 区分 PATCH 中省略的字段和显式 null。
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub fn management<S>(store: Arc<S>) -> Router
+where
+    S: ai_company_application::ports::OrganizationStore
+        + ai_company_application::ports::CredentialStore
+        + 'static,
+    S::Transaction: 'static,
+{
+    use axum::middleware::{from_fn, from_fn_with_state};
+    let routes = company::routes::<S::Transaction>()
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(from_fn_with_state(store.clone(), request::transaction::<S>))
+        .layer(from_fn_with_state(store, auth::authenticate::<S>))
+        .layer(from_fn(error::envelope));
+    Router::new().nest("/v1", routes)
 }
 
 #[cfg(test)]

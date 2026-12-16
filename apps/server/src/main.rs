@@ -76,8 +76,8 @@ async fn main() -> Result<()> {
         }
         _ => anyhow::bail!("expected init-owner <name>, rotate-token or revoke-token"),
     }
-    let health: Arc<dyn HealthProbe> = database;
-    let app = router(AppState::new(health));
+    let health: Arc<dyn HealthProbe> = database.clone();
+    let app = router(AppState::new(health)).merge(ai_company_api::management(database));
 
     let addr = SocketAddr::new(config.host, config.port);
     let listener = TcpListener::bind(addr)
