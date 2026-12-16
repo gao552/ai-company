@@ -17,7 +17,7 @@ pub struct PgOrganization {
     company: Option<Company>,
 }
 
-fn db_error(error: sqlx::Error) -> StoreError {
+pub(super) fn db_error(error: sqlx::Error) -> StoreError {
     if let Some(db) = error.as_database_error() {
         if db.code().as_deref() == Some("55P03") {
             return StoreError::LockUnavailable;

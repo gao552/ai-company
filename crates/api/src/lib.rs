@@ -1,5 +1,7 @@
 //! HTTP 传输层。
 
+pub mod auth;
+
 use std::sync::Arc;
 
 use ai_company_application::HealthProbe;

@@ -366,7 +366,9 @@ async fn concurrent_inserts_and_invalid_employment_edges() {
 async fn credential_lifecycle() {
     async fn check(db: &Database) {
         let token = db.init_owner("owner").await.unwrap();
+        use ai_company_application::ports::CredentialStore;
         assert_eq!(token.len(), 64);
+        assert!(db.authenticate(&token).await.unwrap().unwrap().owner);
         assert!(db.init_owner("duplicate").await.is_err());
         let stored: String = sqlx::query_scalar("SELECT secret_hash FROM human_credentials")
             .fetch_one(db.pool())
@@ -375,7 +377,10 @@ async fn credential_lifecycle() {
         assert_ne!(stored, token);
         let second = db.rotate_owner_token().await.unwrap();
         assert_ne!(second, token);
+        assert!(db.authenticate(&token).await.unwrap().is_none());
+        assert!(db.authenticate(&second).await.unwrap().is_some());
         db.revoke_owner_tokens().await.unwrap();
+        assert!(db.authenticate(&second).await.unwrap().is_none());
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM human_credentials WHERE revoked_at IS NULL")
                 .fetch_one(db.pool())

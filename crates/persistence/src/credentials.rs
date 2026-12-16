@@ -69,3 +69,27 @@ impl Database {
         Ok(token)
     }
 }
+
+use ai_company_application::ports::{CredentialStore, Principal, StoreResult};
+use ai_company_domain::HumanId;
+
+#[async_trait::async_trait]
+impl CredentialStore for Database {
+    async fn authenticate(&self, token: &str) -> StoreResult<Option<Principal>> {
+        let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
+            "SELECT h.id,c.id,h.is_owner FROM human_credentials c
+             JOIN human_principals h ON h.id=c.human_id
+             WHERE credential_type='bearer_token' AND c.secret_hash=$1 AND c.revoked_at IS NULL
+             AND (c.expires_at IS NULL OR c.expires_at>clock_timestamp()) AND h.status='active'",
+        )
+        .bind(digest(token))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(super::repository::db_error)?;
+        Ok(row.map(|(id, credential, owner)| Principal {
+            human: HumanId::from_uuid(id),
+            credential,
+            owner,
+        }))
+    }
+}

@@ -116,3 +116,15 @@ pub trait OrganizationTransaction: Send + Sized {
     async fn commit(self) -> StoreResult<()>;
     async fn rollback(self) -> StoreResult<()>;
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct Principal {
+    pub human: HumanId,
+    pub credential: Uuid,
+    pub owner: bool,
+}
+
+#[async_trait]
+pub trait CredentialStore: Send + Sync {
+    async fn authenticate(&self, token: &str) -> StoreResult<Option<Principal>>;
+}
