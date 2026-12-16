@@ -6,4 +6,11 @@ edition.workspace = true
 [dependencies]
 ai-company-application = { path = "../application" }
 async-trait.workspace = true
-sqlx.workspace = true
+ai-company-domain = { path = "../domain" }
+sqlx = { workspace = true, features = ["chrono", "uuid", "json"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync"] }
+chrono.workspace = true
+serde_json.workspace = true

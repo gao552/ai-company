@@ -1,5 +1,9 @@
 //! SQLx/PostgreSQL 持久化实现。
 
+mod repository;
+
+pub use repository::PgOrganization;
+
 use std::path::Path;
 
 use ai_company_application::{HealthError, HealthProbe};

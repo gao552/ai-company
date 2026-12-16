@@ -1,0 +1,468 @@
+use ai_company_application::ports::{
+    Actor, AuditEntry, OrganizationStore, OrganizationTransaction, StoreError, StoreResult,
+};
+use ai_company_domain::{
+    Agent, AgentId, Company, CompanyId, Department, DepartmentId, Employment, EmploymentId,
+    EmploymentSnapshot, EmploymentStatus, EntityStatus, HumanId, Position, PositionId,
+};
+use async_trait::async_trait;
+use sqlx::{postgres::PgRow, types::Json, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::Database;
+
+pub struct PgOrganization {
+    tx: Transaction<'static, Postgres>,
+    company: Option<Company>,
+}
+
+fn db_error(error: sqlx::Error) -> StoreError {
+    if let Some(db) = error.as_database_error() {
+        if let Some(name) = db.constraint() {
+            return match name {
+                "companies_singleton_uq" | "companies_pkey" => StoreError::CompanyExists,
+                "departments_one_root_uq" => StoreError::RootDepartmentConflict,
+                "employments_one_active_root_uq" => StoreError::RootLeaderConflict,
+                "employments_one_unended_per_agent_uq" => StoreError::EmploymentConflict,
+                _ => StoreError::Constraint(name.to_owned()),
+            };
+        }
+    }
+    StoreError::Database(Box::new(error))
+}
+
+fn status_name(status: EntityStatus) -> &'static str {
+    match status {
+        EntityStatus::Active => "active",
+        EntityStatus::Archived => "archived",
+    }
+}
+
+fn employment_status_name(status: EmploymentStatus) -> &'static str {
+    match status {
+        EmploymentStatus::Active => "active",
+        EmploymentStatus::Suspended => "suspended",
+        EmploymentStatus::Ended => "ended",
+    }
+}
+
+fn status(row: &PgRow) -> StoreResult<EntityStatus> {
+    match row.try_get("status").map_err(db_error)? {
+        "active" => Ok(EntityStatus::Active),
+        "archived" => Ok(EntityStatus::Archived),
+        _ => Err(StoreError::Constraint("invalid entity status".into())),
+    }
+}
+
+fn employment_status(row: &PgRow) -> StoreResult<EmploymentStatus> {
+    match row.try_get("status").map_err(db_error)? {
+        "active" => Ok(EmploymentStatus::Active),
+        "suspended" => Ok(EmploymentStatus::Suspended),
+        "ended" => Ok(EmploymentStatus::Ended),
+        _ => Err(StoreError::Constraint("invalid employment status".into())),
+    }
+}
+
+fn read_company(row: PgRow) -> StoreResult<Company> {
+    Ok(Company {
+        id: CompanyId::from_uuid(row.try_get("id").map_err(db_error)?),
+        owner_id: HumanId::from_uuid(row.try_get("owner_id").map_err(db_error)?),
+        name: row.try_get("name").map_err(db_error)?,
+        description: row.try_get("description").map_err(db_error)?,
+        status: status(&row)?,
+        version: row.try_get("version").map_err(db_error)?,
+        created_at: row.try_get("created_at").map_err(db_error)?,
+        updated_at: row.try_get("updated_at").map_err(db_error)?,
+    })
+}
+
+fn read_agent(row: PgRow) -> StoreResult<Agent> {
+    Ok(Agent {
+        id: AgentId::from_uuid(row.try_get("id").map_err(db_error)?),
+        name: row.try_get("name").map_err(db_error)?,
+        biography: row.try_get("biography").map_err(db_error)?,
+        personality: row.try_get("personality").map_err(db_error)?,
+        version: row.try_get("version").map_err(db_error)?,
+        created_at: row.try_get("created_at").map_err(db_error)?,
+        updated_at: row.try_get("updated_at").map_err(db_error)?,
+    })
+}
+
+fn read_department(row: PgRow) -> StoreResult<Department> {
+    Ok(Department {
+        id: DepartmentId::from_uuid(row.try_get("id").map_err(db_error)?),
+        parent_id: row
+            .try_get::<Option<Uuid>, _>("parent_id")
+            .map_err(db_error)?
+            .map(DepartmentId::from_uuid),
+        name: row.try_get("name").map_err(db_error)?,
+        description: row.try_get("description").map_err(db_error)?,
+        leader_employment_id: row
+            .try_get::<Option<Uuid>, _>("leader_employment_id")
+            .map_err(db_error)?
+            .map(EmploymentId::from_uuid),
+        status: status(&row)?,
+        version: row.try_get("version").map_err(db_error)?,
+        created_at: row.try_get("created_at").map_err(db_error)?,
+        updated_at: row.try_get("updated_at").map_err(db_error)?,
+    })
+}
+
+fn read_position(row: PgRow) -> StoreResult<Position> {
+    Ok(Position {
+        id: PositionId::from_uuid(row.try_get("id").map_err(db_error)?),
+        title: row.try_get("title").map_err(db_error)?,
+        responsibilities: row
+            .try_get::<Json<Vec<String>>, _>("responsibilities")
+            .map_err(db_error)?
+            .0,
+        status: status(&row)?,
+        version: row.try_get("version").map_err(db_error)?,
+        created_at: row.try_get("created_at").map_err(db_error)?,
+        updated_at: row.try_get("updated_at").map_err(db_error)?,
+    })
+}
+
+fn read_employment(row: PgRow) -> StoreResult<Employment> {
+    Ok(Employment::restore(EmploymentSnapshot {
+        id: EmploymentId::from_uuid(row.try_get("id").map_err(db_error)?),
+        agent_id: AgentId::from_uuid(row.try_get("agent_id").map_err(db_error)?),
+        department_id: DepartmentId::from_uuid(row.try_get("department_id").map_err(db_error)?),
+        position_id: PositionId::from_uuid(row.try_get("position_id").map_err(db_error)?),
+        manager_employment_id: row
+            .try_get::<Option<Uuid>, _>("manager_employment_id")
+            .map_err(db_error)?
+            .map(EmploymentId::from_uuid),
+        status: employment_status(&row)?,
+        joined_at: row.try_get("joined_at").map_err(db_error)?,
+        ended_at: row.try_get("ended_at").map_err(db_error)?,
+        version: row.try_get("version").map_err(db_error)?,
+        created_at: row.try_get("created_at").map_err(db_error)?,
+        updated_at: row.try_get("updated_at").map_err(db_error)?,
+    })?)
+}
+
+#[async_trait]
+impl OrganizationStore for Database {
+    type Transaction = PgOrganization;
+
+    async fn begin(&self) -> StoreResult<PgOrganization> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let company = sqlx::query("SELECT * FROM companies FOR UPDATE")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .map(read_company)
+            .transpose()?;
+        Ok(PgOrganization { tx, company })
+    }
+}
+
+#[async_trait]
+impl OrganizationTransaction for PgOrganization {
+    async fn active_human(&mut self, id: HumanId) -> StoreResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM human_principals WHERE id=$1 AND status='active' FOR SHARE)")
+            .bind(id.into_uuid()).fetch_one(&mut *self.tx).await.map_err(db_error)
+    }
+
+    async fn company(&mut self) -> StoreResult<Option<Company>> {
+        Ok(self.company.clone())
+    }
+
+    async fn insert_company(&mut self, value: &Company) -> StoreResult<Company> {
+        if self.company.is_some() {
+            return Err(StoreError::CompanyExists);
+        }
+
+        let row = sqlx::query(
+            "INSERT INTO companies (id, owner_id, name, description, status)
+             VALUES ($1, $2, $3, $4, $5) RETURNING *",
+        )
+        .bind(value.id.into_uuid())
+        .bind(value.owner_id.into_uuid())
+        .bind(&value.name)
+        .bind(&value.description)
+        .bind(status_name(value.status))
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        let company = read_company(row)?;
+        self.company = Some(company.clone());
+        Ok(company)
+    }
+
+    async fn update_company(&mut self, value: &Company) -> StoreResult<Company> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+
+        let row = sqlx::query(
+            "UPDATE companies SET name = $1, description = $2, status = $3,
+             version = version + 1, updated_at = clock_timestamp()
+             WHERE id = $4 AND version = $5 RETURNING *",
+        )
+        .bind(&value.name)
+        .bind(&value.description)
+        .bind(status_name(value.status))
+        .bind(value.id.into_uuid())
+        .bind(value.version)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(StoreError::StaleVersion)?;
+        let company = read_company(row)?;
+        self.company = Some(company.clone());
+        Ok(company)
+    }
+
+    async fn agent(&mut self, id: AgentId) -> StoreResult<Option<Agent>> {
+        sqlx::query("SELECT * FROM agents WHERE id = $1")
+            .bind(id.into_uuid())
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .map(read_agent)
+            .transpose()
+    }
+
+    async fn insert_agent(&mut self, value: &Agent) -> StoreResult<Agent> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+
+        let row = sqlx::query(
+            "INSERT INTO agents (id, name, biography, personality)
+             VALUES ($1, $2, $3, $4) RETURNING *",
+        )
+        .bind(value.id.into_uuid())
+        .bind(&value.name)
+        .bind(&value.biography)
+        .bind(&value.personality)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        read_agent(row)
+    }
+
+    async fn update_agent(&mut self, value: &Agent) -> StoreResult<Agent> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+
+        let row = sqlx::query(
+            "UPDATE agents SET name = $1, biography = $2, personality = $3,
+             version = version + 1, updated_at = clock_timestamp()
+             WHERE id = $4 AND version = $5 RETURNING *",
+        )
+        .bind(&value.name)
+        .bind(&value.biography)
+        .bind(&value.personality)
+        .bind(value.id.into_uuid())
+        .bind(value.version)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(StoreError::StaleVersion)?;
+        read_agent(row)
+    }
+
+    async fn departments(&mut self) -> StoreResult<Vec<Department>> {
+        sqlx::query("SELECT * FROM departments ORDER BY name, id")
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(read_department)
+            .collect()
+    }
+
+    async fn department_in_use(&mut self, id: DepartmentId) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM departments WHERE parent_id=$1 AND status='active')
+            OR EXISTS(SELECT 1 FROM employments WHERE department_id=$1 AND ended_at IS NULL)",
+        )
+        .bind(id.into_uuid())
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(db_error)
+    }
+
+    async fn department(&mut self, id: DepartmentId) -> StoreResult<Option<Department>> {
+        sqlx::query("SELECT * FROM departments WHERE id = $1")
+            .bind(id.into_uuid())
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .map(read_department)
+            .transpose()
+    }
+
+    async fn insert_department(&mut self, value: &Department) -> StoreResult<Department> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+        value.validate()?;
+        let row = sqlx::query("INSERT INTO departments (id, parent_id, name, description, leader_employment_id, status)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING *")
+        .bind(value.id.into_uuid())
+        .bind(value.parent_id.map(DepartmentId::into_uuid))
+        .bind(&value.name)
+        .bind(&value.description)
+        .bind(value.leader_employment_id.map(EmploymentId::into_uuid))
+        .bind(status_name(value.status))
+        .fetch_one(&mut *self.tx).await.map_err(db_error)?;
+        read_department(row)
+    }
+
+    async fn update_department(&mut self, value: &Department) -> StoreResult<Department> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+        value.validate()?;
+        let row = sqlx::query("UPDATE departments SET parent_id = $1, name = $2, description = $3, leader_employment_id = $4, status = $5,
+             version = version + 1, updated_at = clock_timestamp()
+             WHERE id = $6 AND version = $7 RETURNING *")
+        .bind(value.parent_id.map(DepartmentId::into_uuid))
+        .bind(&value.name)
+        .bind(&value.description)
+        .bind(value.leader_employment_id.map(EmploymentId::into_uuid))
+        .bind(status_name(value.status))
+        .bind(value.id.into_uuid()).bind(value.version)
+        .fetch_optional(&mut *self.tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+        read_department(row)
+    }
+
+    async fn positions(&mut self) -> StoreResult<Vec<Position>> {
+        sqlx::query("SELECT * FROM positions ORDER BY title, id")
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(read_position)
+            .collect()
+    }
+
+    async fn position_in_use(&mut self, id: PositionId) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM employments WHERE position_id=$1 AND ended_at IS NULL)",
+        )
+        .bind(id.into_uuid())
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(db_error)
+    }
+
+    async fn position(&mut self, id: PositionId) -> StoreResult<Option<Position>> {
+        sqlx::query("SELECT * FROM positions WHERE id = $1")
+            .bind(id.into_uuid())
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .map(read_position)
+            .transpose()
+    }
+
+    async fn insert_position(&mut self, value: &Position) -> StoreResult<Position> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+
+        let row = sqlx::query(
+            "INSERT INTO positions (id, title, responsibilities, status)
+             VALUES ($1, $2, $3, $4) RETURNING *",
+        )
+        .bind(value.id.into_uuid())
+        .bind(&value.title)
+        .bind(Json(&value.responsibilities))
+        .bind(status_name(value.status))
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        read_position(row)
+    }
+
+    async fn update_position(&mut self, value: &Position) -> StoreResult<Position> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+
+        let row = sqlx::query(
+            "UPDATE positions SET title = $1, responsibilities = $2, status = $3,
+             version = version + 1, updated_at = clock_timestamp()
+             WHERE id = $4 AND version = $5 RETURNING *",
+        )
+        .bind(&value.title)
+        .bind(Json(&value.responsibilities))
+        .bind(status_name(value.status))
+        .bind(value.id.into_uuid())
+        .bind(value.version)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(StoreError::StaleVersion)?;
+        read_position(row)
+    }
+
+    async fn employment(&mut self, id: EmploymentId) -> StoreResult<Option<Employment>> {
+        sqlx::query("SELECT * FROM employments WHERE id = $1")
+            .bind(id.into_uuid())
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .map(read_employment)
+            .transpose()
+    }
+
+    async fn insert_employment(&mut self, value: &Employment) -> StoreResult<Employment> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+        let value = value.snapshot();
+        let row = sqlx::query("INSERT INTO employments (id, agent_id, department_id, position_id, manager_employment_id, status, joined_at, ended_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *")
+        .bind(value.id.into_uuid())
+        .bind(value.agent_id.into_uuid())
+        .bind(value.department_id.into_uuid())
+        .bind(value.position_id.into_uuid())
+        .bind(value.manager_employment_id.map(EmploymentId::into_uuid))
+        .bind(employment_status_name(value.status))
+        .bind(value.joined_at)
+        .bind(value.ended_at)
+        .fetch_one(&mut *self.tx).await.map_err(db_error)?;
+        read_employment(row)
+    }
+
+    async fn update_employment(&mut self, value: &Employment) -> StoreResult<Employment> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+        let value = value.snapshot();
+        let row = sqlx::query("UPDATE employments SET department_id = $1, position_id = $2, manager_employment_id = $3, status = $4, ended_at = $5,
+             version = version + 1, updated_at = clock_timestamp()
+             WHERE id = $6 AND version = $7 AND status <> 'ended' AND agent_id = $8 RETURNING *")
+        .bind(value.department_id.into_uuid())
+        .bind(value.position_id.into_uuid())
+        .bind(value.manager_employment_id.map(EmploymentId::into_uuid))
+        .bind(employment_status_name(value.status))
+        .bind(value.ended_at)
+        .bind(value.id.into_uuid()).bind(value.version).bind(value.agent_id.into_uuid())
+        .fetch_optional(&mut *self.tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+        read_employment(row)
+    }
+
+    async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()> {
+        self.company.as_ref().ok_or(StoreError::NotInitialized)?;
+        let (kind, human, agent) = match entry.actor {
+            Actor::Human(id) => ("human", Some(id.into_uuid()), None),
+            Actor::Agent(id) => ("agent", None, Some(id.into_uuid())),
+            Actor::System => ("system", None, None),
+        };
+        sqlx::query(
+            "INSERT INTO audit_records (actor_type,actor_human_id,actor_agent_id,action,
+                     target_type,target_id,before,after,reason,request_id)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(kind)
+        .bind(human)
+        .bind(agent)
+        .bind(&entry.action)
+        .bind(&entry.target_type)
+        .bind(entry.target_id)
+        .bind(&entry.before)
+        .bind(&entry.after)
+        .bind(&entry.reason)
+        .bind(entry.request_id)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+    async fn commit(self) -> StoreResult<()> {
+        self.tx.commit().await.map_err(db_error)
+    }
+    async fn rollback(self) -> StoreResult<()> {
+        self.tx.rollback().await.map_err(db_error)
+    }
+}

@@ -1,0 +1,92 @@
+//! 组织仓储。一次组织变更的读写与审计共用同一事务，出错时回滚。
+
+use ai_company_domain::{
+    Agent, AgentId, Company, Department, DepartmentId, DomainError, Employment, EmploymentId,
+    HumanId, Position, PositionId,
+};
+use async_trait::async_trait;
+use serde_json::Value;
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("company is not initialized")]
+    NotInitialized,
+    #[error("company already exists")]
+    CompanyExists,
+    #[error("root department already exists")]
+    RootDepartmentConflict,
+    #[error("active root leader already exists")]
+    RootLeaderConflict,
+    #[error("agent already has an unended employment")]
+    EmploymentConflict,
+    #[error("resource changed or no longer exists")]
+    StaleVersion,
+    #[error("constraint violation: {0}")]
+    Constraint(String),
+    #[error(transparent)]
+    Invalid(#[from] DomainError),
+    #[error("database operation failed")]
+    Database(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+#[derive(Debug, Clone, Copy)]
+pub enum Actor {
+    Human(HumanId),
+    Agent(AgentId),
+    System,
+}
+
+pub struct AuditEntry {
+    pub actor: Actor,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: Uuid,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+    pub reason: Option<String>,
+    pub request_id: Uuid,
+}
+
+#[async_trait]
+pub trait OrganizationStore: Send + Sync {
+    type Transaction: OrganizationTransaction;
+
+    /// 锁定唯一公司行直至事务结束。尚未初始化时通过唯一索引串行化创建。
+    async fn begin(&self) -> StoreResult<Self::Transaction>;
+}
+
+#[async_trait]
+pub trait OrganizationTransaction: Send + Sized {
+    async fn active_human(&mut self, id: HumanId) -> StoreResult<bool>;
+    async fn company(&mut self) -> StoreResult<Option<Company>>;
+    async fn insert_company(&mut self, value: &Company) -> StoreResult<Company>;
+    async fn update_company(&mut self, value: &Company) -> StoreResult<Company>;
+
+    async fn agent(&mut self, id: AgentId) -> StoreResult<Option<Agent>>;
+    async fn insert_agent(&mut self, value: &Agent) -> StoreResult<Agent>;
+    async fn update_agent(&mut self, value: &Agent) -> StoreResult<Agent>;
+
+    async fn departments(&mut self) -> StoreResult<Vec<Department>>;
+    async fn department_in_use(&mut self, id: DepartmentId) -> StoreResult<bool>;
+    async fn department(&mut self, id: DepartmentId) -> StoreResult<Option<Department>>;
+    async fn insert_department(&mut self, value: &Department) -> StoreResult<Department>;
+    async fn update_department(&mut self, value: &Department) -> StoreResult<Department>;
+
+    async fn positions(&mut self) -> StoreResult<Vec<Position>>;
+    async fn position_in_use(&mut self, id: PositionId) -> StoreResult<bool>;
+    async fn position(&mut self, id: PositionId) -> StoreResult<Option<Position>>;
+    async fn insert_position(&mut self, value: &Position) -> StoreResult<Position>;
+    async fn update_position(&mut self, value: &Position) -> StoreResult<Position>;
+
+    async fn employment(&mut self, id: EmploymentId) -> StoreResult<Option<Employment>>;
+    async fn insert_employment(&mut self, value: &Employment) -> StoreResult<Employment>;
+    async fn update_employment(&mut self, value: &Employment) -> StoreResult<Employment>;
+
+    async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()>;
+    async fn commit(self) -> StoreResult<()>;
+    async fn rollback(self) -> StoreResult<()>;
+}
