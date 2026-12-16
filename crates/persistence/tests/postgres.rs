@@ -1,3 +1,5 @@
+#[path = "postgres/employees.rs"]
+mod employees;
 #[path = "postgres/organization.rs"]
 mod organization;
 

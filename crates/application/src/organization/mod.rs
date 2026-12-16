@@ -1,7 +1,10 @@
 //! 单公司组织管理。调用方从可信上下文传入人类身份，事务内验证所有权。
 
 mod departments;
+mod employees;
 mod positions;
+
+pub use employees::{Assignment, EmployeeDetail, EmployeeProfile};
 
 use crate::ports::{Actor, AuditEntry, OrganizationStore, OrganizationTransaction, StoreError};
 use ai_company_domain::{Company, CompanyId, Department, EntityStatus, HumanId};
@@ -19,6 +22,24 @@ pub enum OrganizationError {
     Forbidden,
     #[error("name or title cannot be blank")]
     BlankName,
+    #[error(transparent)]
+    InvalidEmployment(#[from] ai_company_domain::DomainError),
+    #[error("employee not found")]
+    AgentNotFound,
+    #[error("employment not found")]
+    EmploymentNotFound,
+    #[error("profile edits require an unended employment")]
+    NoCurrentEmployment,
+    #[error("manager must have an active employment")]
+    InactiveManager,
+    #[error("an active root leader must remain in the root department")]
+    InvalidRootLeader,
+    #[error("reporting cycle")]
+    ReportingCycle,
+    #[error("reassign direct reports first")]
+    HasReports,
+    #[error("replace or clear the department leader first")]
+    DepartmentLeader,
     #[error("department not found")]
     DepartmentNotFound,
     #[error("position not found")]

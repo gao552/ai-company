@@ -207,6 +207,19 @@ impl Employment {
         Ok(())
     }
 
+    /// 调岗和晋升沿用同一份任职及入职时间。
+    pub fn reassign(
+        &mut self,
+        department: DepartmentId,
+        position: PositionId,
+        manager: Option<EmploymentId>,
+    ) -> Result<(), DomainError> {
+        self.set_manager(manager)?;
+        self.0.department_id = department;
+        self.0.position_id = position;
+        Ok(())
+    }
+
     pub fn suspend(&mut self) -> Result<(), DomainError> {
         self.ensure_transition(EmploymentStatus::Suspended)?;
         self.0.status = EmploymentStatus::Suspended;

@@ -9,7 +9,7 @@ pub enum DomainError {
     #[error("department cannot be its own parent")]
     SelfParent,
 
-    #[error("ended employment cannot change manager")]
+    #[error("ended employment cannot be reassigned")]
     EndedEmployment,
 
     #[error("version must be positive")]

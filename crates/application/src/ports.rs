@@ -2,7 +2,7 @@
 
 use ai_company_domain::{
     Agent, AgentId, Company, Department, DepartmentId, DomainError, Employment, EmploymentId,
-    HumanId, Position, PositionId,
+    EmploymentStatus, HumanId, Position, PositionId,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -51,6 +51,20 @@ pub struct AuditEntry {
     pub request_id: Uuid,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmploymentFilter {
+    pub agent_id: Option<AgentId>,
+    pub department_id: Option<DepartmentId>,
+    pub position_id: Option<PositionId>,
+    pub status: Option<EmploymentStatus>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Page {
+    pub offset: u32,
+    pub limit: u32,
+}
+
 #[async_trait]
 pub trait OrganizationStore: Send + Sync {
     type Transaction: OrganizationTransaction;
@@ -82,6 +96,15 @@ pub trait OrganizationTransaction: Send + Sized {
     async fn insert_position(&mut self, value: &Position) -> StoreResult<Position>;
     async fn update_position(&mut self, value: &Position) -> StoreResult<Position>;
 
+    async fn agents(&mut self, filter: EmploymentFilter, page: Page) -> StoreResult<Vec<Agent>>;
+    async fn employment_history(
+        &mut self,
+        filter: EmploymentFilter,
+        page: Page,
+    ) -> StoreResult<Vec<Employment>>;
+    async fn current_employment(&mut self, agent: AgentId) -> StoreResult<Option<Employment>>;
+    async fn active_root(&mut self) -> StoreResult<Option<EmploymentId>>;
+    async fn has_reports(&mut self, manager: EmploymentId) -> StoreResult<bool>;
     async fn employment(&mut self, id: EmploymentId) -> StoreResult<Option<Employment>>;
     async fn insert_employment(&mut self, value: &Employment) -> StoreResult<Employment>;
     async fn update_employment(&mut self, value: &Employment) -> StoreResult<Employment>;

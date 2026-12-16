@@ -1,5 +1,6 @@
 use ai_company_application::ports::{
-    Actor, AuditEntry, OrganizationStore, OrganizationTransaction, StoreError, StoreResult,
+    Actor, AuditEntry, EmploymentFilter, OrganizationStore, OrganizationTransaction, Page,
+    StoreError, StoreResult,
 };
 use ai_company_domain::{
     Agent, AgentId, Company, CompanyId, Department, DepartmentId, Employment, EmploymentId,
@@ -387,6 +388,83 @@ impl OrganizationTransaction for PgOrganization {
         .map_err(db_error)?
         .ok_or(StoreError::StaleVersion)?;
         read_position(row)
+    }
+
+    async fn agents(&mut self, filter: EmploymentFilter, page: Page) -> StoreResult<Vec<Agent>> {
+        // 先选定当前任职（离职后取最后一份），再过滤，避免旧任职重复命中。
+        sqlx::query(
+            "SELECT a.* FROM agents a LEFT JOIN LATERAL (
+            SELECT department_id, position_id, status FROM employments WHERE agent_id=a.id
+            ORDER BY (ended_at IS NULL) DESC, joined_at DESC, created_at DESC, id DESC LIMIT 1
+        ) e ON true WHERE ($1::uuid IS NULL OR a.id=$1)
+            AND ($2::uuid IS NULL OR e.department_id=$2)
+            AND ($3::uuid IS NULL OR e.position_id=$3)
+            AND ($4::text IS NULL OR e.status=$4)
+            ORDER BY a.created_at, a.id LIMIT $5 OFFSET $6",
+        )
+        .bind(filter.agent_id.map(AgentId::into_uuid))
+        .bind(filter.department_id.map(DepartmentId::into_uuid))
+        .bind(filter.position_id.map(PositionId::into_uuid))
+        .bind(filter.status.map(employment_status_name))
+        .bind(i64::from(page.limit))
+        .bind(i64::from(page.offset))
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(read_agent)
+        .collect()
+    }
+
+    async fn employment_history(
+        &mut self,
+        filter: EmploymentFilter,
+        page: Page,
+    ) -> StoreResult<Vec<Employment>> {
+        sqlx::query(
+            "SELECT * FROM employments WHERE ($1::uuid IS NULL OR agent_id=$1)
+            AND ($2::uuid IS NULL OR department_id=$2)
+            AND ($3::uuid IS NULL OR position_id=$3)
+            AND ($4::text IS NULL OR status=$4)
+            ORDER BY joined_at DESC, created_at DESC, id DESC LIMIT $5 OFFSET $6",
+        )
+        .bind(filter.agent_id.map(AgentId::into_uuid))
+        .bind(filter.department_id.map(DepartmentId::into_uuid))
+        .bind(filter.position_id.map(PositionId::into_uuid))
+        .bind(filter.status.map(employment_status_name))
+        .bind(i64::from(page.limit))
+        .bind(i64::from(page.offset))
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(read_employment)
+        .collect()
+    }
+
+    async fn current_employment(&mut self, agent: AgentId) -> StoreResult<Option<Employment>> {
+        sqlx::query("SELECT * FROM employments WHERE agent_id=$1 AND ended_at IS NULL")
+            .bind(agent.into_uuid())
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(db_error)?
+            .map(read_employment)
+            .transpose()
+    }
+
+    async fn active_root(&mut self) -> StoreResult<Option<EmploymentId>> {
+        sqlx::query_scalar(
+            "SELECT id FROM employments WHERE status='active' AND manager_employment_id IS NULL",
+        )
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_error)
+        .map(|id| id.map(EmploymentId::from_uuid))
+    }
+
+    async fn has_reports(&mut self, manager: EmploymentId) -> StoreResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM employments WHERE manager_employment_id=$1 AND ended_at IS NULL)")
+            .bind(manager.into_uuid()).fetch_one(&mut *self.tx).await.map_err(db_error)
     }
 
     async fn employment(&mut self, id: EmploymentId) -> StoreResult<Option<Employment>> {

@@ -5,7 +5,7 @@ use ai_company_domain::{DepartmentId, EntityStatus, HumanId};
 use ai_company_persistence::Database;
 use tokio::sync::Barrier;
 
-async fn human(db: &Database) -> HumanId {
+pub(super) async fn human(db: &Database) -> HumanId {
     HumanId::from_uuid(
         sqlx::query_scalar(
             "INSERT INTO human_principals(display_name) VALUES('owner') RETURNING id",
@@ -16,7 +16,7 @@ async fn human(db: &Database) -> HumanId {
     )
 }
 
-async fn audits(db: &Database) -> i64 {
+pub(super) async fn audits(db: &Database) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM audit_records")
         .fetch_one(db.pool())
         .await
