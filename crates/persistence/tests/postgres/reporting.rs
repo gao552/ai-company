@@ -49,3 +49,48 @@ async fn query_and_change_manager() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn department_leader_must_be_an_active_member() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let d = svc
+            .create_department(job.department_id, "设计", "")
+            .await
+            .unwrap();
+        let post = Assignment {
+            department_id: d.id,
+            manager_id: Some(root),
+            ..job
+        };
+        let (_, a) = svc.hire(profile("甲"), post).await.unwrap();
+        let (_, b) = svc.hire(profile("乙"), post).await.unwrap();
+        let a = a.snapshot().id;
+        let b = b.snapshot().id;
+        assert!(matches!(
+            svc.set_department_leader(d.id, 1, Some(root)).await,
+            Err(Error::InvalidDepartmentLeader)
+        ));
+        svc.set_department_leader(d.id, 1, Some(a)).await.unwrap();
+        assert!(matches!(
+            svc.suspend(a, 1).await,
+            Err(Error::DepartmentLeader)
+        ));
+        svc.set_department_leader(d.id, 2, Some(b)).await.unwrap();
+        assert_eq!(svc.department_leader(d.id).await.unwrap(), Some(b));
+        assert_eq!(svc.direct_manager(a).await.unwrap(), Some(root));
+        svc.suspend(a, 1).await.unwrap();
+        assert!(matches!(
+            svc.set_department_leader(d.id, 3, Some(a)).await,
+            Err(Error::InvalidDepartmentLeader)
+        ));
+        svc.end_employment(a, 2).await.unwrap();
+        assert!(matches!(
+            svc.set_department_leader(d.id, 3, Some(a)).await,
+            Err(Error::InvalidDepartmentLeader)
+        ));
+        svc.set_department_leader(d.id, 3, None).await.unwrap();
+        assert_eq!(svc.department_leader(d.id).await.unwrap(), None);
+    }
+    with_db(check).await;
+}

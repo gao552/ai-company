@@ -1,6 +1,6 @@
 use super::{editable, name, OrganizationError, OrganizationService, Result};
 use crate::ports::{OrganizationStore, OrganizationTransaction};
-use ai_company_domain::{Department, DepartmentId, EntityStatus};
+use ai_company_domain::{Department, DepartmentId, EmploymentId, EntityStatus};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -59,6 +59,43 @@ fn subtree(
 }
 
 impl<S: OrganizationStore> OrganizationService<'_, S> {
+    pub async fn department_leader(&self, id: DepartmentId) -> Result<Option<EmploymentId>> {
+        Ok(self.department(id).await?.leader_employment_id)
+    }
+
+    pub async fn set_department_leader(
+        &self,
+        id: DepartmentId,
+        version: i32,
+        leader: Option<EmploymentId>,
+    ) -> Result<Department> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let mut dept = get(&mut tx, id).await?;
+        editable(dept.status, dept.version, version)?;
+        if let Some(next) = leader {
+            let employment = tx
+                .employment(next)
+                .await?
+                .ok_or(OrganizationError::EmploymentNotFound)?;
+            if !employment.is_active() || employment.snapshot().department_id != id {
+                return Err(OrganizationError::InvalidDepartmentLeader);
+            }
+        }
+        let before = snapshot(&dept);
+        dept.leader_employment_id = leader;
+        let saved = tx.update_department(&dept).await?;
+        self.record(
+            tx,
+            "department.leader_changed",
+            "department",
+            id.into_uuid(),
+            Some(before),
+            snapshot(&saved),
+        )
+        .await?;
+        Ok(saved)
+    }
+
     pub async fn department(&self, id: DepartmentId) -> Result<Department> {
         let (mut tx, _) = self.owner_transaction().await?;
         let item = get(&mut tx, id).await?;

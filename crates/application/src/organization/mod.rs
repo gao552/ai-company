@@ -41,6 +41,8 @@ pub enum OrganizationError {
     HasReports,
     #[error("replace or clear the department leader first")]
     DepartmentLeader,
+    #[error("department leader must be an active member")]
+    InvalidDepartmentLeader,
     #[error("department not found")]
     DepartmentNotFound,
     #[error("position not found")]
