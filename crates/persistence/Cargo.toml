@@ -1,0 +1,9 @@
+[package]
+name = "ai-company-persistence"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ai-company-application = { path = "../application" }
+async-trait.workspace = true
+sqlx.workspace = true

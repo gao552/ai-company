@@ -1,0 +1,9 @@
+[package]
+name = "ai-company-domain"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

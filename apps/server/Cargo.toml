@@ -1,0 +1,15 @@
+[package]
+name = "ai-company-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ai-company-api = { path = "../../crates/api" }
+ai-company-application = { path = "../../crates/application" }
+ai-company-persistence = { path = "../../crates/persistence" }
+anyhow.workspace = true
+axum.workspace = true
+dotenvy.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

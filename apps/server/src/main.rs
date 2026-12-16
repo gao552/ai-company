@@ -1,0 +1,94 @@
+mod config;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use ai_company_api::{router, AppState};
+use ai_company_application::HealthProbe;
+use ai_company_persistence::Database;
+use anyhow::{Context, Result};
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    dotenvy::dotenv().ok();
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let config = config::Config::from_env()?;
+    tracing::info!(
+        host = %config.host,
+        port = config.port,
+        "starting ai-company-server"
+    );
+
+    let database = Arc::new(
+        Database::connect(&config.database_url, config.database_max_connections)
+            .await
+            .context("failed to connect to PostgreSQL")?,
+    );
+
+    if config.run_migrations {
+        database
+            .migrate(&config.migrations_dir)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to run migrations from {}",
+                    config.migrations_dir.display()
+                )
+            })?;
+        tracing::info!(
+            migrations_dir = %config.migrations_dir.display(),
+            "migrations are up to date"
+        );
+    }
+
+    let health: Arc<dyn HealthProbe> = database;
+    let app = router(AppState::new(health));
+
+    let addr = SocketAddr::new(config.host, config.port);
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind {addr}"))?;
+    tracing::info!(%addr, "ai-company-server is listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("server stopped unexpectedly")?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "failed to install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to install SIGTERM handler");
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    tracing::info!("shutdown signal received");
+}

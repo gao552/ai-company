@@ -1,0 +1,115 @@
+# AI Company — Stage 1
+
+第一阶段“公司内核”的 Rust 实现。当前完成 T01 工程骨架与 T02 领域层；T03 的数据库迁移尚未加入。
+
+设计依据在同工作区的 `../ai-company-framework/ai_company_framework_v0.2.md`。
+
+## 当前已实现
+
+- Cargo workspace：`domain` / `application` / `persistence` / `api` / `apps/server`
+- T01：
+  - 环境变量配置（支持 `.env`）
+  - Tracing 日志
+  - PostgreSQL 连接池（SQLx）
+  - 启动时可选执行迁移（目前没有业务迁移，SQLx 仍会检查或创建 `_sqlx_migrations` 表）
+  - `GET /health`，返回数据库连通状态
+  - Ctrl+C 优雅退出
+- T02：
+  - ID newtype：`HumanId`、`CompanyId`、`AgentId`、`DepartmentId`、`PositionId`、`EmploymentId`
+  - 实体：`Agent`、`Company`、`Department`、`Position`、`Employment`
+  - 状态：`EntityStatus`、`EmploymentStatus`
+  - 领域错误与任职状态转换：`Active ↔ Suspended`，`Active/Suspended → Ended`，`Ended` 不可恢复
+  - 纯领域单元测试
+- 应用端口：`HealthProbe`
+- API 路由及 `HealthProbe` 成功/失败关系测试
+
+`HumanPrincipal` 和 `AuditRecord` 的领域类型将在 T07（认证、审计与 REST API）实现，不提前造空壳。
+
+## 环境要求
+
+- Rust stable
+- PostgreSQL 16+
+- Windows 使用 GNU 工具链时，请安装 MinGW-w64 并将 gcc 加入 PATH。若链接器无法处理中文路径，可将 `CARGO_TARGET_DIR` 指向纯 ASCII 路径。
+
+## 快速开始
+
+1. 启动 PostgreSQL，用管理员连接 psql，在新环境中创建开发账号和数据库。按提示输入开发密码。已有对应账号和数据库时可跳过。
+
+   ```sql
+   CREATE ROLE ai_company LOGIN;
+   \password ai_company
+   CREATE DATABASE ai_company OWNER ai_company;
+   ```
+
+2. 在工作区根目录准备本地配置。已有 `.env` 时保留原文件。
+
+   ```powershell
+   if (!(Test-Path .env)) { Copy-Item .env.example .env }
+   ```
+
+   将 `.env` 中的 `REPLACE_WITH_PASSWORD` 替换为开发账号密码，特殊字符需按 URL 百分号编码。使用已有数据库时同步调整用户名、地址、端口和库名。不要提交真实凭据。
+
+3. 在工作区根目录启动服务。
+
+   ```powershell
+   cargo run -p ai-company-server
+   ```
+
+4. 在另一个终端检查数据库连通性。
+
+   ```powershell
+   Invoke-RestMethod http://127.0.0.1:8080/health
+   ```
+
+   正常返回 `{"status":"ok","database":"up"}`。启动时数据库连接或迁移失败会导致进程退出，HTTP 端口不会监听。启动后若探测失败，接口返回 HTTP 503 和 `{"status":"degraded","database":"down"}`。
+
+## 任职与持久化
+
+入职和重新入职使用 `Employment::new` 生成新任职 ID。通过 `snapshot()` 只读访问当前记录，仓储读取已有记录时使用 `Employment::restore` 校验快照。离职后不能恢复任职或修改上级。部门写入前调用 `Department::validate` 检查自身引用。
+
+版本使用与 PostgreSQL `integer` 对应的 `i32`，从 1 开始。T03 仓储负责在同一次更新中匹配旧版本、递增版本并刷新 `updated_at`，返回写入后的记录。领域操作不提前递增版本。
+
+## 环境变量
+
+| 变量 | 必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `HOST` | 否 | `127.0.0.1` | 监听地址 |
+| `PORT` | 否 | `8080` | 监听端口 |
+| `DATABASE_URL` | 是 | — | PostgreSQL 连接串，不要提交真实凭据 |
+| `DATABASE_MAX_CONNECTIONS` | 否 | `10` | 连接池上限，必须 ≥ 1 |
+| `RUN_MIGRATIONS` | 否 | `true` | 启动时是否执行 `MIGRATIONS_DIR` 下的迁移 |
+| `MIGRATIONS_DIR` | 否 | `./migrations` | 迁移目录 |
+| `RUST_LOG` | 否 | `info` | tracing 过滤规则 |
+
+## 验证命令
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+服务启动与数据库连通的冒烟验证需要真实 PostgreSQL：
+
+```powershell
+cargo run -p ai-company-server
+# 另一个终端
+Invoke-RestMethod http://127.0.0.1:8080/health
+```
+
+## 结构
+
+```text
+apps/server                 # 组合根：配置、启动、优雅退出
+crates/domain               # 纯领域模型，不依赖 axum/sqlx
+crates/application          # 应用端口与用例边界（当前只有 HealthProbe）
+crates/persistence          # SQLx/PostgreSQL 实现
+crates/api                  # HTTP 路由与传输层
+migrations                  # T03 加入第一阶段 SQLx 迁移
+```
+
+依赖方向：`api → application → domain`；`persistence` 实现 `application` 端口；`apps/server` 负责装配。
+
+## 第一阶段边界
+
+本阶段只做组织内核与身份/任职模型，不接入 LLM、记忆、通信、会议、任务调度或运行时。当前代码也不会自行创建公司或员工。
