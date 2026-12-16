@@ -590,6 +590,49 @@ impl OrganizationTransaction for PgOrganization {
         Ok(())
     }
 
+    async fn audits(
+        &mut self,
+        page: Page,
+    ) -> StoreResult<Vec<ai_company_application::ports::AuditRecord>> {
+        use ai_company_application::ports::AuditRecord;
+        let rows = sqlx::query(
+            "SELECT * FROM audit_records ORDER BY occurred_at DESC,id DESC LIMIT $1 OFFSET $2",
+        )
+        .bind(i64::from(page.limit))
+        .bind(i64::from(page.offset))
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|r| {
+                let actor = match r.try_get("actor_type").map_err(db_error)? {
+                    "human" => Actor::Human(HumanId::from_uuid(
+                        r.try_get("actor_human_id").map_err(db_error)?,
+                    )),
+                    "agent" => Actor::Agent(AgentId::from_uuid(
+                        r.try_get("actor_agent_id").map_err(db_error)?,
+                    )),
+                    "system" => Actor::System,
+                    _ => return Err(StoreError::Constraint("audit_actor_shape_check".into())),
+                };
+                Ok(AuditRecord {
+                    id: r.try_get("id").map_err(db_error)?,
+                    occurred_at: r.try_get("occurred_at").map_err(db_error)?,
+                    entry: AuditEntry {
+                        actor,
+                        action: r.try_get("action").map_err(db_error)?,
+                        target_type: r.try_get("target_type").map_err(db_error)?,
+                        target_id: r.try_get("target_id").map_err(db_error)?,
+                        before: r.try_get("before").map_err(db_error)?,
+                        after: r.try_get("after").map_err(db_error)?,
+                        reason: r.try_get("reason").map_err(db_error)?,
+                        request_id: r.try_get("request_id").map_err(db_error)?,
+                    },
+                })
+            })
+            .collect()
+    }
+
     async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()> {
         self.company.as_ref().ok_or(StoreError::NotInitialized)?;
         let (kind, human, agent) = match entry.actor {

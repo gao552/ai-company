@@ -54,9 +54,11 @@ dependencies = [
 name = "ai-company-persistence"
 version = "0.1.0"
 dependencies = [
+ "ai-company-api",
  "ai-company-application",
  "ai-company-domain",
  "async-trait",
+ "axum",
  "chrono",
  "hex",
  "rand",
@@ -64,6 +66,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "tokio",
+ "tower",
  "uuid",
 ]
 

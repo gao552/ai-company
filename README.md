@@ -1,6 +1,6 @@
 # AI Company — Stage 1
 
-第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。已完成 T01 工程骨架、T02 领域层、T03 数据库迁移与仓储、T04 组织管理、T05 员工任职服务和 T06 汇报关系与继任。
+第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。已完成 T01 工程骨架、T02 领域层、T03 数据库迁移与仓储、T04 组织管理、T05 员工任职服务、T06 汇报关系与继任和 T07 本地管理 API。
 
 设计依据见 [第一阶段设计文档](docs/ai_company_framework_v0.2.md)。
 
@@ -36,10 +36,9 @@
   - 查询上级、直属下属、汇报链与根负责人，任免部门负责人
   - 批量调整汇报关系，校验连通性与循环引用
   - 管理者离职、停用或调岗时在同一事务内完成继任，支持根负责人更换
-- 应用端口：`HealthProbe`
-- API 路由及 `HealthProbe` 成功/失败关系测试
-
-`HumanPrincipal` 和 `AuditRecord` 的领域类型将在 T07（认证、审计与 REST API）实现，不提前造空壳。
+- T07
+  - 人类所有者本地令牌、权限校验、请求幂等与版本冲突处理
+  - 公司、部门、岗位、员工、任职、汇报和审计 REST API
 
 ## 环境要求
 
@@ -79,9 +78,54 @@
 
    正常返回 `{"status":"ok","database":"up"}`。启动时数据库连接或迁移失败会导致进程退出，HTTP 端口不会监听。启动后若探测失败，接口返回 HTTP 503 和 `{"status":"degraded","database":"down"}`。
 
+## 本地管理 API
+
+首次在工作区根目录执行以下命令，使用与服务相同的数据库。首次签发只允许执行一次。命令将令牌写到标准输出，下面的 PowerShell 示例将它接收到变量，避免展示明文。请安全保管，勿放入项目、请求 URL 或日志。已有关联所有者的公司升级后直接使用 `rotate-token`。
+
+```powershell
+$token = cargo run -q -p ai-company-server -- init-owner "所有者"
+$base = 'http://127.0.0.1:8080/v1'
+$auth = @{ Authorization = "Bearer $token" }
+$headers = $auth.Clone()
+$headers['Idempotency-Key'] = [guid]::NewGuid().ToString()
+$body = @{ name = '示例公司'; root_name = '管理层' } | ConvertTo-Json
+Invoke-RestMethod "$base/company" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $body
+Invoke-RestMethod "$base/company" -Headers $auth
+```
+
+本机管理令牌有效期 90 天。`cargo run -q -p ai-company-server -- revoke-token` 吊销当前令牌。`$token = cargo run -q -p ai-company-server -- rotate-token` 轮换或补发，成功后重新构造请求头。只有拥有管理数据库访问权限的本地操作者应执行这些命令。
+
+- 仅监听回环地址。`/health` 无需认证，所有 `/v1` 路由仅允许启用的人类所有者，暂不签发 AI 员工凭证。
+- 每次新增操作使用新的 `Idempotency-Key`（1 至 200 个字符）。重试保持方法、路径、查询串、请求体字节和版本不变，重放首次成功响应。复用相同键提交不同请求返回 409。
+- PATCH、PUT 及归档、停用、恢复、结束和交接操作传入 `If-Match: "1"`，数字使用当前资源版本。缺少版本返回 428，过期返回 412。批量改上级在每项传版本。
+- 错误响应包含 `error.code` 和 `error.request_id`。响应头 `X-Request-Id` 标识本次请求。成功写入可通过审计中的请求 ID 追踪，重试不会新增审计。
+- [基础路由清单](docs/ai_company_framework_v0.2.md#11-第一阶段-api) 与[接口测试示例](crates/persistence/tests/postgres/api.rs)。员工、任职、审计查询支持 `limit`（默认 50，最多 200）和 `offset`（默认 0）。
+
+招聘请求使用 `POST /v1/agents`，首位员工的上级为空。重新入职使用 `POST /v1/employments`，提交 `agent_id` 和相同结构的 `assignment`。
+
+```json
+{
+  "name": "林远",
+  "biography": "产品研发与管理",
+  "personality": "冷静",
+  "assignment": {
+    "department_id": "根部门 UUID",
+    "position_id": "岗位 UUID",
+    "manager_employment_id": null
+  }
+}
+```
+
+| 方法及路径 | 输入 |
+|---|---|
+| GET `/v1/employments/{id}/reporting-chain` | 从直属上级到根负责人 |
+| GET `/v1/employments/{id}/direct-reports` | 未结束的直属下属 |
+| POST `/v1/employments/reassign-reports` | 数组，每项含 `employment_id`、`version`、`manager_employment_id` |
+| POST `/v1/employments/{id}/handover` | 原任职版本放入 If-Match，正文含 `successor_id`、`successor_version`、`departure`。可选 `successor_position_id`，兼任部门负责人时须给出 `department_version`。离任方式为 `"end"`、`"suspend"` 或 `{"transfer":{...}}`，transfer 的值采用 assignment 结构 |
+
 ## 组织管理服务
 
-[OrganizationService](crates/application/src/organization/mod.rs) 是 Rust 应用层入口。调用方从可信身份上下文传入已存在且启用的人类 ID。初始化时指定公司名称、描述和根部门名称，之后仅所有者可管理组织。当前 HTTP 服务仅提供 `/health`，认证及管理接口在 T07 接入。
+[OrganizationService](crates/application/src/organization/mod.rs) 是 Rust 应用层入口。调用方从可信身份上下文传入已存在且启用的人类 ID。初始化时指定公司名称、描述和根部门名称，之后仅所有者可管理组织。HTTP 管理请求在通过身份校验后进入同一应用服务。
 
 `create_department` 必须指定父部门。`update_department` 接收更新后的名称、描述和父部门 ID，只有根部门的父部门可以为空。部门树只显示未归档部门，部门和岗位列表包含归档记录。修改与归档均需传入当前版本。未归档子部门或未结束任职会阻止部门归档，未结束任职也会阻止岗位归档。
 
@@ -111,7 +155,7 @@
 
 | 变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
-| `HOST` | 否 | `127.0.0.1` | 监听地址 |
+| `HOST` | 否 | `127.0.0.1` | 仅支持回环地址 |
 | `PORT` | 否 | `8080` | 监听端口 |
 | `DATABASE_URL` | 是 | — | PostgreSQL 连接串，不要提交真实凭据 |
 | `DATABASE_MAX_CONNECTIONS` | 否 | `10` | 连接池上限，必须 ≥ 1 |

@@ -163,6 +163,13 @@ impl<'a, S: OrganizationStore> OrganizationService<'a, S> {
         Ok((company, root))
     }
 
+    pub async fn audits(&self, page: crate::ports::Page) -> Result<Vec<crate::ports::AuditRecord>> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let records = tx.audits(page).await?;
+        self.store.finish(tx).await?;
+        Ok(records)
+    }
+
     pub async fn company(&self) -> Result<Company> {
         let (tx, company) = self.owner_transaction().await?;
         self.store.finish(tx).await?;

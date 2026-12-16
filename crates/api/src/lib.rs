@@ -1,5 +1,6 @@
 //! HTTP 传输层。
 
+mod audit;
 pub mod auth;
 mod company;
 mod employees;
@@ -78,6 +79,7 @@ where
 {
     use axum::middleware::{from_fn, from_fn_with_state};
     let routes = company::routes::<S::Transaction>()
+        .route("/audit-records", get(audit::list::<S::Transaction>))
         .merge(reporting::routes::<S::Transaction>())
         .merge(employees::routes::<S::Transaction>())
         .fallback(|| async { StatusCode::NOT_FOUND })

@@ -46,6 +46,12 @@ pub enum Actor {
     System,
 }
 
+pub struct AuditRecord {
+    pub id: Uuid,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+    pub entry: AuditEntry,
+}
+
 pub struct AuditEntry {
     pub actor: Actor,
     pub action: String,
@@ -134,6 +140,7 @@ pub trait OrganizationTransaction: Send + Sized {
         key: &str,
         response: &crate::request::SavedResponse,
     ) -> StoreResult<()>;
+    async fn audits(&mut self, page: Page) -> StoreResult<Vec<AuditRecord>>;
     async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()>;
     async fn commit(self) -> StoreResult<()>;
     async fn rollback(self) -> StoreResult<()>;
