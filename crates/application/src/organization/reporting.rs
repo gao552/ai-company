@@ -11,6 +11,13 @@ async fn current(tx: &mut impl OrganizationTransaction, id: EmploymentId) -> Res
 }
 
 impl<S: OrganizationStore> OrganizationService<'_, S> {
+    pub async fn current_employments(&self) -> Result<Vec<Employment>> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let rows = tx.unended_employments().await?;
+        self.store.finish(tx).await?;
+        Ok(rows)
+    }
+
     pub async fn root_leader(&self) -> Result<Option<EmploymentId>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let root = tx.active_root().await?;
