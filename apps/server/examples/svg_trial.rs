@@ -2,6 +2,7 @@
 mod runtime;
 use ai_company_application::{
     context::{Fragment, Requirement, Source, TaskBrief},
+    delivery::{Binding, DeliveryStore},
     organization::{Assignment, EmployeeProfile, OrganizationService},
     runtime::{RuntimeStore, Work},
     task::{Proposal, TaskService, TaskStore},
@@ -35,6 +36,12 @@ async fn decide(db: &Database, e: EmploymentId, work: Work<'_>, label: &str) -> 
             "{}",
             json!({"label":label,"state":s.state,"progress":s.progress,"input":s.input_tokens,"output":s.output_tokens})
         );
+        if let Work::Execute(task) = work {
+            let runs = db.work_files(e, task).await?;
+            if let Some(svg) = runs[0]["files"]["result.svg"].as_str() {
+                return Ok(svg.to_owned());
+            }
+        }
         return Ok(s.progress);
     }
 }
@@ -49,10 +56,18 @@ async fn main() -> Result<()> {
     );
     let db = Arc::new(Database::connect(&url, 6).await?);
     db.migrate("migrations").await?;
-    let human: HumanId = env::var("TRIAL_HUMAN")?.parse()?;
+    let live = env::var("TRIAL_DELIVERY").as_deref() == Ok("1");
+    let human: HumanId = if live {
+        use ai_company_application::ports::CredentialStore;
+        let token = db.init_owner("trial").await?;
+        db.authenticate(&token).await?.unwrap().human
+    } else {
+        env::var("TRIAL_HUMAN")?.parse()?
+    };
     let org = OrganizationService::new(db.as_ref(), human);
     let (_, root) = org.initialize("虚拟画室", "", "总办").await?;
     let mut staff = vec![];
+    let mut departments = vec![];
     for (name, department, title) in [
         ("阿岚", "总办", "副 CEO"),
         ("小七", "算法部", "算法负责人"),
@@ -81,6 +96,7 @@ async fn main() -> Result<()> {
         let id = emp.snapshot().id;
         org.set_department_leader(dept.id, dept.version, Some(id))
             .await?;
+        departments.push(dept.id);
         staff.push(id);
     }
     let d = db.as_ref();
@@ -145,25 +161,29 @@ async fn main() -> Result<()> {
         )
         .await?;
     coordinator.change(task.id, 1, Accept).await?;
-    let meeting = Work::Meeting {
-        topic: original,
-        interface,
-    };
-    let (a, b) = tokio::try_join!(
-        decide(d, staff[1], meeting, "算法部提议"),
-        decide(d, staff[2], meeting, "美术部提议")
-    )?;
-    let combined = format!("{interface} 算法部提议：{a} 美术部提议：{b}。汇总交接约定。");
-    let minutes = decide(
-        d,
-        vp,
-        Work::Meeting {
+    let minutes = if live {
+        "算法交付整数，美术独立画图，验收后仅交接整数。".to_owned()
+    } else {
+        let meeting = Work::Meeting {
             topic: original,
-            interface: &combined,
-        },
-        "总办会议纪要",
-    )
-    .await?;
+            interface,
+        };
+        let (a, b) = tokio::try_join!(
+            decide(d, staff[1], meeting, "算法部提议"),
+            decide(d, staff[2], meeting, "美术部提议")
+        )?;
+        let combined = format!("{interface} 算法部提议：{a} 美术部提议：{b}。汇总交接约定。");
+        decide(
+            d,
+            vp,
+            Work::Meeting {
+                topic: original,
+                interface: &combined,
+            },
+            "总办会议纪要",
+        )
+        .await?
+    };
     coordinator
         .change(task.id, 2, RecordKickoff(minutes))
         .await?;
@@ -173,7 +193,7 @@ async fn main() -> Result<()> {
             "独立求解并说明理由",
             "最少数量及其证明",
             ["math", "explain"],
-            "整数及证明",
+            "answer",
         ),
         (
             "创作精细 SVG 插画",
@@ -182,7 +202,7 @@ async fn main() -> Result<()> {
             "result.svg",
         ),
     ];
-    let mut plans = vec![];
+    let mut plans: Vec<ai_company_domain::identity::TaskId> = vec![];
     for (i, (objective, criteria, keys, output)) in briefs.iter().enumerate() {
         let person = staff[i + 1];
         let sub = coordinator
@@ -198,9 +218,148 @@ async fn main() -> Result<()> {
                 brief(None, keys, output),
             )
             .await?;
+        if i == 1 && live {
+            d.bind_input(
+                Employee(vp),
+                sub.id,
+                Binding {
+                    expected: 1,
+                    source: plans[0].into_uuid(),
+                    output: "answer".into(),
+                    input: "speech_number".into(),
+                    kind: "integer".into(),
+                    required_at: "integrate".into(),
+                },
+            )
+            .await?;
+        }
         let svc = TaskService::new(d, Employee(person));
-        svc.change(sub.id, 1, Accept).await?;
+        svc.change(sub.id, if i == 1 && live { 2 } else { 1 }, Accept)
+            .await?;
         plans.push(sub.id);
+    }
+    if live {
+        let mut workers = vec![];
+        for (i, leader) in staff[1..].iter().enumerate() {
+            let dept = departments[i + 1];
+            let title = if i == 0 {
+                "算法专员"
+            } else {
+                "美术专员"
+            };
+            let role = org.create_position(title, vec![]).await?;
+            let (_, emp) = org
+                .hire(
+                    EmployeeProfile {
+                        name: title.into(),
+                        biography: String::new(),
+                        personality: String::new(),
+                    },
+                    Assignment {
+                        department_id: dept,
+                        position_id: role.id,
+                        manager_id: Some(*leader),
+                    },
+                )
+                .await?;
+            let worker = emp.snapshot().id;
+            let manager = TaskService::new(d, Employee(*leader));
+            manager
+                .change(
+                    plans[i],
+                    2 + i as i32,
+                    RecordKickoff("独立执行并自检".into()),
+                )
+                .await?;
+            let (goal, criteria, refs, output) = briefs[i];
+            let format = if i == 0 {
+                "首行用 ANSWER=整数，随后简述证明。"
+            } else {
+                "直接返回完整 SVG 源码，气泡内用 __ANSWER__ 表示待填整数。"
+            };
+            let sub = manager
+                .propose_brief(
+                    None,
+                    Proposal {
+                        parent: Some(plans[i]),
+                        candidate: worker,
+                        objective: goal.into(),
+                        criteria: format!("{criteria}。{format}"),
+                        dependencies: vec![],
+                    },
+                    brief(None, &refs, output),
+                )
+                .await?;
+            TaskService::new(d, Employee(worker))
+                .change(sub.id, 1, Accept)
+                .await?;
+            workers.push((worker, sub.id));
+        }
+        let (proof, drawing) = tokio::try_join!(
+            decide(d, workers[0].0, Work::Execute(workers[0].1), "math"),
+            decide(d, workers[1].0, Work::Execute(workers[1].1), "art")
+        )?;
+        let number: i64 = proof
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .strip_prefix("ANSWER=")
+            .ok_or_else(|| anyhow::anyhow!("missing answer"))?
+            .trim()
+            .parse()?;
+        ensure!(
+            number == 21
+                && drawing.contains("__ANSWER__")
+                && drawing.contains("<svg")
+                && drawing.contains("</svg>")
+        );
+        for (i, (worker, id)) in workers.iter().enumerate() {
+            let summary = if i == 0 {
+                proof.clone()
+            } else {
+                "独立画稿".into()
+            };
+            let outputs = if i == 0 {
+                [("answer".into(), json!(number))]
+            } else {
+                [("result.svg".into(), json!(drawing))]
+            };
+            TaskService::new(d, Employee(*worker))
+                .submit(*id, 2, summary, outputs.into())
+                .await?;
+            TaskService::new(d, Employee(staff[i + 1]))
+                .change(*id, 3, Approve)
+                .await?;
+        }
+        ensure!(d
+            .task_inputs(staff[2], plans[1], "integrate")
+            .await
+            .is_err());
+        TaskService::new(d, Employee(staff[1]))
+            .submit(
+                plans[0],
+                3,
+                proof,
+                [("answer".into(), json!(number))].into(),
+            )
+            .await?;
+        coordinator.change(plans[0], 4, Approve).await?;
+        let input = d.task_inputs(staff[2], plans[1], "integrate").await?;
+        ensure!(input == json!({"speech_number":number}));
+        let svg = &drawing[drawing.find("<svg").unwrap()..drawing.rfind("</svg>").unwrap() + 6];
+        let result = svg.replace("__ANSWER__", &input["speech_number"].to_string());
+        TaskService::new(d, Employee(staff[2]))
+            .submit(
+                plans[1],
+                4,
+                "插画".into(),
+                [("result.svg".into(), json!(result))].into(),
+            )
+            .await?;
+        coordinator.change(plans[1], 5, Approve).await?;
+        println!("{}", json!({"handoff":input,"bytes":result.len()}));
+        return Ok(());
     }
     // No staff yet. Request staffing plans without inventing internal meetings.
     tokio::try_join!(

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ai-company-harness = { path = "../../crates/harness" }
 ai-company-domain = { path = "../../crates/domain" }
 ai-company-api = { path = "../../crates/api" }
 ai-company-application = { path = "../../crates/application" }
@@ -19,3 +20,6 @@ hyper = { version = "1", features = ["http1","client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true

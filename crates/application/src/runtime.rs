@@ -154,10 +154,24 @@ pub struct RunStatus {
 pub trait RuntimeStore: Sync {
     async fn enqueue(&self, actor: EmploymentId, work: Work<'_>) -> StoreResult<Uuid>;
     async fn resume(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()>;
+    async fn resume_execution(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()>;
     async fn status(&self, actor: EmploymentId, id: Uuid) -> StoreResult<Option<RunStatus>>;
     async fn ready_agents(&self) -> StoreResult<Vec<AgentId>>;
     async fn next_job(&self, agent: AgentId) -> StoreResult<Option<Job>>;
-    async fn checkpoint(&self, job: &Job, step: &Step) -> StoreResult<()>;
+    async fn checkpoint(&self, job: &Job, step: &Step) -> StoreResult<()> {
+        self.checkpoint_session(job, step, None).await
+    }
+    async fn checkpoint_session(
+        &self,
+        job: &Job,
+        step: &Step,
+        session: Option<&[u8]>,
+    ) -> StoreResult<()>;
+    async fn tool_session(&self, job: &Job) -> StoreResult<Option<Vec<u8>>>;
+    async fn check_execution(&self, job: &Job) -> StoreResult<()>;
+    async fn pause(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()>;
+    async fn work_files(&self, actor: EmploymentId, task: TaskId)
+        -> StoreResult<serde_json::Value>;
 }
 
 /// One queue entry per employee, including employees currently holding a slot.

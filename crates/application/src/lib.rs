@@ -3,6 +3,7 @@
 pub mod approval;
 pub mod calendar;
 pub mod context;
+pub mod delivery;
 pub mod document;
 pub mod employee;
 pub mod health;

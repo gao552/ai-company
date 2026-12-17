@@ -162,6 +162,19 @@ impl RuntimeStore for Database {
                 .await
                 .map_err(db_error)?
                 .ok_or(StoreError::StaleVersion)?;
+                if matches!(work, Work::Execute(_)) {
+                    // Callers racing to start the same task revision share one session.
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 15))")
+                        .bind(id.to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                    if let Some(existing)=sqlx::query_scalar("SELECT id FROM scoped_runtime_jobs WHERE task_id=$1 AND employment_id=$2 AND purpose='execute' ORDER BY queue_position LIMIT 1")
+                        .bind(id).bind(actor.into_uuid()).fetch_optional(&mut *tx).await.map_err(db_error)? {
+                        tx.commit().await.map_err(db_error)?;
+                        return Ok(existing);
+                    }
+                }
                 let brief = crate::task::load_brief(&mut tx, id).await?;
                 let mut data =
                     ContextBuilder::assignment(work, &objective, &criteria, brief.as_ref());
@@ -186,11 +199,35 @@ impl RuntimeStore for Database {
                     .map_err(db_error)?
                     .ok_or(StoreError::StaleVersion)?,
                     Work::Integrate(_) => {
-                        data["deliveries"]=sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('objective',objective,'delivery',delivery) ORDER BY id),'[]')
+                        data["deliveries"]=sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('objective',objective,'delivery',delivery,'outputs',(SELECT outputs FROM latest_submission s WHERE s.task_id=tasks.id)) ORDER BY id),'[]')
                             FROM tasks WHERE parent_id=$1 AND state='completed'")
                             .bind(id).fetch_one(&mut *tx).await.map_err(db_error)?;
                     }
                     _ => {}
+                }
+                if matches!(work, Work::Execute(_) | Work::Integrate(_)) {
+                    let values = crate::delivery::inputs(&mut tx, id, purpose)
+                        .await?
+                        .ok_or(StoreError::StaleVersion)?;
+                    if values != serde_json::json!({}) {
+                        if let Some(serde_json::Value::String(text)) = data.get_mut("work_prompt") {
+                            text.push_str(&format!("\n\n已验收输入：{values}"));
+                        } else {
+                            data["inputs"] = values;
+                        }
+                    }
+                }
+                if matches!(work, Work::Review(_)) {
+                    let outputs: Option<serde_json::Value> = sqlx::query_scalar(
+                        "SELECT outputs FROM latest_submission WHERE task_id=$1",
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                    if let Some(o) = outputs {
+                        data["outputs"] = o;
+                    }
                 }
                 (data, Some(version))
             }
@@ -275,7 +312,63 @@ impl RuntimeStore for Database {
         }))
     }
 
-    async fn checkpoint(&self, job: &Job, step: &Step) -> StoreResult<()> {
+    async fn tool_session(&self, job: &Job) -> StoreResult<Option<Vec<u8>>> {
+        sqlx::query_scalar("SELECT j.tool_session FROM runtime_jobs j JOIN scoped_runtime_jobs s ON s.id=j.id
+            WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' AND j.purpose='execute'")
+            .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps)
+            .fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)
+    }
+
+    async fn check_execution(&self, job: &Job) -> StoreResult<()> {
+        sqlx::query("SELECT 1 FROM scoped_runtime_jobs WHERE id=$1 AND employment_id=$2 AND steps=$3 AND state='ready' AND purpose='execute'")
+            .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps)
+            .fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+        Ok(())
+    }
+
+    async fn resume_execution(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE runtime_jobs j SET state='ready',updated_at=now(),queue_position=DEFAULT
+            FROM scoped_runtime_jobs s WHERE j.id=s.id AND j.id=$1 AND j.employment_id=$2 AND j.purpose='execute'
+            AND j.state IN ('waiting','failed') RETURNING j.id")
+            .bind(id).bind(actor.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+        Ok(())
+    }
+
+    async fn pause(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE runtime_jobs j SET state='waiting',steps=j.steps+1,updated_at=now()
+            FROM scoped_runtime_jobs s WHERE j.id=s.id AND j.employment_id=$1 AND j.id=$2 AND j.purpose='execute' AND j.state='ready' RETURNING j.id")
+            .bind(actor.into_uuid()).bind(id).fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+        Ok(())
+    }
+
+    async fn work_files(
+        &self,
+        actor: EmploymentId,
+        task: TaskId,
+    ) -> StoreResult<serde_json::Value> {
+        let rows=sqlx::query("SELECT j.id,j.state,j.progress,j.input_tokens,j.output_tokens,j.tool_session FROM runtime_jobs j JOIN scoped_runtime_jobs s ON j.id=s.id
+            WHERE j.employment_id=$1 AND j.task_id=$2 AND j.purpose='execute' ORDER BY j.updated_at DESC")
+            .bind(actor.into_uuid()).bind(task.into_uuid()).fetch_all(self.pool()).await.map_err(db_error)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let bytes: Option<Vec<u8>> = row.get("tool_session");
+            let files = match bytes {
+                Some(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .map_err(|e| StoreError::Database(Box::new(e)))?["files"]
+                    .take(),
+                None => serde_json::json!({}),
+            };
+            runs.push(serde_json::json!({"job_id":row.get::<Uuid,_>("id"),"state":row.get::<String,_>("state"),"result":row.get::<String,_>("progress"),"input_tokens":row.get::<i64,_>("input_tokens"),"output_tokens":row.get::<i64,_>("output_tokens"),"files":files}));
+        }
+        Ok(serde_json::Value::Array(runs))
+    }
+
+    async fn checkpoint_session(
+        &self,
+        job: &Job,
+        step: &Step,
+        session: Option<&[u8]>,
+    ) -> StoreResult<()> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let state = match step.outcome {
             Outcome::Done | Outcome::Wait if job.purpose == "plan" => {
@@ -288,7 +381,7 @@ impl RuntimeStore for Database {
         };
         sqlx::query(
             "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,
-            input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now()
+            input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session)
             FROM scoped_runtime_jobs s WHERE s.id=j.id
             AND j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' RETURNING j.id",
         )
@@ -299,6 +392,7 @@ impl RuntimeStore for Database {
         .bind(&step.progress)
         .bind(step.input_tokens)
         .bind(step.output_tokens)
+        .bind(session)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?

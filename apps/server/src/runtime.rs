@@ -1,7 +1,9 @@
 //! One dispatcher per server. A slot is held only for a cooperative decision slice.
 use ai_company_application::context::{ContextBuilder, ResolvedBrief};
+use ai_company_application::delivery::DeliveryStore;
 use ai_company_application::runtime::{Delegation, Job, Outcome, Rotation, RuntimeStore, Step};
 use ai_company_domain::AgentId;
+use ai_company_harness::{Harness, Session, Turn};
 use ai_company_persistence::Database;
 use anyhow::{ensure, Context, Result};
 use http_body_util::{BodyExt, Full};
@@ -19,6 +21,8 @@ pub struct Settings {
     endpoint: Uri,
     model: String,
     key: Option<String>,
+    effort: Option<String>,
+    harness: Option<Harness>,
     slots: usize,
     slice: Duration,
     timeout: Duration,
@@ -51,14 +55,35 @@ impl Settings {
         Ok(Some(Self {
             endpoint,
             model,
+            effort: env::var("RUNTIME_REASONING_EFFORT")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             key: env::var("RUNTIME_MODEL_KEY").ok().filter(|k| !k.is_empty()),
+            harness: match env::var("RUNTIME_HARNESS").as_deref().unwrap_or("files") {
+                "off" => None,
+                mode @ ("files" | "docker") => {
+                    let image = if mode == "docker" {
+                        Some(
+                            env::var("RUNTIME_SANDBOX_IMAGE")
+                                .context("RUNTIME_SANDBOX_IMAGE required for docker")?,
+                        )
+                    } else {
+                        None
+                    };
+                    Some(Harness::new(
+                        image,
+                        positive("RUNTIME_TOOL_ROUNDS", 32)?.try_into()?,
+                    )?)
+                }
+                _ => anyhow::bail!("invalid RUNTIME_HARNESS"),
+            },
             slots: positive("RUNTIME_CONCURRENCY", 2)?.try_into()?,
             slice: Duration::from_secs(positive("RUNTIME_SLICE_SECONDS", 300)?),
             timeout: Duration::from_secs(positive("RUNTIME_TIMEOUT_SECONDS", 180)?),
         }))
     }
 
-    async fn request(&self, job: &Job) -> Result<Step> {
+    fn payload(&self, job: &Job) -> Result<Value> {
         let role=match job.purpose.as_str(){
             "meeting"=>"只协商责任划分、资源、接口、依赖、验收和交接。不得解题、猜答案、制作交付物或组织相互复核。本次发言结束用 done。",
             "plan"=>r#"你是交付负责人，只分配工作、协调接口、验收和整合。你本人永远不是执行候选人，即使团队为空也不得认领建模、求解、绘制或其他制作工作。
@@ -88,7 +113,13 @@ impl Settings {
                     "checkpoint":job.progress,"purpose":job.purpose}).to_string()}
             ])
         };
-        let data = json!({"model":self.model,"stream":false,"messages":messages});
+        let mut data = json!({"model":self.model,"stream":false,"messages":messages});
+        if let Some(effort) = &self.effort {
+            data["reasoning_effort"] = json!(effort);
+        }
+        Ok(data)
+    }
+    async fn send(&self, data: &Value) -> Result<Value> {
         let uri = &self.endpoint;
         let socket =
             TcpStream::connect((uri.host().unwrap(), uri.port_u16().unwrap_or(80))).await?;
@@ -107,7 +138,11 @@ impl Settings {
                 "model HTTP {}",
                 response.status()
             );
-            let bytes = response.into_body().collect().await?.to_bytes();
+            let bytes = http_body_util::Limited::new(response.into_body(), 16 * 1024 * 1024)
+                .collect()
+                .await
+                .map_err(|_| anyhow::anyhow!("invalid or oversized model response"))?
+                .to_bytes();
             Ok::<_, anyhow::Error>(serde_json::from_slice::<Value>(&bytes)?)
         };
         // Poll the connection in this future so timeouts also drop the socket.
@@ -116,7 +151,115 @@ impl Settings {
             result=&mut exchange=>result?,
             closed=conn=>{closed?;exchange.await?}
         };
-        Ok(parse_step(&raw, job))
+        Ok(raw)
+    }
+
+    async fn request(&self, job: &Job) -> Result<Step> {
+        Ok(parse_step(&self.send(&self.payload(job)?).await?, job))
+    }
+
+    // Only resolve file handles actually declared by this task. Never send
+    // a directory listing or a previous copy of revoked material to the model.
+    async fn resolve_shared(db: &Database, job: &Job, data: &mut Value) -> Result<()> {
+        let mut total = 0;
+        for message in data["messages"]
+            .as_array_mut()
+            .context("invalid messages")?
+        {
+            if message["role"] != "tool" {
+                continue;
+            }
+            let Some(handle) = message["content"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            else {
+                continue;
+            };
+            let Some(id) = handle["read_shared_file"].as_str() else {
+                continue;
+            };
+            let declared = job.prompt.split("company-file:").skip(1).any(|tail| {
+                tail.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+                    .next()
+                    == Some(id)
+            });
+            let mut result = json!({"error":"shared input unavailable"});
+            if declared && total < 262144 {
+                if let Ok(file) = db.files(job.employment, Some(id.parse()?)).await {
+                    if file["audience"] != "private" {
+                        let text = file["content"].as_str().context("invalid shared file")?;
+                        total += text.len();
+                        if total <= 262144 {
+                            result = json!({"name":file["name"],"version":file["version"],"content":text});
+                        } else {
+                            result = json!({"error":"shared input size limit"});
+                        }
+                    }
+                }
+            }
+            message["content"] = json!(result.to_string());
+        }
+        Ok(())
+    }
+
+    async fn tool_turn(
+        &self,
+        db: &Database,
+        job: &Job,
+        harness: &Harness,
+    ) -> Result<(Step, Option<Vec<u8>>)> {
+        let mut session: Session = match db.tool_session(job).await? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => Session::default(),
+        };
+        let mut data = self.payload(job)?;
+        harness.prepare(&session, &mut data)?;
+        Self::resolve_shared(db, job, &mut data).await?;
+        db.check_execution(job).await?;
+        let raw = self.send(&data).await?;
+        let mut step = Step {
+            outcome: Outcome::Failed,
+            progress: job.progress.clone(),
+            input_tokens: raw["usage"]["prompt_tokens"].as_i64().unwrap_or(0).max(0),
+            output_tokens: raw["usage"]["completion_tokens"]
+                .as_i64()
+                .unwrap_or(0)
+                .max(0),
+        };
+        let result = harness
+            .advance(&mut session, &raw, || async move {
+                db.check_execution(job).await?;
+                Ok(())
+            })
+            .await;
+        match result {
+            Ok(Turn::Continue) => step.outcome = Outcome::Continue,
+            Ok(Turn::Paused) => step.outcome = Outcome::Wait,
+            Ok(Turn::Finished(text)) => {
+                step.outcome = Outcome::Done;
+                step.progress = text;
+            }
+            Err(_) => return Ok((step, None)),
+        }
+        Ok((step, Some(serde_json::to_vec(&session)?)))
+    }
+
+    async fn dispatch(&self, db: &Database, job: &Job) -> Result<(Step, Option<Vec<u8>>)> {
+        if let Some(harness) = self
+            .harness
+            .as_ref()
+            .filter(|_| ContextBuilder::model_input(job).is_some())
+        {
+            let turn = self.tool_turn(db, job, harness);
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    result=&mut turn=>return result,
+                    _=tokio::time::sleep(Duration::from_secs(1))=>db.check_execution(job).await?,
+                }
+            }
+        }
+        Ok((self.request(job).await?, None))
     }
 }
 
@@ -203,20 +346,24 @@ fn parse_step(raw: &Value, job: &Job) -> Step {
 async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<()> {
     let start = Instant::now();
     while let Some(job) = db.next_job(agent).await? {
-        let result = timeout(config.timeout, config.request(&job)).await;
-        let step = match result {
+        let result = timeout(config.timeout, config.dispatch(db, &job)).await;
+        let (step, session) = match result {
             Ok(Ok(step)) => step,
             error => {
                 tracing::warn!(job=%job.id,timed_out=error.is_err(),"model request failed, pausing job");
-                Step {
-                    outcome: Outcome::Failed,
-                    progress: job.progress.clone(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                }
+                (
+                    Step {
+                        outcome: Outcome::Failed,
+                        progress: job.progress.clone(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                    },
+                    None,
+                )
             }
         };
-        db.checkpoint(&job, &step).await?;
+        db.checkpoint_session(&job, &step, session.as_deref())
+            .await?;
         tracing::info!(job=%job.id,outcome=?step.outcome,input=step.input_tokens,output=step.output_tokens,"decision checkpoint");
         if job.purpose == "meeting"
             || step.outcome != Outcome::Continue
@@ -293,6 +440,8 @@ mod context_tests {
             endpoint: format!("http://{addr}/").parse().unwrap(),
             model: "local".into(),
             key: None,
+            effort: None,
+            harness: None,
             slots: 1,
             slice: Duration::from_secs(1),
             timeout: Duration::from_secs(3),
@@ -315,5 +464,193 @@ mod context_tests {
         assert_eq!(step.outcome, Outcome::Done);
         assert_eq!(step.progress, "纯文本成果");
         server.abort();
+    }
+    #[tokio::test]
+    async fn offline_employee_executes_tools_and_resumes_after_pause() {
+        use ai_company_application::{
+            context::{Fragment, Requirement, Source, TaskBrief},
+            organization::{Assignment, EmployeeProfile, OrganizationService},
+            ports::CredentialStore,
+            runtime::Work,
+            task::{Proposal, TaskService, TaskStore},
+        };
+        use ai_company_domain::task::{Action, Participant::*};
+        use sqlx::Executor;
+
+        let url = env::var("TEST_DATABASE_URL").expect("dedicated PostgreSQL test database");
+        let schema = format!("harness_{}", Source::initial().id.simple());
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let db = Database::connect(&format!("{url}{sep}options[search_path]={schema}"), 4)
+            .await
+            .unwrap();
+        db.pool()
+            .execute(format!("CREATE SCHEMA {schema}").as_str())
+            .await
+            .unwrap();
+        db.migrate(concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations"))
+            .await
+            .unwrap();
+        let token = db.init_owner("owner").await.unwrap();
+        let human = db.authenticate(&token).await.unwrap().unwrap().human;
+        let org = OrganizationService::new(&db, human);
+        let (_, root) = org.initialize("company", "", "HQ").await.unwrap();
+        let role = org.create_position("staff", vec![]).await.unwrap();
+        let hire = async |manager_id, name: &str| {
+            org.hire(
+                EmployeeProfile {
+                    name: name.into(),
+                    biography: String::new(),
+                    personality: String::new(),
+                },
+                Assignment {
+                    department_id: root.id,
+                    position_id: role.id,
+                    manager_id,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let (_, boss) = hire(None, "manager").await;
+        let (agent, emp) = hire(Some(boss.snapshot().id), "employee").await;
+        let employee = emp.snapshot().id;
+        let source = Source::initial();
+        db.publish_requirement(
+            Human(human),
+            source.clone(),
+            Requirement {
+                content: "制作文本".into(),
+                fragments: vec![Fragment {
+                    key: "a".into(),
+                    text: "制作文本".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let task = TaskService::new(&db, Human(human))
+            .propose_brief(
+                None,
+                Proposal {
+                    parent: None,
+                    candidate: employee,
+                    objective: "保存文件".into(),
+                    criteria: "自检".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: Some(source),
+                    refs: vec!["a".into()],
+                    outputs: vec!["demo.txt".into()],
+                    checks: vec![],
+                }),
+            )
+            .await
+            .unwrap();
+        TaskService::new(&db, Employee(employee))
+            .change(task.id, 1, Action::Accept)
+            .await
+            .unwrap();
+        let id = db.enqueue(employee, Work::Execute(task.id)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app=Router::new().route("/",post(|Json(body):Json<Value>|async move{
+            assert_eq!(body["reasoning_effort"],"high");
+            assert_eq!(body["tools"].as_array().unwrap().len(),6);
+            let m=body["messages"].as_array().unwrap();
+            let choice=if m.len()==2 {
+                json!({"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"reasoning_content":"provider-state","tool_calls":[
+                    {"id":"w","type":"function","function":{"name":"write_file","arguments":json!({"path":"demo.txt","content":"测试"}).to_string()}},
+                    {"id":"r","type":"function","function":{"name":"read_file","arguments":json!({"path":"demo.txt"}).to_string()}}
+                ]}})
+            }else{
+                assert_eq!(m.len(),5);
+                assert_eq!(m[2]["reasoning_content"],"provider-state");
+                assert_eq!(m[3]["tool_call_id"],"w");
+                assert_eq!(m[4]["tool_call_id"],"r");
+                assert!(m[4]["content"].as_str().unwrap().contains("测试"));
+                json!({"finish_reason":"stop","message":{"content":"完成"}})
+            };
+            Json(json!({"choices":[choice],"usage":{"prompt_tokens":3,"completion_tokens":2}}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let settings = Settings {
+            endpoint: format!("http://{addr}/").parse().unwrap(),
+            model: "mock".into(),
+            key: None,
+            effort: Some("high".into()),
+            harness: Some(Harness::new(None, 1).unwrap()),
+            slots: 1,
+            slice: Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
+        };
+        let draft = |audience: &str, expected| ai_company_application::delivery::FileDraft {
+            name: "部门说明.txt".into(),
+            content: "部门授权内容".into(),
+            department_owned: false,
+            audience: audience.into(),
+            expected,
+        };
+        let file = db
+            .save_file(boss.snapshot().id, None, draft("department", None))
+            .await
+            .unwrap();
+        let shared = file["id"].as_str().unwrap();
+        let mut scope = db.next_job(agent.id).await.unwrap().unwrap();
+        let handle = json!({"messages":[{"role":"tool","content":json!({"read_shared_file":shared}).to_string()}]});
+        let mut request = handle.clone();
+        Settings::resolve_shared(&db, &scope, &mut request)
+            .await
+            .unwrap();
+        assert!(!request.to_string().contains("部门授权内容"));
+        scope.prompt = format!("company-file:{shared}");
+        let mut request = handle.clone();
+        Settings::resolve_shared(&db, &scope, &mut request)
+            .await
+            .unwrap();
+        assert!(request.to_string().contains("部门授权内容"));
+        db.save_file(
+            boss.snapshot().id,
+            Some(shared.parse().unwrap()),
+            draft("private", Some(1)),
+        )
+        .await
+        .unwrap();
+        let mut request = handle;
+        Settings::resolve_shared(&db, &scope, &mut request)
+            .await
+            .unwrap();
+        assert!(!request.to_string().contains("部门授权内容"));
+        let old = db.next_job(agent.id).await.unwrap().unwrap();
+        assert!(db.pause(boss.snapshot().id, id).await.is_err());
+        db.pause(employee, id).await.unwrap();
+        db.resume(employee, id).await.unwrap();
+        assert!(db.check_execution(&old).await.is_err());
+        run_slice(&db, &settings, agent.id).await.unwrap();
+        let status = db.status(employee, id).await.unwrap().unwrap();
+        assert_eq!(status.state, "waiting");
+        assert!(status.progress.is_empty());
+        let files = db.work_files(employee, task.id).await.unwrap();
+        assert_eq!(files[0]["files"]["demo.txt"], "测试");
+        assert!(!files.to_string().contains("provider-state"));
+        assert_eq!(
+            db.work_files(boss.snapshot().id, task.id).await.unwrap(),
+            json!([])
+        );
+        db.resume(employee, id).await.unwrap();
+        run_slice(&db, &settings, agent.id).await.unwrap();
+        let status = db.status(employee, id).await.unwrap().unwrap();
+        assert_eq!(status.state, "done");
+        assert_eq!(status.progress, "完成");
+        assert_eq!((status.input_tokens, status.output_tokens), (6, 4));
+        assert_eq!(
+            db.work_files(employee, task.id).await.unwrap()[0]["files"]["demo.txt"],
+            "测试"
+        );
+        server.abort();
+        db.pool()
+            .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+            .await
+            .unwrap();
     }
 }

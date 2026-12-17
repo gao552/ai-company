@@ -52,6 +52,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-company-harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ai-company-persistence"
 version = "0.1.0"
 dependencies = [
@@ -78,6 +89,7 @@ dependencies = [
  "ai-company-api",
  "ai-company-application",
  "ai-company-domain",
+ "ai-company-harness",
  "ai-company-persistence",
  "anyhow",
  "axum",
@@ -87,6 +99,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "serde_json",
+ "sqlx",
  "tokio",
  "tracing",
  "tracing-subscriber",

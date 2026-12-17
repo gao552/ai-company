@@ -593,6 +593,37 @@ async fn immutable_requirement_versions_and_manual_brief_scope() {
             ))
             .await;
         assert_eq!(brief["inputs"], json!([{"key":"art","text":"画飞机"}]));
+        let path_sub = format!("/employee/v1/tasks/{}", sub["id"].as_str().unwrap());
+        member
+            .post(&format!("{path_sub}/accept"), "", json!({"expected":1}))
+            .await;
+        let execute = format!("{path_sub}/execute");
+        let start = || member.post(&execute, "", json!({}));
+        let (run, replay) = tokio::join!(start(), start());
+        assert_eq!(run, replay);
+        let job = run["job_id"].as_str().unwrap();
+        let files = format!("{path_sub}/work-files");
+        assert_eq!(member.get(&files).await[0]["state"], "ready");
+        assert_eq!(lead.get(&files).await, json!([]));
+        let pause = format!("/employee/v1/jobs/{job}/pause");
+        lead.request("POST", &pause, "", None, json!({}), 412).await;
+        member.post(&pause, "", json!({})).await;
+        assert_eq!(member.get(&files).await[0]["state"], "waiting");
+        member
+            .post(&format!("/employee/v1/jobs/{job}/resume"), "", json!({}))
+            .await;
+        assert_eq!(member.get(&files).await[0]["state"], "ready");
+        member
+            .post(
+                &format!("{path_sub}/submit"),
+                "",
+                json!({"expected":2,"delivery":"成果"}),
+            )
+            .await;
+        assert_eq!(member.get(&files).await, json!([]));
+        member
+            .request("POST", &execute, "", None, json!({}), 412)
+            .await;
         assert_eq!(brief["source"], source);
         member
             .request("GET", &format!("{path}/brief"), "", None, Value::Null, 404)

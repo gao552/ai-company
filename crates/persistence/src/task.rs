@@ -32,7 +32,7 @@ fn participant(human: Option<Uuid>, employee: Option<Uuid>) -> Participant {
     }
 }
 
-async fn authorize(tx: &mut Tx<'_>, actor: Participant) -> Result<()> {
+pub(super) async fn authorize(tx: &mut Tx<'_>, actor: Participant) -> Result<()> {
     let (sql, id) = match actor {
         Participant::Human(h) => (
             "SELECT h.id FROM companies c JOIN human_principals h ON h.id=c.owner_id
@@ -105,7 +105,7 @@ const VISIBLE: &str = "SELECT t.*, p.assignee AS parent_owner,
     FROM tasks t LEFT JOIN tasks p ON p.id=t.parent_id
     WHERE (t.human_reviewer=$1 OR $2 IN (t.assignee,t.candidate,p.assignee))";
 
-async fn visible(tx: &mut Tx<'_>, actor: Participant, id: TaskId) -> Result<Task> {
+pub(super) async fn visible(tx: &mut Tx<'_>, actor: Participant, id: TaskId) -> Result<Task> {
     let (human, employee) = ids(actor);
     sqlx::query(&format!("{VISIBLE} AND t.id=$3"))
         .bind(human)
@@ -118,7 +118,7 @@ async fn visible(tx: &mut Tx<'_>, actor: Participant, id: TaskId) -> Result<Task
         .ok_or(TaskError::NotFound)
 }
 
-async fn record(
+pub(super) async fn record(
     tx: &mut Tx<'_>,
     actor: Participant,
     id: TaskId,
@@ -349,6 +349,7 @@ impl TaskStore for Database {
         id: TaskId,
         expected: i32,
         action: Action,
+        outputs: ai_company_application::delivery::Outputs,
     ) -> Result<Task> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         authorize(&mut tx, actor).await?;
@@ -385,7 +386,12 @@ impl TaskStore for Database {
         let revise = matches!(action, Action::Revise { .. });
         let submitting = matches!(action, Action::Submit(_));
         let (event, note) = task.apply(actor, action, unfinished)?;
+        if !submitting && !outputs.is_empty() {
+            return Err(TaskError::Invalid);
+        }
         if submitting {
+            crate::delivery::validate_submission(&mut tx, id.into_uuid(), &outputs).await?;
+
             // Manual delegation is incremental. Check coverage once all
             // children have been accepted, before committing parent delivery.
             let missing: bool = sqlx::query_scalar(
@@ -450,6 +456,20 @@ impl TaskStore for Database {
         .await
         .map_err(db_error)?;
         record(&mut tx, actor, id, event, &note).await?;
+        if submitting {
+            use sha2::{Digest, Sha256};
+            let bytes = serde_json::to_vec(&outputs).map_err(|_| TaskError::Invalid)?;
+            sqlx::query(
+                "INSERT INTO task_submissions(task_id,version,outputs,sha256) VALUES($1,$2,$3,$4)",
+            )
+            .bind(id.into_uuid())
+            .bind(task.version)
+            .bind(sqlx::types::Json(outputs))
+            .bind(hex::encode(Sha256::digest(bytes)))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
         tx.commit().await.map_err(db_error)?;
         Ok(task)
     }

@@ -3,6 +3,7 @@
 mod approval;
 mod calendar;
 mod credentials;
+mod delivery;
 mod document;
 mod employee;
 mod memory;

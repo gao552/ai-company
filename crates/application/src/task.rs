@@ -81,6 +81,7 @@ pub trait TaskStore: Sync {
         id: TaskId,
         expected: i32,
         action: Action,
+        outputs: crate::delivery::Outputs,
     ) -> Result<Task>;
     async fn tasks(&self, actor: Participant) -> Result<Vec<Task>>;
     async fn history(&self, actor: Participant, id: TaskId) -> Result<Vec<Event>>;
@@ -122,9 +123,22 @@ impl<'a> TaskService<'a> {
     }
 
     pub async fn change(&self, id: TaskId, expected: i32, action: Action) -> Result<Task> {
-        self.store.change(self.actor, id, expected, action).await
+        self.store
+            .change(self.actor, id, expected, action, Default::default())
+            .await
     }
 
+    pub async fn submit(
+        &self,
+        id: TaskId,
+        expected: i32,
+        summary: String,
+        outputs: crate::delivery::Outputs,
+    ) -> Result<Task> {
+        self.store
+            .change(self.actor, id, expected, Action::Submit(summary), outputs)
+            .await
+    }
     pub async fn tasks(&self) -> Result<Vec<Task>> {
         self.store.tasks(self.actor).await
     }

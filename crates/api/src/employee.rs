@@ -6,6 +6,7 @@ use crate::{
 };
 use ai_company_application::{
     context::{Requirement, Source, TaskBrief},
+    delivery::{Binding, DeliveryStore, FileDraft, Outputs},
     document::{DocumentService, DocumentStore, Reader},
     employee::{
         Colleague, EmployeeCredentialStore, EmployeePrincipal, EmployeeToolError, HiringRequest,
@@ -15,6 +16,7 @@ use ai_company_application::{
     memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
     message::{MessageService, MessageStore},
     ports::{CredentialStore, OrganizationStore, OrganizationTransaction, Page, Principal},
+    runtime::RuntimeStore,
     task::{Proposal, TaskService, TaskStore},
 };
 use ai_company_domain::{
@@ -260,6 +262,8 @@ struct KickoffBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitBody {
+    #[serde(default)]
+    outputs: Outputs,
     expected: i32,
     delivery: String,
 }
@@ -397,14 +401,16 @@ async fn submit_task<S: TaskStore>(
     Path(id): Path<Uuid>,
     Json(body): Json<SubmitBody>,
 ) -> Reply {
-    apply_task_action(
-        store.as_ref(),
-        p.employment,
-        id,
-        body.expected,
-        Action::Submit(body.delivery),
-    )
-    .await
+    let svc = TaskService::new(store.as_ref(), Participant::Employee(p.employment));
+    let t = svc
+        .submit(
+            TaskId::from_uuid(id),
+            body.expected,
+            body.delivery,
+            body.outputs,
+        )
+        .await?;
+    Ok(Json(task_json(&t)))
 }
 
 async fn review_task<S: TaskStore>(
@@ -786,9 +792,121 @@ async fn list_employee_hiring_requests<S: HiringRequestStore>(
     Ok(Json(Value::Array(items.iter().map(hiring_json).collect())))
 }
 
+async fn bind_input<S: DeliveryStore>(
+    State(s): State<Arc<S>>,
+    Reviewer(actor): Reviewer,
+    Path(id): Path<Uuid>,
+    Json(b): Json<Binding>,
+) -> Reply {
+    Ok(Json(task_json(
+        &s.bind_input(actor, TaskId::from_uuid(id), b).await?,
+    )))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmissionQuery {
+    version: Option<i32>,
+}
+async fn submission<S: DeliveryStore>(
+    State(s): State<Arc<S>>,
+    Reviewer(actor): Reviewer,
+    Path(id): Path<Uuid>,
+    Query(q): Query<SubmissionQuery>,
+) -> Reply {
+    Ok(Json(
+        s.submission(actor, TaskId::from_uuid(id), q.version)
+            .await?,
+    ))
+}
+async fn inputs<S: DeliveryStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path((id, phase)): Path<(Uuid, String)>,
+) -> Reply {
+    Ok(Json(
+        s.task_inputs(p.employment, TaskId::from_uuid(id), &phase)
+            .await?,
+    ))
+}
+async fn new_file<S: DeliveryStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(d): Json<FileDraft>,
+) -> Reply {
+    Ok(Json(s.save_file(p.employment, None, d).await?))
+}
+async fn update_file<S: DeliveryStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(d): Json<FileDraft>,
+) -> Reply {
+    Ok(Json(s.save_file(p.employment, Some(id), d).await?))
+}
+async fn read_file<S: DeliveryStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    Ok(Json(s.files(p.employment, Some(id)).await?))
+}
+async fn list_files<S: DeliveryStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    Ok(Json(s.files(p.employment, None).await?))
+}
+async fn execute_task<S: RuntimeStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    let job = s
+        .enqueue(
+            p.employment,
+            ai_company_application::runtime::Work::Execute(TaskId::from_uuid(id)),
+        )
+        .await
+        .map_err(EmployeeToolError::from)?;
+    Ok(Json(json!({"job_id":job})))
+}
+async fn work_files<S: RuntimeStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    Ok(Json(
+        s.work_files(p.employment, TaskId::from_uuid(id))
+            .await
+            .map_err(EmployeeToolError::from)?,
+    ))
+}
+async fn pause_job<S: RuntimeStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    s.pause(p.employment, id)
+        .await
+        .map_err(EmployeeToolError::from)?;
+    Ok(Json(json!({"paused":true})))
+}
+async fn resume_job<S: RuntimeStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    s.resume_execution(p.employment, id)
+        .await
+        .map_err(EmployeeToolError::from)?;
+    Ok(Json(json!({"resumed":true})))
+}
+
 pub fn employee_tools<S>(store: Arc<S>) -> Router
 where
     S: EmployeeCredentialStore
+        + DeliveryStore
+        + RuntimeStore
         + RosterStore
         + HiringRequestStore
         + TaskStore
@@ -799,8 +917,17 @@ where
 {
     let routes = Router::new()
         .route("/me", get(me))
+        .route("/tasks/{id}/execute", post(execute_task::<S>))
+        .route("/tasks/{id}/work-files", get(work_files::<S>))
+        .route("/jobs/{id}/pause", post(pause_job::<S>))
+        .route("/jobs/{id}/resume", post(resume_job::<S>))
+        .route("/tasks/{id}/inputs/{phase}", get(inputs::<S>))
+        .route("/files", get(list_files::<S>).post(new_file::<S>))
+        .route("/files/{id}", get(read_file::<S>).put(update_file::<S>))
         .route("/roster", get(roster::<S>))
         .route("/tasks", get(tasks::<S>))
+        .route("/tasks/{id}/bindings", post(bind_input::<S>))
+        .route("/tasks/{id}/submission", get(submission::<S>))
         .route("/tasks/{id}/brief", get(task_brief::<S>))
         .route("/tasks/{id}/revise", post(revise::<S>))
         .route("/tasks/{id}/offer-transfer", post(offer_transfer::<S>))
@@ -1084,7 +1211,7 @@ async fn task_brief<S: TaskStore>(
 
 pub fn owner_tasks<S>(store: Arc<S>) -> Router
 where
-    S: CredentialStore + TaskStore + 'static,
+    S: CredentialStore + DeliveryStore + TaskStore + 'static,
 {
     let routes = Router::new()
         .route(
@@ -1095,6 +1222,8 @@ where
             "/tasks",
             get(owner_list_tasks::<S>).post(owner_propose_task::<S>),
         )
+        .route("/tasks/{id}/bindings", post(bind_input::<S>))
+        .route("/tasks/{id}/submission", get(submission::<S>))
         .route("/tasks/{id}/brief", get(task_brief::<S>))
         .route("/tasks/{id}/revise", post(revise::<S>))
         .route("/tasks/{id}/offer-transfer", post(offer_transfer::<S>))
