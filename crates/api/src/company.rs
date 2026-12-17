@@ -32,7 +32,7 @@ pub(crate) fn department(d: &Department) -> Value {
     "parent_id":d.parent_id.map(DepartmentId::into_uuid),"leader_employment_id":d.leader_employment_id.map(EmploymentId::into_uuid),
     "status":status(d.status),"version":d.version,"created_at":d.created_at.to_rfc3339(),"updated_at":d.updated_at.to_rfc3339()})
 }
-fn position(p: &Position) -> Value {
+pub(super) fn position(p: &Position) -> Value {
     json!({"id":p.id.to_string(),"title":p.title,"responsibilities":p.responsibilities,
     "status":status(p.status),"version":p.version,"created_at":p.created_at.to_rfc3339(),"updated_at":p.updated_at.to_rfc3339()})
 }

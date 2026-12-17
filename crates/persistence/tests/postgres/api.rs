@@ -151,6 +151,16 @@ async fn authenticated_routes_and_idempotent_writes() {
             c.get("org-chart").await["root_leader_id"],
             boss["current"]["id"]
         );
+        let chart = c.get("org-chart").await;
+        let child = &chart["department_tree"]["children"][0];
+        assert_eq!(child["member_employment_ids"], json!([id]));
+        assert_eq!(child["active_count"], 1);
+        assert_eq!(chart["agents"].as_array().unwrap().len(), 2);
+        assert_eq!(chart["positions"][0], p);
+        assert_eq!(
+            chart["direct_reports"][boss["current"]["id"].as_str().unwrap()],
+            json!([id])
+        );
         let leader = format!("{path}/leader");
         c.request(
             "PUT",

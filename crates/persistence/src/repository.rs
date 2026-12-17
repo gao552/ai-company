@@ -466,6 +466,19 @@ impl OrganizationTransaction for PgOrganization<'_> {
             .transpose()
     }
 
+    async fn current_agents(&mut self) -> StoreResult<Vec<Agent>> {
+        sqlx::query(
+            "SELECT a.* FROM agents a JOIN employments e ON e.agent_id=a.id
+            WHERE e.ended_at IS NULL ORDER BY a.name,a.id",
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(read_agent)
+        .collect()
+    }
+
     async fn unended_employments(&mut self) -> StoreResult<Vec<Employment>> {
         sqlx::query("SELECT * FROM employments WHERE ended_at IS NULL ORDER BY id")
             .fetch_all(&mut *self.tx)

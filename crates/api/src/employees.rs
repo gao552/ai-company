@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 type Reply = Result<Json<Value>, ApiError>;
 
-fn agent(a: &Agent) -> Value {
+pub(super) fn agent(a: &Agent) -> Value {
     json!({"id":a.id.to_string(),"name":a.name,"biography":a.biography,"personality":a.personality,
         "version":a.version,"created_at":a.created_at.to_rfc3339(),"updated_at":a.updated_at.to_rfc3339()})
 }

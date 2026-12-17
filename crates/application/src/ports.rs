@@ -122,6 +122,7 @@ pub trait OrganizationTransaction: crate::approval::ApprovalRepository + Send + 
         page: Page,
     ) -> StoreResult<Vec<Employment>>;
     async fn current_employment(&mut self, agent: AgentId) -> StoreResult<Option<Employment>>;
+    async fn current_agents(&mut self) -> StoreResult<Vec<Agent>>;
     async fn unended_employments(&mut self) -> StoreResult<Vec<Employment>>;
     async fn active_root(&mut self) -> StoreResult<Option<EmploymentId>>;
     async fn has_reports(&mut self, manager: EmploymentId) -> StoreResult<bool>;

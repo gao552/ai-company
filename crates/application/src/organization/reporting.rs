@@ -11,6 +11,13 @@ async fn current(tx: &mut impl OrganizationTransaction, id: EmploymentId) -> Res
 }
 
 impl<S: OrganizationStore> OrganizationService<'_, S> {
+    pub async fn current_agents(&self) -> Result<Vec<ai_company_domain::Agent>> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let agents = tx.current_agents().await?;
+        self.store.finish(tx).await?;
+        Ok(agents)
+    }
+
     pub async fn current_employments(&self) -> Result<Vec<Employment>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let rows = tx.unended_employments().await?;

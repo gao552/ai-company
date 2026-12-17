@@ -1,6 +1,6 @@
 use crate::{
-    company::department,
-    employees::{employment, Job},
+    company::{department, position},
+    employees::{agent, employment, Job},
     error::ApiError,
     request::{Context, Version},
 };
@@ -8,6 +8,7 @@ use ai_company_application::{
     organization::{DepartmentNode, Departure, ManagerChange, Succession},
     ports::OrganizationTransaction,
 };
+use ai_company_domain::DepartmentId;
 use ai_company_domain::{EmploymentId, PositionId};
 use axum::{
     extract::Path,
@@ -16,6 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use uuid::Uuid;
 type Reply = Result<Json<Value>, ApiError>;
 
@@ -111,17 +113,44 @@ async fn reports<T: OrganizationTransaction>(
             .collect(),
     )))
 }
-fn node(n: &DepartmentNode) -> Value {
-    json!({"department":department(&n.department),"children":n.children.iter().map(node).collect::<Vec<_>>()})
+#[derive(Default)]
+struct Members {
+    ids: Vec<Uuid>,
+    active: usize,
+}
+
+fn node(n: &DepartmentNode, members: &mut HashMap<DepartmentId, Members>) -> Value {
+    let group = members.remove(&n.department.id).unwrap_or_default();
+    json!({"department":department(&n.department),"member_employment_ids":group.ids,
+        "active_count":group.active,"children":n.children.iter().map(|child|node(child,members)).collect::<Vec<_>>()})
 }
 async fn chart<T: OrganizationTransaction>(Extension(ctx): Context<T>) -> Reply {
     let svc = ctx.service();
     let tree = svc.department_tree().await?;
     let staff = svc.current_employments().await?;
-    Ok(Json(
-        json!({"department_tree":node(&tree),"root_leader_id":svc.root_leader().await?.map(EmploymentId::into_uuid),
-        "employments":staff.iter().map(employment).collect::<Vec<_>>() }),
-    ))
+    let agents = svc.current_agents().await?;
+    let positions = svc.positions().await?;
+    let mut members: HashMap<DepartmentId, Members> = HashMap::new();
+    let mut reports: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for item in &staff {
+        let row = item.snapshot();
+        let group = members.entry(row.department_id).or_default();
+        group.ids.push(row.id.into_uuid());
+        group.active += usize::from(item.is_active());
+        let id = row.id.into_uuid();
+        reports.entry(id).or_default();
+        if let Some(manager) = row.manager_employment_id {
+            reports.entry(manager.into_uuid()).or_default().push(id);
+        }
+    }
+    Ok(Json(json!({
+        "department_tree":node(&tree,&mut members),
+        "root_leader_id":staff.iter().find(|e|e.is_active_root()).map(|e|e.snapshot().id.into_uuid()),
+        "employments":staff.iter().map(employment).collect::<Vec<_>>(),
+        "direct_reports":reports,
+        "agents":agents.iter().map(agent).collect::<Vec<_>>(),
+        "positions":positions.iter().filter(|p|p.status.is_active()).map(position).collect::<Vec<_>>()
+    })))
 }
 pub fn routes<T: OrganizationTransaction + 'static>() -> Router {
     Router::new()
