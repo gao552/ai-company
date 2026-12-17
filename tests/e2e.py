@@ -229,6 +229,41 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(self.api("company/overview")["root_leader"], "沈川")
         self.assertEqual(len(chart["employments"]), 10)
 
+    def test_approval_demo(self):
+        people = self.demo()
+        staff = people["李华"]
+        job = {k: staff[k] for k in ("position_id", "department_id", "manager_employment_id")}
+        payload = {"name": "新员工", "assignment": job}
+        conflict = self.api("agents", payload, expected=409)
+        self.assertEqual(conflict["error"]["code"], "APPROVAL_REQUIRED")
+        form = {"action": "agent.hired", "title": "招聘开发", "reason": "扩充团队", "payload": payload}
+        request = self.api("approvals", form)
+        self.assertEqual(self.api("company/overview")["pending_approvals"], 1)
+        path = "approvals/" + request["id"]
+        self.api(path + "/approve", {"comment": "同意"}, version=1)
+        self.assertEqual(self.api("company/overview")["employee_count"], 11)
+        done = self.api(path + "/execute", {}, version=2, key="run")
+        self.assertEqual(done["status"], "executed")
+        self.assertEqual(done, self.api(path + "/execute", {}, version=2, key="run"))
+        self.api(path + "/execute", {}, version=4, expected=409)
+        self.assertEqual(self.api("company/overview")["employee_count"], 12)
+        self.assertEqual(self.api("company/overview")["pending_approvals"], 0)
+        agent = done["result"]["agent_id"]
+        self.assertIn(agent, [a["id"] for a in self.api("org-chart")["agents"]])
+        self.assertEqual(len([e for e in self.api("audit-records?limit=200")
+                              if e["target_id"] == agent and e["action"] == "agent.hired"]), 1)
+
+        temp = self.api("departments", {"parent_id": people["林远"]["department_id"], "name": "临时"})
+        job["department_id"] = temp["id"]
+        pending = self.api("approvals", form)
+        path = "approvals/" + pending["id"]
+        self.api("departments/" + temp["id"] + "/archive", {}, version=1)
+        self.api(path + "/approve", {}, version=1)
+        failed = self.api(path + "/execute", {}, version=2)
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(failed["result"]["error"])
+        self.assertEqual(len(self.api("agents")), 12)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
