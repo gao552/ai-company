@@ -189,6 +189,46 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(actions.count("employment.reassigned"), 2)
         self.assertIn("employment.ended", actions)
 
+    def demo(self):
+        self.token = self.cli("seed-demo")
+        self.assertEqual(len(self.token), 64)
+        self.assertEqual(self.cli("seed-demo"), "")
+        self.start()
+        chart = self.api("org-chart")
+        names = {a["id"]: a["name"] for a in chart["agents"]}
+        people = {names[e["agent_id"]]: e for e in chart["employments"]}
+        self.assertEqual(len(people), 11)
+        self.assertEqual(len(chart["positions"]), 11)
+        self.assertEqual(len(self.api("approval-policies")), 2)
+        return people
+
+    def test_succession_demo(self):
+        people = self.demo()
+        boss, lead, engineer = people["林远"], people["沈川"], people["李华"]
+        handover = "employments/" + boss["id"] + "/handover"
+        plan = {"successor_id": lead["id"], "successor_version": lead["version"],
+                "successor_position_id": boss["position_id"], "departure": "end",
+                "department_version": 2}
+        before = self.api("org-chart")
+        self.api(handover, plan, version=1, expected=409)
+        self.assertEqual(self.api("org-chart"), before)
+        self.api("departments/" + lead["department_id"] + "/leader",
+                 {"leader_employment_id": engineer["id"]}, method="PUT", version=2)
+        self.api("employments/" + engineer["id"], {"position_id": lead["position_id"]},
+                 method="PATCH", version=1)
+        self.api(handover, plan, version=1)
+        self.api("employments/reassign-reports", [
+            {"employment_id": people[name]["id"], "version": people[name]["version"],
+             "manager_employment_id": engineer["id"]} for name in ("王强", "陈晨")])
+        chart = self.api("org-chart")
+        self.assertEqual(chart["root_leader_id"], lead["id"])
+        self.assertEqual(chart["department_tree"]["department"]["leader_employment_id"], lead["id"])
+        self.assertEqual(len(chart["direct_reports"][lead["id"]]), 4)
+        chain = self.api("employments/" + people["王强"]["id"] + "/reporting-chain")
+        self.assertEqual([item["id"] for item in chain], [engineer["id"], lead["id"]])
+        self.assertEqual(self.api("company/overview")["root_leader"], "沈川")
+        self.assertEqual(len(chart["employments"]), 10)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
