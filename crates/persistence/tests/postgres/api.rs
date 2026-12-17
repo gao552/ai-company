@@ -236,3 +236,93 @@ async fn expired_disabled_and_nonowner_tokens_are_rejected() {
     }
     with_db(check).await;
 }
+#[tokio::test]
+async fn approval_api_enforces_authority_snapshots_and_replay() {
+    async fn check(db: &Database) {
+        let c = Client {
+            app: management(Arc::new(db.clone())),
+            token: db.init_owner("所有者").await.unwrap(),
+        };
+        c.post("company", "init", json!({"name":"公司","root_name":"总部"}))
+            .await;
+        let policy = json!({"action":"position.created","name":"岗位","required":true,"steps":["负责人确认"]});
+        c.post("approval-policies", "policy", policy).await;
+        assert_eq!(c.get("approval-policies").await[0]["version"], 1);
+        let payload = json!({"title":"研发"});
+        let forbidden = c
+            .request("POST", "positions", "direct", None, payload.clone(), 409)
+            .await;
+        assert_eq!(forbidden["error"]["code"], "APPROVAL_REQUIRED");
+        assert_eq!(c.get("positions").await, json!([]));
+        let request = json!({"title":"新增岗位","action":"position.created","reason":"组建团队","payload":payload});
+        let mut forged = request.clone();
+        forged["applicant_id"] = json!("fake");
+        c.request("POST", "approvals", "fake", None, forged, 422)
+            .await;
+        let submitted = c.post("approvals", "create", request.clone()).await;
+        let url = format!("approvals/{}", submitted["id"].as_str().unwrap());
+        assert_eq!(
+            c.get("approvals?status=pending").await[0]["id"],
+            submitted["id"]
+        );
+        let execute = format!("{url}/execute");
+        c.request("POST", &execute, "early", Some(1), json!({}), 409)
+            .await;
+        let approve = format!("{url}/approve");
+        c.request("POST", &approve, "missing", None, json!({}), 428)
+            .await;
+        let ok = c
+            .request(
+                "POST",
+                &approve,
+                "yes",
+                Some(1),
+                json!({"comment":"批准"}),
+                200,
+            )
+            .await;
+        assert_eq!(ok["status"], "approved");
+        c.request(
+            "POST",
+            &execute,
+            "rewrite",
+            Some(2),
+            json!({"title":"篡改"}),
+            422,
+        )
+        .await;
+        let done = c
+            .request("POST", &execute, "exec", Some(2), json!({}), 200)
+            .await;
+        assert_eq!(done["status"], "executed");
+        assert_eq!(
+            done,
+            c.request("POST", &execute, "exec", Some(2), json!({}), 200)
+                .await
+        );
+        c.request("POST", &execute, "again", Some(4), json!({}), 409)
+            .await;
+        assert_eq!(c.get(&url).await, done);
+        assert_eq!(c.get("positions").await.as_array().unwrap().len(), 1);
+        for (verb, state) in [
+            ("withdraw", "withdrawn"),
+            ("cancel", "cancelled"),
+            ("reject", "rejected"),
+        ] {
+            let pending = c.post("approvals", verb, request.clone()).await;
+            let path = format!("approvals/{}/{}", pending["id"].as_str().unwrap(), verb);
+            let closed = c
+                .request("POST", &path, state, Some(1), json!({}), 200)
+                .await;
+            assert_eq!(closed["status"], state);
+        }
+        sqlx::query("UPDATE human_principals SET is_owner=false")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        c.request("GET", &url, "", None, Value::Null, 403).await;
+        c.request("POST", &approve, "denied", Some(1), json!({}), 403)
+            .await;
+    }
+    with_db(check).await;
+}

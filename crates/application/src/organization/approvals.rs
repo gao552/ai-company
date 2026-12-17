@@ -248,10 +248,15 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         review.progress = running;
         review.version += 1;
         let next = running.next(decision).ok_or(Error::InvalidTransition)?;
+        let failure = body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         tx.advance(
             &review,
             next,
-            self.approval_event(event, "", request_id),
+            self.approval_event(event, &failure, request_id),
             Some(body),
         )
         .await?;

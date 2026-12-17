@@ -117,11 +117,48 @@ async fn approval_hire_rolls_back_partial_writes_and_can_retry() {
         let done = svc.execute_approval(id, 4).await.unwrap();
         assert_eq!(done["status"], "executed");
         assert_eq!(done["events"].as_array().unwrap().len(), 6);
+        assert!(!done["events"][3]["comment"].as_str().unwrap().is_empty());
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agents")
             .fetch_one(db.pool())
             .await
             .unwrap();
         assert_eq!(count, 2);
+    }
+    with_db(check).await;
+}
+#[tokio::test]
+async fn approval_concurrent_decisions_and_stale_target() {
+    async fn check(db: &Database) {
+        let (svc, job, _) = setup(db).await;
+        let action = "position.updated";
+        svc.configure_policy(action, "调整", false, vec!["复核".into()], None)
+            .await
+            .unwrap();
+        let app=svc.submit_approval(action,"调整岗位","需要",json!({"id":job.position_id.to_string(),"title":"新岗位","responsibilities":[],"version":1})).await.unwrap();
+        let id = app["id"].as_str().unwrap().parse().unwrap();
+        let gate = tokio::sync::Barrier::new(2);
+        let decide = async || {
+            gate.wait().await;
+            svc.review_approval(id, 1, true, "通过").await
+        };
+        let (a, b) = tokio::join!(decide(), decide());
+        assert_ne!(a.is_ok(), b.is_ok());
+        svc.update_position(job.position_id, 1, "保留当前版本", vec![])
+            .await
+            .unwrap();
+        let result = svc.execute_approval(id, 2).await.unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(
+            svc.position(job.position_id).await.unwrap().title,
+            "保留当前版本"
+        );
+        super::rejected(
+            db.pool(),
+            "UPDATE approval_requests SET payload='{}'",
+            "42501",
+        )
+        .await;
+        super::rejected(db.pool(), "DELETE FROM approval_events", "42501").await;
     }
     with_db(check).await;
 }
