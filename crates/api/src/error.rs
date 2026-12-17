@@ -42,6 +42,10 @@ impl From<Org> for ApiError {
             Org::Store(StoreError::EmploymentConflict) => "EMPLOYMENT_CONFLICT",
             Org::Store(StoreError::Constraint(_)) => "CONSTRAINT_VIOLATION",
             Org::Store(StoreError::Invalid(_)) | Org::InvalidEmployment(_) => "INVALID_EMPLOYMENT",
+            Org::ApprovalRequired => "APPROVAL_REQUIRED",
+            Org::ApprovalNotFound => return Self(Status::NOT_FOUND, "APPROVAL_NOT_FOUND"),
+            Org::InvalidApproval => return Self(Status::UNPROCESSABLE_ENTITY, "INVALID_APPROVAL"),
+            Org::InvalidTransition => "INVALID_APPROVAL_STATE",
             Org::Forbidden => return Self(Status::FORBIDDEN, "FORBIDDEN"),
             Org::AgentNotFound
             | Org::EmploymentNotFound

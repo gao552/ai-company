@@ -1,6 +1,8 @@
 //! 单公司组织管理。调用方从可信上下文传入人类身份，事务内验证所有权。
 
+mod approvals;
 mod departments;
+use crate::approval::ApprovalRepository;
 mod employees;
 mod positions;
 mod reporting;
@@ -24,6 +26,14 @@ pub enum OrganizationError {
     Store(#[from] StoreError),
     #[error("an active human owner is required")]
     Forbidden,
+    #[error("approval required")]
+    ApprovalRequired,
+    #[error("invalid approval or policy")]
+    InvalidApproval,
+    #[error("approval or policy not found")]
+    ApprovalNotFound,
+    #[error("approval transition not allowed")]
+    InvalidTransition,
     #[error("name or title cannot be blank")]
     BlankName,
     #[error(transparent)]
@@ -112,6 +122,11 @@ impl<'a, S: OrganizationStore> OrganizationService<'a, S> {
         before: Option<Value>,
         after: Value,
     ) -> Result<()> {
+        if approvals::ACTIONS.contains(&action)
+            && tx.policy(action).await?.is_some_and(|p| p.required)
+        {
+            return Err(OrganizationError::ApprovalRequired);
+        }
         tx.append_audit(&AuditEntry {
             actor: Actor::Human(self.human),
             action: action.into(),
