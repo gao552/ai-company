@@ -237,8 +237,17 @@ async fn archive_pos<T: OrganizationTransaction>(
             .await?,
     )))
 }
+async fn overview<T: OrganizationTransaction>(Extension(ctx): Context<T>) -> Reply {
+    let (company, c) = ctx.service().overview().await?;
+    Ok(Json(json!({
+        "company_name":company.name,"department_count":c.departments,"position_count":c.positions,
+        "employee_count":c.employees,"active_employees":c.active,"suspended_employees":c.suspended,
+        "ended_employments":c.ended,"pending_approvals":c.pending,"root_leader":c.leader
+    })))
+}
 pub fn routes<T: OrganizationTransaction + 'static>() -> Router {
     Router::new()
+        .route("/company/overview", get(overview::<T>))
         .route("/company", get(info::<T>).post(init::<T>))
         .route("/departments", get(departments::<T>).post(new_dept::<T>))
         .route("/departments/{id}", get(dept::<T>).patch(edit_dept::<T>))

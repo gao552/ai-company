@@ -194,6 +194,12 @@ async fn authenticated_routes_and_idempotent_writes() {
             .await;
         }
         assert!(c.get(&format!("agents/{agent}")).await["current"].is_null());
+        let overview = c.get("company/overview").await;
+        assert_eq!(
+            overview,
+            json!({"company_name":"公司","department_count":2,"position_count":1,"employee_count":1,
+           "active_employees":1,"suspended_employees":0,"ended_employments":1,"pending_approvals":0,"root_leader":"甲"})
+        );
         let audit = c.get("audit-records?limit=100").await;
         assert_eq!(audit.as_array().unwrap().len(), 11);
         assert_eq!(audit[0]["action"], "employment.ended");

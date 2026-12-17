@@ -11,6 +11,14 @@ async fn current(tx: &mut impl OrganizationTransaction, id: EmploymentId) -> Res
 }
 
 impl<S: OrganizationStore> OrganizationService<'_, S> {
+    pub async fn overview(
+        &self,
+    ) -> Result<(ai_company_domain::Company, crate::ports::OrganizationCounts)> {
+        let (mut tx, company) = self.owner_transaction().await?;
+        let counts = tx.counts().await?;
+        self.store.finish(tx).await?;
+        Ok((company, counts))
+    }
     pub async fn current_agents(&self) -> Result<Vec<ai_company_domain::Agent>> {
         let (mut tx, _) = self.owner_transaction().await?;
         let agents = tx.current_agents().await?;

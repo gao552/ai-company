@@ -122,6 +122,7 @@ pub trait OrganizationTransaction: crate::approval::ApprovalRepository + Send + 
         page: Page,
     ) -> StoreResult<Vec<Employment>>;
     async fn current_employment(&mut self, agent: AgentId) -> StoreResult<Option<Employment>>;
+    async fn counts(&mut self) -> StoreResult<OrganizationCounts>;
     async fn current_agents(&mut self) -> StoreResult<Vec<Agent>>;
     async fn unended_employments(&mut self) -> StoreResult<Vec<Employment>>;
     async fn active_root(&mut self) -> StoreResult<Option<EmploymentId>>;
@@ -157,4 +158,15 @@ pub struct Principal {
 #[async_trait]
 pub trait CredentialStore: Send + Sync {
     async fn authenticate(&self, token: &str) -> StoreResult<Option<Principal>>;
+}
+#[derive(Debug)]
+pub struct OrganizationCounts {
+    pub departments: i64,
+    pub positions: i64,
+    pub employees: i64,
+    pub active: i64,
+    pub suspended: i64,
+    pub ended: i64,
+    pub pending: i64,
+    pub leader: Option<String>,
 }

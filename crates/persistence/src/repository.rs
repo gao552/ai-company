@@ -466,6 +466,35 @@ impl OrganizationTransaction for PgOrganization<'_> {
             .transpose()
     }
 
+    async fn counts(&mut self) -> StoreResult<ai_company_application::ports::OrganizationCounts> {
+        let row = sqlx::query(
+            "SELECT
+            (SELECT count(*) FROM departments WHERE status='active') AS departments,
+            (SELECT count(*) FROM positions WHERE status='active') AS positions,
+            count(*) FILTER (WHERE ended_at IS NULL) AS employees,
+            count(*) FILTER (WHERE status='active') AS active,
+            count(*) FILTER (WHERE status='suspended') AS suspended,
+            count(*) FILTER (WHERE status='ended') AS ended,
+            (SELECT count(*) FROM approval_requests WHERE status='pending') AS pending,
+            (SELECT a.name FROM employments e JOIN agents a ON a.id=e.agent_id
+                WHERE e.status='active' AND e.manager_employment_id IS NULL) AS leader
+            FROM employments",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        Ok(ai_company_application::ports::OrganizationCounts {
+            departments: row.try_get("departments").map_err(db_error)?,
+            positions: row.try_get("positions").map_err(db_error)?,
+            employees: row.try_get("employees").map_err(db_error)?,
+            active: row.try_get("active").map_err(db_error)?,
+            suspended: row.try_get("suspended").map_err(db_error)?,
+            ended: row.try_get("ended").map_err(db_error)?,
+            pending: row.try_get("pending").map_err(db_error)?,
+            leader: row.try_get("leader").map_err(db_error)?,
+        })
+    }
+
     async fn current_agents(&mut self) -> StoreResult<Vec<Agent>> {
         sqlx::query(
             "SELECT a.* FROM agents a JOIN employments e ON e.agent_id=a.id
