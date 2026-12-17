@@ -1,4 +1,16 @@
-use crate::Database;
+use crate::{
+    repository::{db_error, PgOrganization},
+    Database,
+};
+use ai_company_application::{
+    organization::OrganizationError,
+    ports::{
+        CredentialStore, OrganizationStore, OrganizationTransaction, Principal, StoreError,
+        StoreResult,
+    },
+    request::RequestStore,
+};
+use ai_company_domain::HumanId;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
@@ -70,9 +82,6 @@ impl Database {
     }
 }
 
-use ai_company_application::ports::{CredentialStore, Principal, StoreResult};
-use ai_company_domain::HumanId;
-
 #[async_trait::async_trait]
 impl CredentialStore for Database {
     async fn authenticate(&self, token: &str) -> StoreResult<Option<Principal>> {
@@ -93,12 +102,6 @@ impl CredentialStore for Database {
         }))
     }
 }
-use crate::repository::{db_error, PgOrganization};
-use ai_company_application::{
-    organization::OrganizationError,
-    ports::{OrganizationStore, OrganizationTransaction, StoreError},
-    request::RequestStore,
-};
 
 impl Database {
     pub async fn is_demo_database(&self) -> Result<bool, sqlx::Error> {
@@ -118,15 +121,19 @@ impl Database {
         if tx.company().await?.is_some() {
             return Ok(None);
         }
-        let empty:bool=sqlx::query_scalar("SELECT NOT (EXISTS(SELECT FROM human_principals)
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT (EXISTS(SELECT FROM human_principals)
            OR EXISTS(SELECT FROM agents) OR EXISTS(SELECT FROM departments) OR EXISTS(SELECT FROM positions)
            OR EXISTS(SELECT FROM audit_records) OR EXISTS(SELECT FROM approval_policies)
-           OR EXISTS(SELECT FROM api_idempotency_keys))")
+           OR EXISTS(SELECT FROM api_idempotency_keys))",
+        )
            .fetch_one(&mut *tx.tx).await.map_err(db_error)?;
         if !empty {
             return Err(StoreError::Constraint("demo requires an empty database".into()).into());
         }
-        let owner:Uuid=sqlx::query_scalar("INSERT INTO human_principals(display_name,is_owner) VALUES ('演示所有者',true) RETURNING id")
+        let owner: Uuid = sqlx::query_scalar(
+            "INSERT INTO human_principals(display_name,is_owner) VALUES ('演示所有者',true) RETURNING id",
+        )
             .fetch_one(&mut *tx.tx).await.map_err(db_error)?;
         let token = issue(&mut tx.tx, owner).await.map_err(db_error)?;
         let credential = sqlx::query_scalar("SELECT id FROM human_credentials WHERE human_id=$1")

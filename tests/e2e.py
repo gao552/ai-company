@@ -69,6 +69,7 @@ class OrganizationTests(unittest.TestCase):
 
     def setUp(self):
         db = self._testMethodName
+        self.db = db
         self.pg("createdb", "-w", "-O", "tester", db)
         port = str(free_port())
         self.base = f"http://127.0.0.1:{port}"
@@ -127,6 +128,25 @@ class OrganizationTests(unittest.TestCase):
         role = self.api("positions", {"title": title, "responsibilities": [title]})
         job = {"department_id": dept, "position_id": role["id"], "manager_employment_id": manager}
         return self.api("agents", {"name": name, "assignment": job})
+
+    def test_seed_guard(self):
+        result = subprocess.run([self.exe, "seed-demo"], cwd=ROOT, env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"_demo", result.stderr)
+        self.assertEqual(result.stdout, b"")
+
+    def test_seed_rollback_demo(self):
+        self.start()
+        self.stop()
+        self.pg("psql", "-X", "-w", "-v", "ON_ERROR_STOP=1", "-d", self.db,
+                sql="ALTER TABLE approval_policies ADD CONSTRAINT stop_seed CHECK (false)")
+        result = subprocess.run([self.exe, "seed-demo"], cwd=ROOT, env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.pg("psql", "-X", "-w", "-v", "ON_ERROR_STOP=1", "-d", self.db,
+                sql="ALTER TABLE approval_policies DROP CONSTRAINT stop_seed")
+        self.demo()
+        self.assertEqual(self.api("company/overview")["employee_count"], 11)
 
     def test_company(self):
         root = self.initialize()

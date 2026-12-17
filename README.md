@@ -1,6 +1,6 @@
 # AI Company — Stage 1
 
-第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。已完成 T01 工程骨架、T02 领域层、T03 数据库迁移与仓储、T04 组织管理、T05 员工任职服务、T06 汇报关系与继任、T07 本地管理 API 和 T07.1 人工审批。
+第一阶段“公司内核”的 Rust 实现。一个实例只管理一家公司，由一位人类所有者管理多名 AI 员工。已完成 T01 工程骨架、T02 领域层、T03 数据库迁移与仓储、T04 组织管理、T05 员工任职服务、T06 汇报关系与继任、T07 本地管理 API、T07.1 人工审批和 T08 组织查询与端到端验收。
 
 设计依据见 [第一阶段设计文档](docs/ai_company_framework_v0.2.md)。
 
@@ -40,6 +40,11 @@
   - 人类所有者本地令牌、权限校验、请求幂等与版本冲突处理
   - 公司、部门、岗位、员工、任职、汇报和审计 REST API
 
+- T07.1
+  - [人工审批](docs/approvals.md)，支持制度配置、逐步确认、驳回、撤回和执行
+- T08
+  - 公司概览、部门和汇报关系聚合、示例公司与[端到端测试](tests/e2e.py)
+
 ## 环境要求
 
 - Rust stable
@@ -77,6 +82,31 @@
    ```
 
    正常返回 `{"status":"ok","database":"up"}`。启动时数据库连接或迁移失败会导致进程退出，HTTP 端口不会监听。启动后若探测失败，接口返回 HTTP 503 和 `{"status":"degraded","database":"down"}`。
+
+## 示例公司与组织查询
+
+示例和正式公司使用不同数据库。先按照快速开始配置开发角色。使用 psql 创建空的专用库 `CREATE DATABASE ai_company_demo OWNER ai_company;`。启动示例前将当前终端的 `DATABASE_URL` 设为该库的连接串。不要提前运行 `init-owner`。
+
+```powershell
+# 在专用演示终端中运行，替换示例密码
+$env:DATABASE_URL = 'postgres://ai_company:REPLACE_WITH_PASSWORD@127.0.0.1:5432/ai_company_demo'
+$demoToken = cargo run -q -p ai-company-server -- seed-demo
+```
+
+首次成功时，命令将 90 天管理令牌写入标准输出。妥善保管 `$demoToken`。数据库名必须以 `_demo` 结尾。已有公司时命令直接跳过，无新令牌输出，不要用空结果覆盖已保存的令牌。已有人员等业务数据但没有公司的库会拒绝初始化。数据和凭证在同一事务中创建，失败可修复后重试。演示库丢失令牌时可在该库运行 `rotate-token`。
+
+在第二个终端中将 `DATABASE_URL` 设为同一个演示库，运行 `cargo run -p ai-company-server`。回到第一个终端查询：
+
+```powershell
+$auth = @{ Authorization = "Bearer $demoToken" }
+Invoke-RestMethod http://127.0.0.1:8080/v1/company/overview -Headers $auth
+Invoke-RestMethod http://127.0.0.1:8080/v1/org-chart -Headers $auth | ConvertTo-Json -Depth 20
+```
+
+星辰科技包含管理层、研发部、产品部、美术部和质量部，共 11 个岗位、11 名员工。林远为根负责人。招聘需要审批，调岗可选审批。行业与员工资料均在 [CLI 示例](apps/server/src/demo.rs) 内定义。
+
+- `GET /v1/company/overview` 统计未归档部门和岗位。employee_count 为在职加停用人数，ended_employments 为已结束的任职记录数，pending_approvals 为待审批申请数。
+- `GET /v1/org-chart` 保留原有 department_tree、root_leader_id 和 employments 字段。部门节点的 member_employment_ids 包含本部门未结束任职，active_count 只计本部门在职员工。agents 返回当前员工档案，positions 返回未归档岗位。direct_reports 按直属上级的任职 ID 映射到下属任职 ID，独立于部门层级。
 
 ## 本地管理 API
 
@@ -162,6 +192,10 @@ Invoke-RestMethod "$base/company" -Headers $auth
 | `RUN_MIGRATIONS` | 否 | `true` | 启动时是否执行 `MIGRATIONS_DIR` 下的迁移 |
 | `MIGRATIONS_DIR` | 否 | `./migrations` | 迁移目录 |
 | `RUST_LOG` | 否 | `info` | tracing 过滤规则 |
+
+## 端到端验收
+
+在仓库根目录执行 `python -X utf8 tests/e2e.py`。需要 Python 3.9+、Rust 和 PATH 中的 PostgreSQL 16+ 工具（initdb、pg_ctl、psql、createdb）。使用可运行 initdb 的普通本地账号。测试会构建服务，在临时目录创建独立 PostgreSQL 实例，通过本机 HTTP 运行验收，结束后关闭实例并清理目录。无需配置 TEST_DATABASE_URL。示例库使用星辰科技，空库建司用例按设计文档创建星屿游戏工作室。
 
 ## 验证命令
 

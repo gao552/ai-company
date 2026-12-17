@@ -444,3 +444,47 @@ async fn idempotent_request_commits_only_with_response() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn dropped_connection_releases_company_lock_and_discards_uncommitted_rows() {
+    use sqlx::Connection;
+    async fn check(db: &Database) {
+        let (company, _, _, _) = setup(db).await;
+        let mut interrupted = db.pool().acquire().await.unwrap().detach();
+        interrupted.execute("BEGIN").await.unwrap();
+        interrupted
+            .execute("UPDATE companies SET name='uncommitted',version=version+1")
+            .await
+            .unwrap();
+        interrupted
+            .execute(
+                "INSERT INTO audit_records(actor_type,action,target_type,target_id)
+            SELECT 'system','interrupted','company',id FROM companies",
+            )
+            .await
+            .unwrap();
+        rejected(
+            db.pool(),
+            "SELECT id FROM companies FOR UPDATE NOWAIT",
+            "55P03",
+        )
+        .await;
+        // 仅关闭本测试持有的连接，让 PostgreSQL 回滚未结束事务。
+        interrupted.close_hard().await.unwrap();
+        let mut other = db.pool().begin().await.unwrap();
+        other.execute("SET LOCAL lock_timeout='5s'").await.unwrap();
+        let row: (String, i32) = sqlx::query_as("SELECT name,version FROM companies FOR UPDATE")
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+        assert_eq!(row, (company.name, company.version));
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_records WHERE action='interrupted'")
+                .fetch_one(&mut *other)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        other.commit().await.unwrap();
+    }
+    with_db(check).await;
+}
