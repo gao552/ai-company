@@ -74,3 +74,119 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         Ok(saved.snapshot())
     }
 }
+use crate::approval::{Application, Event, Review};
+use ai_company_domain::approval::{ApprovalId, Decision};
+use serde_json::json;
+
+async fn locked(tx: &mut impl ApprovalRepository, id: ApprovalId, version: i32) -> Result<Review> {
+    let review = tx.review(id).await?.ok_or(Error::ApprovalNotFound)?;
+    if review.version != version {
+        return Err(StoreError::StaleVersion.into());
+    }
+    Ok(review)
+}
+
+impl<S: OrganizationStore> OrganizationService<'_, S> {
+    fn approval_event<'a>(
+        &self,
+        name: &'static str,
+        comment: &'a str,
+        request_id: uuid::Uuid,
+    ) -> Event<'a> {
+        Event {
+            actor: self.human,
+            request_id,
+            name,
+            comment,
+        }
+    }
+
+    pub async fn submit_approval(
+        &self,
+        action: &str,
+        title: &str,
+        reason: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let policy = tx.policy(action).await?.ok_or(Error::ApprovalNotFound)?;
+        if title.trim().is_empty() || reason.trim().is_empty() || !payload.is_object() {
+            return Err(Error::InvalidApproval);
+        }
+        let id = ApprovalId::generate();
+        let app = Application {
+            id,
+            title: title.trim().into(),
+            reason: reason.into(),
+            payload,
+            applicant: self.human,
+        };
+        tx.submit(
+            &app,
+            &policy,
+            self.approval_event("submit", reason, self.store.request_id()),
+        )
+        .await?;
+        let detail = tx.detail(id).await?.ok_or(Error::ApprovalNotFound)?;
+        self.record(
+            tx,
+            "approval.submitted",
+            "approval",
+            id.into_uuid(),
+            None,
+            json!({"action":action,"status":"pending","version":1}),
+        )
+        .await?;
+        Ok(detail)
+    }
+
+    pub async fn withdraw_approval(
+        &self,
+        id: ApprovalId,
+        version: i32,
+        comment: &str,
+    ) -> Result<Value> {
+        self.decide(id, version, Decision::Withdraw, comment).await
+    }
+
+    pub async fn cancel_approval(
+        &self,
+        id: ApprovalId,
+        version: i32,
+        comment: &str,
+    ) -> Result<Value> {
+        self.decide(id, version, Decision::Cancel, comment).await
+    }
+
+    async fn decide(
+        &self,
+        id: ApprovalId,
+        version: i32,
+        decision: Decision,
+        comment: &str,
+    ) -> Result<Value> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let review = locked(&mut tx, id, version).await?;
+        let event = match decision {
+            Decision::Withdraw if review.applicant == self.human => "withdraw",
+            Decision::Cancel => "cancel",
+            _ => return Err(Error::Forbidden),
+        };
+        let next = review
+            .progress
+            .next(decision)
+            .ok_or(Error::InvalidTransition)?;
+        tx.advance(
+            &review,
+            next,
+            self.approval_event(event, comment, self.store.request_id()),
+            None,
+        )
+        .await?;
+        let detail = tx.detail(id).await?.ok_or(Error::ApprovalNotFound)?;
+        self.record(tx,"approval.decision","approval",id.into_uuid(),
+            Some(json!({"step":review.progress.step,"version":version,"status":"pending"})),
+            json!({"step":next.step,"version":version+1,"status":detail["status"],"decision":event})).await?;
+        Ok(detail)
+    }
+}
