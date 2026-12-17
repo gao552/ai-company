@@ -4,10 +4,13 @@ mod approvals;
 mod audit;
 pub mod auth;
 mod company;
+mod employee;
 mod employees;
 pub mod error;
 mod reporting;
 pub mod request;
+
+pub use employee::{employee_tools, owner_tasks};
 
 use std::sync::Arc;
 
@@ -84,6 +87,7 @@ where
         .merge(approvals::routes::<S::Transaction>())
         .merge(reporting::routes::<S::Transaction>())
         .merge(employees::routes::<S::Transaction>())
+        .merge(employee::owner_routes::<S::Transaction>())
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(from_fn_with_state(store.clone(), request::transaction::<S>))
         .layer(from_fn_with_state(store, auth::authenticate::<S>))

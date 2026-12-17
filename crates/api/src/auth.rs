@@ -7,7 +7,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-fn bearer(request: &Request) -> Option<&str> {
+pub(crate) fn bearer(request: &Request) -> Option<&str> {
     let mut headers = request.headers().get_all(AUTHORIZATION).iter();
     let (scheme, value) = headers.next()?.to_str().ok()?.split_once(' ')?;
     if headers.next().is_some()

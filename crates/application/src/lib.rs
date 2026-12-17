@@ -3,6 +3,7 @@
 pub mod approval;
 pub mod calendar;
 pub mod document;
+pub mod employee;
 pub mod health;
 pub mod memory;
 pub mod message;

@@ -4,6 +4,7 @@ mod approval;
 mod calendar;
 mod credentials;
 mod document;
+mod employee;
 mod memory;
 mod message;
 mod repository;

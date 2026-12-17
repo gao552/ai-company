@@ -91,6 +91,8 @@ async fn main() -> Result<()> {
     let health: Arc<dyn HealthProbe> = database.clone();
     let app = router(AppState::new(health))
         .merge(ai_company_api::management(database.clone()))
+        .merge(ai_company_api::employee_tools(database.clone()))
+        .merge(ai_company_api::owner_tasks(database.clone()))
         .merge(console::routes());
 
     let addr = SocketAddr::new(config.host, config.port);

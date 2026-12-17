@@ -1,4 +1,8 @@
-use ai_company_application::{organization::OrganizationError as Org, ports::StoreError};
+use ai_company_application::{
+    document::DocumentError, employee::EmployeeToolError, memory::MemoryError,
+    message::MessageError, organization::OrganizationError as Org, ports::StoreError,
+    task::TaskError,
+};
 use axum::{
     extract::Request,
     http::{header::WWW_AUTHENTICATE, StatusCode as Status},
@@ -68,6 +72,78 @@ impl From<Org> for ApiError {
             Org::ArchiveBlocked => "ARCHIVE_BLOCKED",
         };
         Self(Status::CONFLICT, code)
+    }
+}
+
+fn store_error(err: StoreError) -> ApiError {
+    match err {
+        StoreError::IdempotencyConflict => ApiError(Status::CONFLICT, "IDEMPOTENCY_KEY_CONFLICT"),
+        StoreError::LockUnavailable => ApiError(Status::SERVICE_UNAVAILABLE, "LOCK_UNAVAILABLE"),
+        StoreError::StaleVersion => ApiError(Status::PRECONDITION_FAILED, "STALE_RESOURCE_VERSION"),
+        StoreError::NotInitialized => ApiError(Status::NOT_FOUND, "COMPANY_NOT_INITIALIZED"),
+        StoreError::Invalid(_) => ApiError(Status::UNPROCESSABLE_ENTITY, "INVALID_INPUT"),
+        StoreError::Constraint(_) => ApiError(Status::CONFLICT, "CONSTRAINT_VIOLATION"),
+        StoreError::MissingTransaction | StoreError::Database(_) => {
+            ApiError(Status::INTERNAL_SERVER_ERROR, "DATABASE_ERROR")
+        }
+        _ => ApiError(Status::CONFLICT, "CONFLICT"),
+    }
+}
+
+impl From<TaskError> for ApiError {
+    fn from(error: TaskError) -> Self {
+        match error {
+            TaskError::KickoffRequired => Self(Status::CONFLICT, "KICKOFF_REQUIRED"),
+            TaskError::Forbidden => Self(Status::FORBIDDEN, "FORBIDDEN"),
+            TaskError::Invalid => Self(Status::UNPROCESSABLE_ENTITY, "INVALID_TASK_ACTION"),
+            TaskError::NotFound => Self(Status::NOT_FOUND, "TASK_NOT_FOUND"),
+            TaskError::Unfinished => Self(Status::CONFLICT, "UNFINISHED_DEPENDENCIES"),
+            TaskError::Store(e) => store_error(e),
+        }
+    }
+}
+
+impl From<MessageError> for ApiError {
+    fn from(error: MessageError) -> Self {
+        match error {
+            MessageError::Inactive => Self(Status::FORBIDDEN, "ACTIVE_EMPLOYMENT_REQUIRED"),
+            MessageError::Invalid => Self(Status::UNPROCESSABLE_ENTITY, "INVALID_MESSAGE"),
+            MessageError::NotFound => Self(Status::NOT_FOUND, "MESSAGE_NOT_FOUND"),
+            MessageError::Store(e) => store_error(e),
+        }
+    }
+}
+
+impl From<DocumentError> for ApiError {
+    fn from(error: DocumentError) -> Self {
+        match error {
+            DocumentError::Forbidden => Self(Status::FORBIDDEN, "FORBIDDEN"),
+            DocumentError::Invalid => Self(Status::UNPROCESSABLE_ENTITY, "INVALID_DOCUMENT"),
+            DocumentError::Store(e) => store_error(e),
+        }
+    }
+}
+
+impl From<MemoryError> for ApiError {
+    fn from(error: MemoryError) -> Self {
+        match error {
+            MemoryError::Inactive => Self(Status::FORBIDDEN, "ACTIVE_EMPLOYMENT_REQUIRED"),
+            MemoryError::Invalid => Self(Status::UNPROCESSABLE_ENTITY, "INVALID_MEMORY"),
+            MemoryError::Conflict => Self(Status::CONFLICT, "MEMORY_CONFLICT"),
+            MemoryError::Store(e) => store_error(e),
+        }
+    }
+}
+
+impl From<EmployeeToolError> for ApiError {
+    fn from(error: EmployeeToolError) -> Self {
+        match error {
+            EmployeeToolError::Forbidden => Self(Status::FORBIDDEN, "FORBIDDEN"),
+            EmployeeToolError::NotFound => Self(Status::NOT_FOUND, "NOT_FOUND"),
+            EmployeeToolError::Invalid => Self(Status::UNPROCESSABLE_ENTITY, "INVALID_INPUT"),
+            EmployeeToolError::Conflict => Self(Status::CONFLICT, "CONFLICT"),
+            EmployeeToolError::Store(e) => store_error(e),
+        }
     }
 }
 

@@ -144,6 +144,25 @@ pub trait OrganizationTransaction: crate::approval::ApprovalRepository + Send + 
     ) -> StoreResult<()>;
     async fn audits(&mut self, page: Page) -> StoreResult<Vec<AuditRecord>>;
     async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()>;
+    async fn issue_employee_token(
+        &mut self,
+        employment: EmploymentId,
+        ttl_seconds: i64,
+    ) -> StoreResult<Option<String>>;
+    async fn revoke_employee_tokens(&mut self, employment: EmploymentId) -> StoreResult<bool>;
+    async fn hiring_requests(
+        &mut self,
+        status: Option<crate::employee::HiringRequestStatus>,
+        page: Page,
+    ) -> StoreResult<Vec<crate::employee::HiringRequest>>;
+    async fn resolve_hiring_request(
+        &mut self,
+        owner: HumanId,
+        id: Uuid,
+        expected: i32,
+        status: crate::employee::HiringRequestStatus,
+        request_id: Uuid,
+    ) -> Result<crate::employee::HiringRequest, crate::employee::EmployeeToolError>;
     async fn commit(self) -> StoreResult<()>;
     async fn rollback(self) -> StoreResult<()>;
 }

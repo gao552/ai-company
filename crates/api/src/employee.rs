@@ -1,0 +1,964 @@
+use crate::{
+    auth::{authenticate, bearer},
+    employees::page,
+    error::{envelope, ApiError},
+    request::{Context, Version},
+};
+use ai_company_application::{
+    document::{DocumentService, DocumentStore, Reader},
+    employee::{
+        Colleague, EmployeeCredentialStore, EmployeePrincipal, EmployeeToolError, HiringRequest,
+        HiringRequestDraft, HiringRequestService, HiringRequestStatus, HiringRequestStore,
+        RosterStore,
+    },
+    memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
+    message::{MessageService, MessageStore},
+    ports::{CredentialStore, OrganizationStore, OrganizationTransaction, Page, Principal},
+    task::{Proposal, TaskService, TaskStore},
+};
+use ai_company_domain::{
+    calendar::Kickoff,
+    document::{Audience, Document, DocumentHeader},
+    identity::{DocumentId, MemoryId, MessageId, TaskId},
+    memory::{Layer, Memory, Retire},
+    message::Message,
+    task::{Action, Participant, Task},
+    EmploymentId,
+};
+use axum::{
+    extract::{Path, Query, Request, State},
+    http::StatusCode,
+    middleware::{from_fn, from_fn_with_state, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+type Reply = Result<Json<Value>, ApiError>;
+
+const DEFAULT_TOKEN_TTL_SECONDS: i64 = 3600;
+
+async fn authenticate_employee<S: EmployeeCredentialStore>(
+    State(store): State<Arc<S>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = bearer(&request) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let principal = match store.authenticate_employee(token).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    request.extensions_mut().insert(principal);
+    next.run(request).await
+}
+
+fn participant_json(p: Participant) -> Value {
+    match p {
+        Participant::Human(h) => json!({"type": "human", "id": h.to_string()}),
+        Participant::Employee(e) => json!({"type": "employee", "id": e.to_string()}),
+    }
+}
+
+fn task_json(t: &Task) -> Value {
+    let kickoff = t.pending_kickoff.map(|k| match k {
+        Kickoff::Department => "department",
+        Kickoff::Team => "team",
+    });
+    json!({
+        "id": t.id.to_string(),
+        "parent_id": t.parent.map(TaskId::into_uuid),
+        "reviewer": participant_json(t.reviewer),
+        "objective": t.objective,
+        "criteria": t.criteria,
+        "amendment": t.amendment.as_ref().map(|a| json!({"objective": a.objective, "criteria": a.criteria})),
+        "candidate": t.candidate.map(EmploymentId::into_uuid),
+        "assignee": t.assignee.map(EmploymentId::into_uuid),
+        "state": t.state.name(),
+        "pending_kickoff": kickoff,
+        "delivery": t.delivery,
+        "dependencies": t.dependencies.iter().map(|d| d.into_uuid()).collect::<Vec<_>>(),
+        "version": t.version,
+    })
+}
+
+fn colleague_json(c: &Colleague) -> Value {
+    json!({
+        "employment_id": c.employment_id.to_string(),
+        "agent_id": c.agent_id.to_string(),
+        "name": c.name,
+        "department_id": c.department_id.to_string(),
+        "department": c.department,
+        "position_id": c.position_id.to_string(),
+        "position": c.position,
+        "manager_employment_id": c.manager_employment_id.map(EmploymentId::into_uuid),
+        "is_direct_report": c.is_direct_report,
+        "is_manager": c.is_manager,
+    })
+}
+
+fn message_json(m: &Message) -> Value {
+    json!({
+        "id": m.id.to_string(),
+        "sender_employment_id": m.sender.to_string(),
+        "recipient_employment_id": m.recipient.to_string(),
+        "body": m.body,
+        "sent_at": m.sent_at.to_rfc3339(),
+        "acknowledged_at": m.acknowledged_at.map(|t| t.to_rfc3339()),
+    })
+}
+
+fn doc_header_json(h: &DocumentHeader) -> Value {
+    let audience = match h.audience {
+        Audience::Company => json!({"scope": "company"}),
+        Audience::Department(d) => json!({"scope": "department", "department_id": d.to_string()}),
+        Audience::Position(p) => json!({"scope": "position", "position_id": p.to_string()}),
+        Audience::Assignment(d, p) => {
+            json!({"scope": "assignment", "department_id": d.to_string(), "position_id": p.to_string()})
+        }
+    };
+    json!({
+        "id": h.id.to_string(),
+        "title": h.title,
+        "version": h.version,
+        "audience": audience,
+    })
+}
+
+fn doc_json(d: &Document) -> Value {
+    json!({
+        "id": d.header.id.to_string(),
+        "title": d.header.title,
+        "version": d.header.version,
+        "audience": doc_header_json(&d.header)["audience"],
+        "content": d.content,
+    })
+}
+
+fn memory_json(m: &Memory) -> Value {
+    json!({
+        "id": m.id.to_string(),
+        "layer": m.layer.name(),
+        "key": m.key,
+        "content": m.content,
+        "sources": m.sources.iter().map(|s| s.into_uuid()).collect::<Vec<_>>(),
+        "version": m.version,
+        "created_at": m.created_at.to_rfc3339(),
+    })
+}
+
+fn hiring_json(h: &HiringRequest) -> Value {
+    json!({
+        "id": h.id.to_string(),
+        "requester_employment_id": h.requester_employment_id.to_string(),
+        "related_task_id": h.related_task_id.map(TaskId::into_uuid),
+        "role_title": h.role_title,
+        "skills_required": h.skills_required,
+        "reason": h.reason,
+        "status": h.status.as_str(),
+        "version": h.version,
+        "created_at": h.created_at.to_rfc3339(),
+        "updated_at": h.updated_at.to_rfc3339(),
+    })
+}
+
+fn parse_layer(value: &str) -> Result<Layer, ApiError> {
+    match value {
+        "experience" => Ok(Layer::Experience),
+        "atom" => Ok(Layer::Atom),
+        "scene" => Ok(Layer::Scene),
+        "profile" => Ok(Layer::Profile),
+        "work" => Ok(Layer::Work),
+        _ => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_LAYER")),
+    }
+}
+
+async fn me(Extension(p): Extension<EmployeePrincipal>) -> Reply {
+    Ok(Json(json!({
+        "agent_id": p.agent.to_string(),
+        "employment_id": p.employment.to_string(),
+    })))
+}
+
+async fn roster<S: RosterStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    let list = store.roster(p.employment).await?;
+    Ok(Json(Value::Array(
+        list.iter().map(colleague_json).collect(),
+    )))
+}
+
+async fn tasks<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    let svc = TaskService::new(store.as_ref(), Participant::Employee(p.employment));
+    let items = svc.tasks().await?;
+    Ok(Json(Value::Array(items.iter().map(task_json).collect())))
+}
+
+async fn task_history<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    let svc = TaskService::new(store.as_ref(), Participant::Employee(p.employment));
+    let events = svc.history(TaskId::from_uuid(id)).await?;
+    Ok(Json(Value::Array(
+        events
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "actor": participant_json(e.actor),
+                    "version": e.version,
+                    "action": e.action,
+                    "note": e.note,
+                    "snapshot": e.snapshot,
+                    "occurred_at": e.occurred_at.to_rfc3339(),
+                })
+            })
+            .collect(),
+    )))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedBody {
+    expected: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextActionBody {
+    expected: i32,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReasonActionBody {
+    expected: i32,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KickoffBody {
+    expected: i32,
+    minutes: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitBody {
+    expected: i32,
+    delivery: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewBody {
+    expected: i32,
+    decision: String,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubtaskBody {
+    candidate: Uuid,
+    objective: String,
+    criteria: String,
+    #[serde(default)]
+    dependencies: Vec<Uuid>,
+}
+
+async fn apply_task_action<S: TaskStore>(
+    store: &S,
+    actor: EmploymentId,
+    id: Uuid,
+    expected: i32,
+    action: Action,
+) -> Reply {
+    let svc = TaskService::new(store, Participant::Employee(actor));
+    let updated = svc.change(TaskId::from_uuid(id), expected, action).await?;
+    Ok(Json(task_json(&updated)))
+}
+
+async fn accept_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ExpectedBody>,
+) -> Reply {
+    apply_task_action(
+        store.as_ref(),
+        p.employment,
+        id,
+        body.expected,
+        Action::Accept,
+    )
+    .await
+}
+
+async fn decline_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ReasonActionBody>,
+) -> Reply {
+    apply_task_action(
+        store.as_ref(),
+        p.employment,
+        id,
+        body.expected,
+        Action::Decline(body.reason),
+    )
+    .await
+}
+
+async fn kickoff_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<KickoffBody>,
+) -> Reply {
+    apply_task_action(
+        store.as_ref(),
+        p.employment,
+        id,
+        body.expected,
+        Action::RecordKickoff(body.minutes),
+    )
+    .await
+}
+
+async fn discuss_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<TextActionBody>,
+) -> Reply {
+    apply_task_action(
+        store.as_ref(),
+        p.employment,
+        id,
+        body.expected,
+        Action::Discuss(body.text),
+    )
+    .await
+}
+
+async fn block_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ReasonActionBody>,
+) -> Reply {
+    apply_task_action(
+        store.as_ref(),
+        p.employment,
+        id,
+        body.expected,
+        Action::Block(body.reason),
+    )
+    .await
+}
+
+async fn resume_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ExpectedBody>,
+) -> Reply {
+    apply_task_action(
+        store.as_ref(),
+        p.employment,
+        id,
+        body.expected,
+        Action::Resume,
+    )
+    .await
+}
+
+async fn submit_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SubmitBody>,
+) -> Reply {
+    apply_task_action(
+        store.as_ref(),
+        p.employment,
+        id,
+        body.expected,
+        Action::Submit(body.delivery),
+    )
+    .await
+}
+
+async fn review_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ReviewBody>,
+) -> Reply {
+    let action = match body.decision.as_str() {
+        "approve" => Action::Approve,
+        "return" => Action::Return(body.reason.unwrap_or_default()),
+        _ => {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_DECISION",
+            ))
+        }
+    };
+    apply_task_action(store.as_ref(), p.employment, id, body.expected, action).await
+}
+
+async fn delegate_subtask<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(parent_id): Path<Uuid>,
+    Json(body): Json<SubtaskBody>,
+) -> Reply {
+    let svc = TaskService::new(store.as_ref(), Participant::Employee(p.employment));
+    let created = svc
+        .propose(Proposal {
+            parent: Some(TaskId::from_uuid(parent_id)),
+            candidate: EmploymentId::from_uuid(body.candidate),
+            objective: body.objective,
+            criteria: body.criteria,
+            dependencies: body
+                .dependencies
+                .into_iter()
+                .map(TaskId::from_uuid)
+                .collect(),
+        })
+        .await?;
+    Ok(Json(task_json(&created)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendMessageBody {
+    recipient: Uuid,
+    body: String,
+    request_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageQuery {
+    #[serde(default)]
+    pending_only: bool,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+async fn send_message<S: MessageStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(body): Json<SendMessageBody>,
+) -> Reply {
+    let svc = MessageService::new(store.as_ref(), p.employment);
+    let request_id = body.request_id.unwrap_or_else(Uuid::new_v4);
+    let id = svc
+        .send(
+            EmploymentId::from_uuid(body.recipient),
+            request_id,
+            &body.body,
+        )
+        .await?;
+    Ok(Json(json!({
+        "id": id.to_string(),
+        "request_id": request_id.to_string(),
+    })))
+}
+
+async fn list_messages<S: MessageStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Query(q): Query<MessageQuery>,
+) -> Reply {
+    let svc = MessageService::new(store.as_ref(), p.employment);
+    let items = if q.pending_only {
+        svc.pending(q.limit.unwrap_or(50)).await?
+    } else {
+        svc.inbox(Page {
+            limit: q.limit.unwrap_or(50),
+            offset: q.offset.unwrap_or(0),
+        })
+        .await?
+    };
+    Ok(Json(Value::Array(items.iter().map(message_json).collect())))
+}
+
+async fn ack_message<S: MessageStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    let svc = MessageService::new(store.as_ref(), p.employment);
+    svc.acknowledge(MessageId::from_uuid(id)).await?;
+    Ok(Json(json!({"acknowledged": true, "id": id.to_string()})))
+}
+
+async fn document_catalog<S: DocumentStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    let svc = DocumentService::new(store.as_ref(), Reader::Employee(p.employment));
+    let docs = svc.catalog().await?;
+    Ok(Json(Value::Array(
+        docs.iter().map(doc_header_json).collect(),
+    )))
+}
+
+async fn read_document<S: DocumentStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    let svc = DocumentService::new(store.as_ref(), Reader::Employee(p.employment));
+    let doc = svc
+        .read(DocumentId::from_uuid(id))
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "DOCUMENT_NOT_FOUND"))?;
+    Ok(Json(doc_json(&doc)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryQuery {
+    layer: Option<String>,
+    key: Option<String>,
+    keyword: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveMemoryBody {
+    layer: String,
+    key: String,
+    content: String,
+    #[serde(default)]
+    sources: Vec<Uuid>,
+    #[serde(default)]
+    expected: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireMemoryBody {
+    action: String,
+}
+
+async fn query_memories<S: MemoryStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Query(q): Query<MemoryQuery>,
+) -> Reply {
+    let svc = MemoryService::new(store.as_ref(), p.employment);
+    let layer = parse_layer(q.layer.as_deref().unwrap_or("work"))?;
+    if let Some(key) = q.key {
+        let items: Vec<Value> = svc
+            .current(layer, &key)
+            .await?
+            .iter()
+            .map(memory_json)
+            .collect();
+        return Ok(Json(Value::Array(items)));
+    }
+    let items = svc
+        .search(
+            layer,
+            q.keyword.as_deref().unwrap_or(""),
+            q.limit.unwrap_or(20),
+        )
+        .await?;
+    Ok(Json(Value::Array(items.iter().map(memory_json).collect())))
+}
+
+async fn memory_revision<S: MemoryStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    let svc = MemoryService::new(store.as_ref(), p.employment);
+    let item = svc
+        .revision(MemoryId::from_uuid(id))
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "MEMORY_NOT_FOUND"))?;
+    Ok(Json(memory_json(&item)))
+}
+
+async fn save_memory<S: MemoryStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(body): Json<SaveMemoryBody>,
+) -> Reply {
+    let svc = MemoryService::new(store.as_ref(), p.employment);
+    let layer = parse_layer(&body.layer)?;
+    let sources: Vec<MemoryId> = body.sources.into_iter().map(MemoryId::from_uuid).collect();
+    let saved = svc
+        .save(MemoryDraft {
+            layer,
+            key: &body.key,
+            content: &body.content,
+            sources: &sources,
+            expected: body.expected,
+        })
+        .await?;
+    Ok(Json(memory_json(&saved)))
+}
+
+async fn retire_memory<S: MemoryStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<RetireMemoryBody>,
+) -> Reply {
+    let action = match body.action.as_str() {
+        "archive" => Retire::Archive,
+        "forget" => Retire::Forget,
+        _ => {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_RETIRE_ACTION",
+            ))
+        }
+    };
+    let svc = MemoryService::new(store.as_ref(), p.employment);
+    svc.retire(MemoryId::from_uuid(id), action).await?;
+    Ok(Json(json!({"retired": true, "id": id.to_string()})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HiringSubmitBody {
+    related_task_id: Option<Uuid>,
+    role_title: String,
+    skills_required: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+async fn submit_hiring_request<S: HiringRequestStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(body): Json<HiringSubmitBody>,
+) -> Reply {
+    let svc = HiringRequestService::new(store.as_ref());
+    let created = svc
+        .submit(
+            p.employment,
+            HiringRequestDraft {
+                related_task_id: body.related_task_id.map(TaskId::from_uuid),
+                role_title: &body.role_title,
+                skills_required: &body.skills_required,
+                reason: &body.reason,
+            },
+        )
+        .await?;
+    Ok(Json(hiring_json(&created)))
+}
+
+async fn list_employee_hiring_requests<S: HiringRequestStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Query(q): Query<PageQuery>,
+) -> Reply {
+    let svc = HiringRequestService::new(store.as_ref());
+    let items = svc
+        .list_for_employee(p.employment, page(q.limit, q.offset)?)
+        .await?;
+    Ok(Json(Value::Array(items.iter().map(hiring_json).collect())))
+}
+
+pub fn employee_tools<S>(store: Arc<S>) -> Router
+where
+    S: EmployeeCredentialStore
+        + RosterStore
+        + HiringRequestStore
+        + TaskStore
+        + MessageStore
+        + DocumentStore
+        + MemoryStore
+        + 'static,
+{
+    let routes = Router::new()
+        .route("/me", get(me))
+        .route("/roster", get(roster::<S>))
+        .route("/tasks", get(tasks::<S>))
+        .route("/tasks/{id}/history", get(task_history::<S>))
+        .route("/tasks/{id}/accept", post(accept_task::<S>))
+        .route("/tasks/{id}/decline", post(decline_task::<S>))
+        .route("/tasks/{id}/kickoff", post(kickoff_task::<S>))
+        .route("/tasks/{id}/discuss", post(discuss_task::<S>))
+        .route("/tasks/{id}/block", post(block_task::<S>))
+        .route("/tasks/{id}/resume", post(resume_task::<S>))
+        .route("/tasks/{id}/submit", post(submit_task::<S>))
+        .route("/tasks/{id}/review", post(review_task::<S>))
+        .route("/tasks/{id}/subtasks", post(delegate_subtask::<S>))
+        .route("/messages", get(list_messages::<S>).post(send_message::<S>))
+        .route("/messages/{id}/ack", post(ack_message::<S>))
+        .route("/documents", get(document_catalog::<S>))
+        .route("/documents/{id}", get(read_document::<S>))
+        .route("/memories", get(query_memories::<S>).post(save_memory::<S>))
+        .route("/memories/{id}", get(memory_revision::<S>))
+        .route("/memories/{id}/retire", post(retire_memory::<S>))
+        .route(
+            "/hiring-requests",
+            get(list_employee_hiring_requests::<S>).post(submit_hiring_request::<S>),
+        )
+        .with_state(store.clone())
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(from_fn_with_state(store, authenticate_employee::<S>))
+        .layer(from_fn(envelope));
+    Router::new().nest("/employee/v1", routes)
+}
+
+// ---------------------------------------------------------------------------
+// Owner management endpoints (mounted under /v1 inside management)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueTokenBody {
+    ttl_seconds: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HiringFilterQuery {
+    status: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+async fn issue_token<T: OrganizationTransaction>(
+    Extension(ctx): Context<T>,
+    Path(id): Path<Uuid>,
+    body: Option<Json<IssueTokenBody>>,
+) -> Reply {
+    let ttl = body
+        .and_then(|b| b.0.ttl_seconds)
+        .unwrap_or(DEFAULT_TOKEN_TTL_SECONDS);
+    if !(1..=86_400 * 30).contains(&ttl) {
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_TTL"));
+    }
+    let mut tx = ctx.begin().await.map_err(EmployeeToolError::from)?;
+    let token = tx
+        .issue_employee_token(EmploymentId::from_uuid(id), ttl)
+        .await
+        .map_err(EmployeeToolError::from)?;
+    ctx.finish(tx).await.map_err(EmployeeToolError::from)?;
+    let token = token.ok_or(ApiError(StatusCode::NOT_FOUND, "EMPLOYMENT_NOT_FOUND"))?;
+    Ok(Json(json!({
+        "employment_id": id.to_string(),
+        "token": token,
+        "expires_in_seconds": ttl,
+    })))
+}
+
+async fn revoke_tokens<T: OrganizationTransaction>(
+    Extension(ctx): Context<T>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    let mut tx = ctx.begin().await.map_err(EmployeeToolError::from)?;
+    let found = tx
+        .revoke_employee_tokens(EmploymentId::from_uuid(id))
+        .await
+        .map_err(EmployeeToolError::from)?;
+    ctx.finish(tx).await.map_err(EmployeeToolError::from)?;
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "EMPLOYMENT_NOT_FOUND"));
+    }
+    Ok(Json(json!({
+        "employment_id": id.to_string(),
+        "revoked": true,
+    })))
+}
+
+async fn owner_list_hiring_requests<T: OrganizationTransaction>(
+    Extension(ctx): Context<T>,
+    Query(q): Query<HiringFilterQuery>,
+) -> Reply {
+    let status = match q.status.as_deref() {
+        None => None,
+        Some(s) => Some(
+            HiringRequestStatus::parse(s)
+                .ok_or(ApiError(StatusCode::BAD_REQUEST, "INVALID_STATUS"))?,
+        ),
+    };
+    let mut tx = ctx.begin().await.map_err(EmployeeToolError::from)?;
+    let rows = tx
+        .hiring_requests(status, page(q.limit, q.offset)?)
+        .await
+        .map_err(EmployeeToolError::from)?;
+    ctx.finish(tx).await.map_err(EmployeeToolError::from)?;
+    Ok(Json(Value::Array(rows.iter().map(hiring_json).collect())))
+}
+
+async fn resolve_hiring<T: OrganizationTransaction>(
+    ctx: Arc<ai_company_application::request::RequestStore<T>>,
+    id: Uuid,
+    expected: i32,
+    status: HiringRequestStatus,
+) -> Reply {
+    let owner = ctx.human_id();
+    let request_id = ctx.request_id();
+    let mut tx = ctx.begin().await.map_err(EmployeeToolError::from)?;
+    let updated = tx
+        .resolve_hiring_request(owner, id, expected, status, request_id)
+        .await?;
+    ctx.finish(tx).await.map_err(EmployeeToolError::from)?;
+    Ok(Json(hiring_json(&updated)))
+}
+
+async fn dismiss_hiring_request<T: OrganizationTransaction>(
+    Extension(ctx): Context<T>,
+    Path(id): Path<Uuid>,
+    Extension(Version(v)): Extension<Version>,
+) -> Reply {
+    resolve_hiring(ctx, id, v, HiringRequestStatus::Dismissed).await
+}
+
+async fn fulfill_hiring_request<T: OrganizationTransaction>(
+    Extension(ctx): Context<T>,
+    Path(id): Path<Uuid>,
+    Extension(Version(v)): Extension<Version>,
+) -> Reply {
+    resolve_hiring(ctx, id, v, HiringRequestStatus::Fulfilled).await
+}
+
+pub(super) fn owner_routes<T: OrganizationTransaction + 'static>() -> Router {
+    Router::new()
+        .route("/employments/{id}/tokens", post(issue_token::<T>))
+        .route("/employments/{id}/tokens/revoke", post(revoke_tokens::<T>))
+        .route("/hiring-requests", get(owner_list_hiring_requests::<T>))
+        .route(
+            "/hiring-requests/{id}/dismiss",
+            post(dismiss_hiring_request::<T>),
+        )
+        .route(
+            "/hiring-requests/{id}/fulfill",
+            post(fulfill_hiring_request::<T>),
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerProposeBody {
+    candidate: Uuid,
+    objective: String,
+    criteria: String,
+}
+
+async fn owner_list_tasks<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+) -> Reply {
+    let svc = TaskService::new(store.as_ref(), Participant::Human(p.human));
+    let items = svc.tasks().await?;
+    Ok(Json(Value::Array(items.iter().map(task_json).collect())))
+}
+
+async fn owner_propose_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Json(body): Json<OwnerProposeBody>,
+) -> Reply {
+    let svc = TaskService::new(store.as_ref(), Participant::Human(p.human));
+    let created = svc
+        .propose(Proposal {
+            parent: None,
+            candidate: EmploymentId::from_uuid(body.candidate),
+            objective: body.objective,
+            criteria: body.criteria,
+            dependencies: vec![],
+        })
+        .await?;
+    Ok(Json(task_json(&created)))
+}
+
+async fn owner_task_history<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    let svc = TaskService::new(store.as_ref(), Participant::Human(p.human));
+    let events = svc.history(TaskId::from_uuid(id)).await?;
+    Ok(Json(Value::Array(
+        events
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "actor": participant_json(e.actor),
+                    "version": e.version,
+                    "action": e.action,
+                    "note": e.note,
+                    "snapshot": e.snapshot,
+                    "occurred_at": e.occurred_at.to_rfc3339(),
+                })
+            })
+            .collect(),
+    )))
+}
+
+async fn owner_review_task<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ReviewBody>,
+) -> Reply {
+    let action = match body.decision.as_str() {
+        "approve" => Action::Approve,
+        "return" => Action::Return(body.reason.unwrap_or_default()),
+        _ => {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_DECISION",
+            ))
+        }
+    };
+    let svc = TaskService::new(store.as_ref(), Participant::Human(p.human));
+    let updated = svc
+        .change(TaskId::from_uuid(id), body.expected, action)
+        .await?;
+    Ok(Json(task_json(&updated)))
+}
+
+pub fn owner_tasks<S>(store: Arc<S>) -> Router
+where
+    S: CredentialStore + TaskStore + 'static,
+{
+    let routes = Router::new()
+        .route(
+            "/tasks",
+            get(owner_list_tasks::<S>).post(owner_propose_task::<S>),
+        )
+        .route("/tasks/{id}/history", get(owner_task_history::<S>))
+        .route("/tasks/{id}/review", post(owner_review_task::<S>))
+        .with_state(store.clone())
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(from_fn_with_state(store, authenticate::<S>))
+        .layer(from_fn(envelope));
+    Router::new().nest("/owner/v1", routes)
+}

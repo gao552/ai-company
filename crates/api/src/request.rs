@@ -76,6 +76,8 @@ pub async fn transaction<S: OrganizationStore + 'static>(
                 "/withdraw",
                 "/cancel",
                 "/execute",
+                "/dismiss",
+                "/fulfill",
             ]
             .iter()
             .any(|suffix| req.uri().path().ends_with(suffix))

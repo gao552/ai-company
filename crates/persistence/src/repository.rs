@@ -702,6 +702,37 @@ impl OrganizationTransaction for PgOrganization<'_> {
         .map_err(db_error)?;
         Ok(())
     }
+    async fn issue_employee_token(
+        &mut self,
+        employment: EmploymentId,
+        ttl_seconds: i64,
+    ) -> StoreResult<Option<String>> {
+        crate::employee::issue_token_in_tx(&mut self.tx, employment, ttl_seconds).await
+    }
+    async fn revoke_employee_tokens(&mut self, employment: EmploymentId) -> StoreResult<bool> {
+        crate::employee::revoke_tokens_in_tx(&mut self.tx, employment).await
+    }
+    async fn hiring_requests(
+        &mut self,
+        status: Option<ai_company_application::employee::HiringRequestStatus>,
+        page: Page,
+    ) -> StoreResult<Vec<ai_company_application::employee::HiringRequest>> {
+        crate::employee::list_hiring_in_tx(&mut self.tx, status, page).await
+    }
+    async fn resolve_hiring_request(
+        &mut self,
+        owner: HumanId,
+        id: Uuid,
+        expected: i32,
+        status: ai_company_application::employee::HiringRequestStatus,
+        request_id: Uuid,
+    ) -> Result<
+        ai_company_application::employee::HiringRequest,
+        ai_company_application::employee::EmployeeToolError,
+    > {
+        crate::employee::resolve_hiring_in_tx(&mut self.tx, owner, id, expected, status, request_id)
+            .await
+    }
     async fn commit(self) -> StoreResult<()> {
         self.tx.commit().await.map_err(db_error)
     }

@@ -63,6 +63,10 @@ impl<T: OrganizationTransaction> RequestStore<T> {
         OrganizationService::new(self, self.human)
     }
 
+    pub fn human_id(&self) -> HumanId {
+        self.human
+    }
+
     pub async fn commit(&self, write: Option<(&str, &SavedResponse)>) -> StoreResult<()> {
         let mut tx = self.begin().await?;
         if let Some((key, response)) = write {
