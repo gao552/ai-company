@@ -1,0 +1,158 @@
+"""Run a real local server and disposable PostgreSQL 16+ cluster. No external DB."""
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def build_server():
+    output = subprocess.check_output(
+        ["cargo", "build", "--locked", "-p", "ai-company-server", "--message-format=json"],
+        cwd=ROOT,
+    )
+    for line in output.splitlines():
+        item = json.loads(line)
+        if item.get("executable") and item["target"]["name"] == "ai-company-server":
+            return item["executable"]
+    raise RuntimeError("server executable missing")
+
+
+class OrganizationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.exe = build_server()
+        tmp = tempfile.TemporaryDirectory(prefix="ai-company-tests-")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.data = Path(tmp.name) / "data"
+        cls.log = Path(tmp.name) / "postgres.log"
+        cls.port = str(free_port())
+        password = secrets.token_hex(24)
+        pwfile = Path(tmp.name) / "pw"
+        pwfile.write_text(password, encoding="ascii")
+        cls.pg_env = dict(os.environ, PGPASSWORD=password, PGUSER="postgres",
+                          PGHOST="127.0.0.1", PGPORT=cls.port, PGDATABASE="postgres")
+        cls.pg("initdb", "-D", cls.data, "-U", "postgres", "-A", "scram-sha-256",
+               "--pwfile=" + str(pwfile), "--locale=C", "-E", "UTF8")
+        cls.control("start")
+        cls.addClassCleanup(cls.control, "stop")
+        cls.password = secrets.token_hex(24)
+        cls.pg("psql", "-X", "-w", "-v", "ON_ERROR_STOP=1",
+               sql=f"CREATE ROLE tester LOGIN PASSWORD '{cls.password}';")
+
+    @classmethod
+    def pg(cls, *args, sql=None):
+        subprocess.run(args, env=cls.pg_env, check=True, input=sql, text=True,
+                       stdout=subprocess.DEVNULL)
+
+    @classmethod
+    def control(cls, action):
+        cls.pg("pg_ctl", "-D", cls.data, "-w", "-m", "fast", "-l", cls.log,
+               "-o", f"-h 127.0.0.1 -p {cls.port}", action)
+
+    def setUp(self):
+        db = self._testMethodName
+        self.pg("createdb", "-w", "-O", "tester", db)
+        port = str(free_port())
+        self.base = f"http://127.0.0.1:{port}"
+        self.env = dict(os.environ, HOST="127.0.0.1", PORT=port, RUN_MIGRATIONS="true",
+                        MIGRATIONS_DIR=str(ROOT / "migrations"), RUST_LOG="warn",
+                        DATABASE_URL=f"postgres://tester:{self.password}@127.0.0.1:{self.port}/{db}")
+        self.process = None
+        self.addCleanup(self.stop)
+
+    def cli(self, *args):
+        return subprocess.check_output([self.exe, *args], cwd=ROOT, env=self.env).decode().strip()
+
+    def start(self):
+        self.process = subprocess.Popen([self.exe], cwd=ROOT, env=self.env)
+        for _ in range(100):
+            self.assertIsNone(self.process.poll())
+            try:
+                with HTTP.open(self.base + "/health", timeout=2) as res:
+                    self.assertEqual(json.load(res)["database"], "up")
+                    return
+            except urllib.error.URLError:
+                time.sleep(0.1)
+        self.fail("server did not become ready")
+
+    def stop(self):
+        if self.process is not None:
+            self.process.terminate()
+            self.process.wait(timeout=10)
+            self.process = None
+
+    def api(self, path, body=None, *, method=None, version=None, key=None, expected=200):
+        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Idempotency-Key"] = key or str(uuid.uuid4())
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        req = urllib.request.Request(self.base + "/v1/" + path, data, headers, method=method)
+        try:
+            res = HTTP.open(req, timeout=10)
+        except urllib.error.HTTPError as error:
+            res = error
+        with res:
+            value = json.load(res)
+            self.assertEqual(res.status, expected, (path, value))
+            return value
+
+    def initialize(self):
+        self.token = self.cli("init-owner", "owner")
+        self.start()
+        company = self.api("company", {"name": "星屿游戏工作室", "root_name": "管理层"})
+        return company["root_department"]["id"]
+
+    def hire(self, name, dept, title, manager=None):
+        role = self.api("positions", {"title": title, "responsibilities": [title]})
+        job = {"department_id": dept, "position_id": role["id"], "manager_employment_id": manager}
+        return self.api("agents", {"name": name, "assignment": job})
+
+    def test_company(self):
+        root = self.initialize()
+        boss = self.hire("林远", root, "CEO")["current"]["id"]
+        for dept, lead, roles in [
+            ("研发部", "沈川", ["地图开发工程师", "战斗开发工程师"]),
+            ("策划部", "许衡", ["数值策划"]),
+            ("美术部", "苏宁", ["动画设计师"]),
+            ("质量部", "顾遥", ["测试工程师"]),
+        ]:
+            child = self.api("departments", {"name": dept, "parent_id": root})["id"]
+            head = self.hire(lead, child, dept + "负责人", boss)["current"]["id"]
+            self.api(f"departments/{child}/leader", {"leader_employment_id": head},
+                     method="PUT", version=1)
+            for role in roles:
+                self.hire(role + "员工", child, role, head)
+        chart = self.api("org-chart")
+        self.assertEqual(chart["root_leader_id"], boss)
+        self.assertEqual(len(chart["agents"]), 10)
+        self.assertEqual(len(chart["direct_reports"][boss]), 4)
+        children = chart["department_tree"]["children"]
+        self.assertEqual(sorted(n["active_count"] for n in children), [2, 2, 2, 3])
+        for node in children:
+            self.assertIn(node["department"]["leader_employment_id"], node["member_employment_ids"])
+        self.assertEqual(self.api("company/overview")["employee_count"], 10)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
