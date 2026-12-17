@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ai-company-domain = { path = "../../crates/domain" }
 ai-company-api = { path = "../../crates/api" }
 ai-company-application = { path = "../../crates/application" }
 ai-company-persistence = { path = "../../crates/persistence" }

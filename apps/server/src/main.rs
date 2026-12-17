@@ -1,4 +1,5 @@
 mod config;
+mod demo;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,6 +38,14 @@ async fn main() -> Result<()> {
             .context("failed to connect to PostgreSQL")?,
     );
 
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["seed-demo"] {
+        anyhow::ensure!(
+            database.is_demo_database().await?,
+            "seed-demo requires a dedicated database with a name ending in _demo"
+        );
+    }
+
     if config.run_migrations {
         database
             .migrate(&config.migrations_dir)
@@ -53,9 +62,9 @@ async fn main() -> Result<()> {
         );
     }
 
-    let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => {}
+        [cmd] if cmd == "seed-demo" => return demo::seed(&database).await,
         [cmd, name] if cmd == "init-owner" && !name.trim().is_empty() => {
             println!(
                 "{}",
@@ -74,7 +83,7 @@ async fn main() -> Result<()> {
             database.revoke_owner_tokens().await?;
             return Ok(());
         }
-        _ => anyhow::bail!("expected init-owner <name>, rotate-token or revoke-token"),
+        _ => anyhow::bail!("expected init-owner <name>, rotate-token, revoke-token or seed-demo"),
     }
     let health: Arc<dyn HealthProbe> = database.clone();
     let app = router(AppState::new(health)).merge(ai_company_api::management(database));

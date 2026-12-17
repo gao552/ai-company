@@ -93,3 +93,55 @@ impl CredentialStore for Database {
         }))
     }
 }
+use crate::repository::{db_error, PgOrganization};
+use ai_company_application::{
+    organization::OrganizationError,
+    ports::{OrganizationStore, OrganizationTransaction, StoreError},
+    request::RequestStore,
+};
+
+impl Database {
+    pub async fn is_demo_database(&self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT right(current_database(),5)='_demo'")
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    /// 空库初始化的凭证、示例公司和审计在同一个事务内提交。
+    pub async fn begin_demo(
+        &self,
+    ) -> Result<Option<(RequestStore<PgOrganization<'static>>, String)>, OrganizationError> {
+        if !self.is_demo_database().await.map_err(db_error)? {
+            return Err(OrganizationError::Forbidden);
+        }
+        let mut tx = self.begin().await?;
+        if tx.company().await?.is_some() {
+            return Ok(None);
+        }
+        let empty:bool=sqlx::query_scalar("SELECT NOT (EXISTS(SELECT FROM human_principals)
+           OR EXISTS(SELECT FROM agents) OR EXISTS(SELECT FROM departments) OR EXISTS(SELECT FROM positions)
+           OR EXISTS(SELECT FROM audit_records) OR EXISTS(SELECT FROM approval_policies)
+           OR EXISTS(SELECT FROM api_idempotency_keys))")
+           .fetch_one(&mut *tx.tx).await.map_err(db_error)?;
+        if !empty {
+            return Err(StoreError::Constraint("demo requires an empty database".into()).into());
+        }
+        let owner:Uuid=sqlx::query_scalar("INSERT INTO human_principals(display_name,is_owner) VALUES ('演示所有者',true) RETURNING id")
+            .fetch_one(&mut *tx.tx).await.map_err(db_error)?;
+        let token = issue(&mut tx.tx, owner).await.map_err(db_error)?;
+        let credential = sqlx::query_scalar("SELECT id FROM human_credentials WHERE human_id=$1")
+            .bind(owner)
+            .fetch_one(&mut *tx.tx)
+            .await
+            .map_err(db_error)?;
+        let user = Principal {
+            human: HumanId::from_uuid(owner),
+            credential,
+            owner: true,
+        };
+        let store = RequestStore::start(tx, user, Uuid::new_v4(), None)
+            .await?
+            .map_err(|_| StoreError::MissingTransaction)?;
+        Ok(Some((store, token)))
+    }
+}
