@@ -153,6 +153,42 @@ class OrganizationTests(unittest.TestCase):
             self.assertIn(node["department"]["leader_employment_id"], node["member_employment_ids"])
         self.assertEqual(self.api("company/overview")["employee_count"], 10)
 
+    def test_lifecycle(self):
+        root = self.initialize()
+        boss = self.hire("林远", root, "CEO")["current"]["id"]
+        person = self.hire("小陈", root, "工程师", boss)
+        agent, original = person["agent"]["id"], person["current"]["id"]
+        path = "employments/" + original
+        profile = self.api("agents/" + agent, {"name": "陈晨", "personality": "严谨"},
+                           method="PATCH", version=1)
+        self.assertEqual(profile["id"], agent)
+        team = self.api("departments", {"name": "研发", "parent_id": root})["id"]
+        moved = self.api(path, {"department_id": team}, method="PATCH", version=1)
+        role = self.api("positions", {"title": "技术经理"})["id"]
+        promoted = self.api(path, {"position_id": role}, method="PATCH", version=2)
+        self.assertEqual(moved["id"], original)
+        self.assertEqual(promoted["id"], original)
+        self.assertEqual(promoted["department_id"], team)
+        self.api(path + "/suspend", {}, version=3)
+        summary = self.api("company/overview")
+        self.assertEqual((summary["employee_count"], summary["active_employees"],
+                          summary["suspended_employees"]), (2, 1, 1))
+        self.assertEqual(self.api("org-chart")["department_tree"]["children"][0]["active_count"], 0)
+        self.api(path + "/resume", {}, version=4)
+        self.api(path + "/end", {}, version=5)
+        self.assertIsNone(self.api("agents/" + agent)["current"])
+        self.assertNotIn(agent, [a["id"] for a in self.api("org-chart")["agents"]])
+        again = self.api("employments", {"agent_id": agent, "assignment": {
+            "department_id": team, "position_id": role, "manager_employment_id": boss}})
+        self.assertEqual(again["agent_id"], agent)
+        self.assertNotEqual(again["id"], original)
+        history = self.api("employments?agent_id=" + agent)
+        self.assertEqual([e["status"] for e in history], ["active", "ended"])
+        self.assertEqual(self.api("agents/" + agent)["agent"], profile)
+        actions = [e["action"] for e in self.api("audit-records") if e["target_id"] == original]
+        self.assertEqual(actions.count("employment.reassigned"), 2)
+        self.assertIn("employment.ended", actions)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
