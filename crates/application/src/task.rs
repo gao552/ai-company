@@ -1,0 +1,107 @@
+//! Trusted callers bind either the human owner or a current employment.
+use crate::ports::StoreError;
+use ai_company_domain::{
+    identity::TaskId,
+    task::{Action, Participant, Task, TransitionError},
+    EmploymentId,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+
+pub struct Proposal {
+    pub parent: Option<TaskId>,
+    pub candidate: EmploymentId,
+    pub objective: String,
+    pub criteria: String,
+    pub dependencies: Vec<TaskId>,
+}
+
+#[derive(Debug)]
+pub struct Event {
+    pub actor: Participant,
+    pub version: i32,
+    pub action: String,
+    pub note: String,
+    pub snapshot: serde_json::Value,
+    pub occurred_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Error)]
+pub enum TaskError {
+    #[error("record the mandatory kickoff before splitting or submitting")]
+    KickoffRequired,
+    #[error("inactive or unauthorized participant")]
+    Forbidden,
+    #[error("invalid proposal or transition")]
+    Invalid,
+    #[error("task missing or inaccessible")]
+    NotFound,
+    #[error("unfinished children or dependencies")]
+    Unfinished,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<TransitionError> for TaskError {
+    fn from(value: TransitionError) -> Self {
+        match value {
+            TransitionError::KickoffRequired => Self::KickoffRequired,
+            TransitionError::Forbidden => Self::Forbidden,
+            TransitionError::Invalid => Self::Invalid,
+            TransitionError::Unfinished => Self::Unfinished,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, TaskError>;
+
+#[async_trait]
+pub trait TaskStore: Sync {
+    async fn propose(&self, actor: Participant, proposal: Proposal) -> Result<Task>;
+    async fn change(
+        &self,
+        actor: Participant,
+        id: TaskId,
+        expected: i32,
+        action: Action,
+    ) -> Result<Task>;
+    async fn tasks(&self, actor: Participant) -> Result<Vec<Task>>;
+    async fn history(&self, actor: Participant, id: TaskId) -> Result<Vec<Event>>;
+}
+
+pub struct TaskService<'a> {
+    store: &'a dyn TaskStore,
+    actor: Participant,
+}
+
+impl<'a> TaskService<'a> {
+    pub fn new(store: &'a dyn TaskStore, actor: Participant) -> Self {
+        Self { store, actor }
+    }
+
+    pub async fn propose(&self, p: Proposal) -> Result<Task> {
+        if p.objective.trim().is_empty()
+            || p.criteria.trim().is_empty()
+            || self.actor == Participant::Employee(p.candidate)
+            || (p.parent.is_none() && !p.dependencies.is_empty())
+        {
+            return Err(TaskError::Invalid);
+        }
+        if p.parent.is_none() != matches!(self.actor, Participant::Human(_)) {
+            return Err(TaskError::Forbidden);
+        }
+        self.store.propose(self.actor, p).await
+    }
+
+    pub async fn change(&self, id: TaskId, expected: i32, action: Action) -> Result<Task> {
+        self.store.change(self.actor, id, expected, action).await
+    }
+
+    pub async fn tasks(&self) -> Result<Vec<Task>> {
+        self.store.tasks(self.actor).await
+    }
+    pub async fn history(&self, id: TaskId) -> Result<Vec<Event>> {
+        self.store.history(self.actor, id).await
+    }
+}

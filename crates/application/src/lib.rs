@@ -1,9 +1,15 @@
 //! 应用层端口与后续用例边界。
 
 pub mod approval;
+pub mod calendar;
+pub mod document;
 pub mod health;
+pub mod memory;
+pub mod message;
 pub mod organization;
 pub mod ports;
 pub mod request;
+pub mod runtime;
+pub mod task;
 
 pub use health::{HealthError, HealthProbe};

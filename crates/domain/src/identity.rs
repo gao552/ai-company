@@ -78,6 +78,10 @@ define_id!(
 
 define_id!(ApprovalId);
 define_id!(PolicyId);
+define_id!(MemoryId);
+define_id!(DocumentId);
+define_id!(MessageId);
+define_id!(TaskId);
 
 #[cfg(test)]
 mod tests {

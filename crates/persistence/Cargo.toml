@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+chrono.workspace = true
 ai-company-application = { path = "../application" }
 async-trait.workspace = true
 ai-company-domain = { path = "../domain" }
@@ -17,7 +18,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync"] }
-chrono.workspace = true
 ai-company-api = { path = "../api" }
 axum.workspace = true
 tower.workspace = true

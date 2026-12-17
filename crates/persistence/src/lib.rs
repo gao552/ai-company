@@ -1,8 +1,14 @@
 //! SQLx/PostgreSQL 持久化实现。
 
 mod approval;
+mod calendar;
 mod credentials;
+mod document;
+mod memory;
+mod message;
 mod repository;
+mod runtime;
+mod task;
 
 pub use repository::PgOrganization;
 

@@ -1,11 +1,13 @@
 mod config;
 mod console;
 mod demo;
+mod runtime;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ai_company_api::{router, AppState};
+use ai_company_application::calendar::CalendarStore;
 use ai_company_application::HealthProbe;
 use ai_company_persistence::Database;
 use anyhow::{Context, Result};
@@ -88,7 +90,7 @@ async fn main() -> Result<()> {
     }
     let health: Arc<dyn HealthProbe> = database.clone();
     let app = router(AppState::new(health))
-        .merge(ai_company_api::management(database))
+        .merge(ai_company_api::management(database.clone()))
         .merge(console::routes());
 
     let addr = SocketAddr::new(config.host, config.port);
@@ -97,10 +99,26 @@ async fn main() -> Result<()> {
         .with_context(|| format!("failed to bind {addr}"))?;
     tracing::info!(%addr, "ai-company-server is listening");
 
+    let scheduler = runtime::Settings::load()?
+        .map(|settings| tokio::spawn(runtime::run(database.clone(), settings)));
+    let calendar = tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if let Err(error) = database.schedule_reports(chrono::Utc::now()).await {
+                tracing::error!(%error, "failed to schedule daily report reminders");
+            }
+        }
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server stopped unexpectedly")?;
+    calendar.abort();
+    if let Some(scheduler) = scheduler {
+        scheduler.abort();
+    }
 
     Ok(())
 }
