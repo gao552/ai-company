@@ -2,6 +2,7 @@
 //!
 //! 本 crate 不依赖 HTTP、数据库、异步运行时或序列化框架。
 
+pub mod approval;
 pub mod error;
 pub mod identity;
 pub mod organization;

@@ -76,6 +76,9 @@ define_id!(
     EmploymentId
 );
 
+define_id!(ApprovalId);
+define_id!(PolicyId);
+
 #[cfg(test)]
 mod tests {
     use super::*;
