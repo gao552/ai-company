@@ -1,12 +1,87 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
     ports::{StoreError, StoreResult},
-    runtime::{Job, Outcome, RunStatus, RuntimeStore, Step, Work},
+    runtime::{Delegation, Job, Outcome, RunStatus, RuntimeStore, Step, Target, Work},
+    task::{Proposal, TaskError},
 };
-use ai_company_domain::{AgentId, EmploymentId};
+use ai_company_domain::{identity::TaskId, task::Participant, AgentId, EmploymentId};
 use async_trait::async_trait;
 use sqlx::Row;
 use uuid::Uuid;
+
+async fn reports(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: EmploymentId,
+) -> StoreResult<serde_json::Value> {
+    sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',e.id,'name',a.name,'position',p.title) ORDER BY e.id),'[]')
+        FROM employments e JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
+        WHERE e.manager_employment_id=$1 AND e.status='active'")
+        .bind(actor.into_uuid()).fetch_one(&mut **tx).await.map_err(db_error)
+}
+
+// Hold the parent and current roster stable until the proposals and checkpoint commit.
+async fn delegate(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &Job,
+    step: &Step,
+) -> StoreResult<&'static str> {
+    let (parent, pending): (Uuid, bool) = sqlx::query_as(
+        "SELECT t.id,t.pending_kickoff IS NOT NULL
+        FROM runtime_jobs j JOIN tasks t ON t.id=j.task_id AND t.version=j.task_version
+        WHERE j.id=$1 AND j.purpose='plan' AND t.assignee=$2 AND t.state='working' FOR UPDATE OF t",
+    )
+    .bind(job.id)
+    .bind(job.employment.into_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(StoreError::StaleVersion)?;
+    let reports: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM employments WHERE manager_employment_id=$1 AND status='active' FOR SHARE",
+    )
+    .bind(job.employment.into_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let value = serde_json::from_str(&step.progress).unwrap_or_default();
+    let Ok(plan) = Delegation::validate(value, job.employment, &reports) else {
+        return Ok("failed");
+    };
+    if pending || plan.vacancies() {
+        return Ok("waiting");
+    }
+    let already_split: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE parent_id=$1)")
+            .bind(parent)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?;
+    if already_split {
+        return Ok("waiting");
+    }
+    for package in plan.packages {
+        let Target::Report(id) = package.owner else {
+            unreachable!()
+        };
+        crate::task::insert_proposal(
+            tx,
+            Participant::Employee(job.employment),
+            Proposal {
+                parent: Some(TaskId::from_uuid(parent)),
+                candidate: EmploymentId::from_uuid(id),
+                objective: package.objective,
+                criteria: package.criteria,
+                dependencies: vec![],
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            TaskError::Store(err) => err,
+            _ => StoreError::StaleVersion,
+        })?;
+    }
+    Ok("done")
+}
 
 #[async_trait]
 impl RuntimeStore for Database {
@@ -31,10 +106,15 @@ impl RuntimeStore for Database {
                 .ok_or(StoreError::StaleVersion)?;
                 match work {
                     Work::Plan(_) => {
-                        data["direct_reports"]=sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('name',a.name,'position',p.title)),'[]')
-                            FROM employments e JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
-                            WHERE e.manager_employment_id=$1 AND e.status='active'")
-                            .bind(actor.into_uuid()).fetch_one(&mut *tx).await.map_err(db_error)?;
+                        data["direct_reports"] = reports(&mut tx, actor).await?;
+                        data["pending_kickoff"] = sqlx::query_scalar::<_, bool>(
+                            "SELECT pending_kickoff IS NOT NULL FROM tasks WHERE id=$1",
+                        )
+                        .bind(id)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(db_error)?
+                        .into();
                     }
                     Work::Review(_) => data["delivery"] = sqlx::query_scalar(
                         "SELECT to_jsonb(delivery) FROM tasks WHERE id=$1 AND state='submitted'",
@@ -69,18 +149,21 @@ impl RuntimeStore for Database {
     }
 
     async fn resume(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        let roster = reports(&mut tx, actor).await?;
         sqlx::query(
             "UPDATE runtime_jobs j SET state='ready',
+            prompt=CASE WHEN j.purpose='plan' THEN jsonb_set(j.prompt::jsonb,'{direct_reports}',$3)::text ELSE j.prompt END,
             updated_at=now(),queue_position=DEFAULT FROM scoped_runtime_jobs s
             WHERE j.id=$1 AND j.employment_id=$2 AND s.id=j.id
             AND j.state IN ('waiting','failed') RETURNING j.id",
         )
         .bind(id)
         .bind(actor.into_uuid())
-        .fetch_optional(self.pool())
-        .await
-        .map_err(db_error)?
-        .ok_or(StoreError::StaleVersion)?;
+        .bind(roster)
+        .fetch_optional(&mut *tx)
+        .await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+        tx.commit().await.map_err(db_error)?;
         Ok(())
     }
 
@@ -132,7 +215,11 @@ impl RuntimeStore for Database {
     }
 
     async fn checkpoint(&self, job: &Job, step: &Step) -> StoreResult<()> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
         let state = match step.outcome {
+            Outcome::Done | Outcome::Wait if job.purpose == "plan" => {
+                delegate(&mut tx, job, step).await?
+            }
             Outcome::Continue => "ready",
             Outcome::Wait => "waiting",
             Outcome::Done => "done",
@@ -151,10 +238,11 @@ impl RuntimeStore for Database {
         .bind(&step.progress)
         .bind(step.input_tokens)
         .bind(step.output_tokens)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?
         .ok_or(StoreError::StaleVersion)?;
+        tx.commit().await.map_err(db_error)?;
         Ok(())
     }
 }

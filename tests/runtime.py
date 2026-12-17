@@ -82,11 +82,14 @@ class RuntimeTest(e2e.OrganizationTests):
             SELECT gen_random_uuid(),owner_id,'fixture','fixture',e.id,'working',1 FROM companies CROSS JOIN employments e;
             INSERT INTO runtime_jobs(employment_id,prompt,meeting_turn,purpose,task_id,task_version)
             SELECT id, CASE n WHEN 1 THEN 'long' WHEN 2 THEN 'meeting'
-                WHEN 3 THEN 'waiting' ELSE n::text END, n=2,
-                CASE WHEN n=2 THEN 'meeting' ELSE 'plan' END,
-                CASE WHEN n<>2 THEN (SELECT id FROM tasks WHERE assignee=e.id) END,
-                CASE WHEN n<>2 THEN 1 END
-            FROM (SELECT id,row_number() OVER(ORDER BY id) n FROM employments WHERE status='active') e
+                WHEN 3 THEN 'waiting' ELSE n::text END, n NOT IN (1,3),
+                CASE WHEN n NOT IN (1,3) THEN 'meeting' ELSE 'execute' END,
+                CASE WHEN n IN (1,3) THEN (SELECT id FROM tasks WHERE assignee=e.id) END,
+                CASE WHEN n IN (1,3) THEN 1 END
+            FROM (SELECT id,row_number() OVER(ORDER BY
+                EXISTS(SELECT 1 FROM departments WHERE leader_employment_id=person.id)
+                OR EXISTS(SELECT 1 FROM employments WHERE manager_employment_id=person.id),id) n
+                FROM employments person WHERE status='active') e
             WHERE n<=10 ORDER BY n;
             INSERT INTO runtime_jobs(employment_id,prompt,purpose,meeting_turn)
             SELECT employment_id,'other','meeting',true FROM runtime_jobs WHERE prompt='long'""")
@@ -97,7 +100,8 @@ class RuntimeTest(e2e.OrganizationTests):
         self.assertFalse(overlaps)
         self.assertEqual(len(set(w for w, _ in calls[:10])), 10)
         self.assertEqual({w for w,_ in calls[:10]}, {"long","meeting","waiting", *map(str,range(4,11))})
-        self.assertIn(("meeting", "meeting-saved"), calls)
+        self.assertEqual([cp for work,cp in calls if work == "meeting"], [""])
+        self.assertEqual(sql("SELECT progress FROM runtime_jobs WHERE prompt='meeting'"), "meeting-saved")
         self.assertIn(("long", "long-saved"), calls)
         self.assertEqual(sql("SELECT count(*) FROM runtime_jobs WHERE state='done'"), "10")
         self.assertEqual(sql("SELECT input_tokens FROM runtime_jobs WHERE prompt='long'"), "20000000")

@@ -22,10 +22,17 @@ async fn decide(db: &Database, e: EmploymentId, work: Work<'_>, label: &str) -> 
         if s.state == "ready" {
             continue;
         }
-        ensure!(s.state == "done", "{}: {}", label, s.state);
+        let waiting = matches!(work, Work::Plan(_)) && s.state == "waiting";
+        ensure!(
+            s.state == "done" || waiting,
+            "{}: {} {}",
+            label,
+            s.state,
+            s.progress
+        );
         println!(
             "{}",
-            json!({"label":label,"progress":s.progress,"input":s.input_tokens,"output":s.output_tokens})
+            json!({"label":label,"state":s.state,"progress":s.progress,"input":s.input_tokens,"output":s.output_tokens})
         );
         return Ok(s.progress);
     }
@@ -143,7 +150,7 @@ async fn main() -> Result<()> {
     )?;
     println!(
         "{}",
-        json!({"label":"状态","progress":"等待增员审批，未启动执行或验收"})
+        json!({"label":"状态","progress":"用人方案已保存，等待人员安排。尚未提交正式招聘审批或启动执行。"})
     );
     Ok(())
 }

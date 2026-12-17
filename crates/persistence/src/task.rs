@@ -140,6 +140,49 @@ async fn record(
     Ok(())
 }
 
+pub(super) async fn insert_proposal(
+    tx: &mut Tx<'_>,
+    actor: Participant,
+    p: Proposal,
+) -> Result<Task> {
+    let (human, _) = ids(actor);
+    authorize(tx, Participant::Employee(p.candidate)).await?;
+    let id = TaskId::generate();
+    let parent = p.parent.map(TaskId::into_uuid);
+    sqlx::query(
+        "INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,state,version)
+            VALUES($1,$2,$3,$4,$5,$6,'proposed',1)",
+    )
+    .bind(id.into_uuid())
+    .bind(parent)
+    .bind(human)
+    .bind(p.objective)
+    .bind(p.criteria)
+    .bind(p.candidate.into_uuid())
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    if !p.dependencies.is_empty() {
+        let deps: Vec<_> = p.dependencies.iter().map(|d| d.into_uuid()).collect();
+        let result = sqlx::query(
+            "INSERT INTO task_dependencies(task_id,prerequisite)
+                SELECT $1,id FROM tasks WHERE parent_id=$2 AND id=ANY($3)",
+        )
+        .bind(id.into_uuid())
+        .bind(parent)
+        .bind(&deps)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+        if result.rows_affected() != deps.len() as u64 {
+            return Err(TaskError::Invalid);
+        }
+    }
+    record(tx, actor, id, "propose", "").await?;
+    let task = visible(tx, actor, id).await?;
+    Ok(task)
+}
+
 #[async_trait]
 impl TaskStore for Database {
     async fn propose(&self, actor: Participant, p: Proposal) -> Result<Task> {
@@ -159,31 +202,7 @@ impl TaskStore for Database {
         } else if human.is_none() {
             return Err(TaskError::Forbidden);
         }
-        authorize(&mut tx, Participant::Employee(p.candidate)).await?;
-        let id = TaskId::generate();
-        let parent = p.parent.map(TaskId::into_uuid);
-        sqlx::query("INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,state,version)
-            VALUES($1,$2,$3,$4,$5,$6,'proposed',1)")
-            .bind(id.into_uuid()).bind(parent).bind(human).bind(p.objective).bind(p.criteria)
-            .bind(p.candidate.into_uuid()).execute(&mut *tx).await.map_err(db_error)?;
-        if !p.dependencies.is_empty() {
-            let deps: Vec<_> = p.dependencies.iter().map(|d| d.into_uuid()).collect();
-            let result = sqlx::query(
-                "INSERT INTO task_dependencies(task_id,prerequisite)
-                SELECT $1,id FROM tasks WHERE parent_id=$2 AND id=ANY($3)",
-            )
-            .bind(id.into_uuid())
-            .bind(parent)
-            .bind(&deps)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-            if result.rows_affected() != deps.len() as u64 {
-                return Err(TaskError::Invalid);
-            }
-        }
-        record(&mut tx, actor, id, "propose", "").await?;
-        let task = visible(&mut tx, actor, id).await?;
+        let task = insert_proposal(&mut tx, actor, p).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(task)
     }

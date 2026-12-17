@@ -172,3 +172,94 @@ async fn runtime_scopes_separate_execution_review_and_integration() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn plans_wait_for_staff_then_propose_without_auto_accepting() {
+    use ai_company_application::task::{Proposal, TaskService};
+    use ai_company_domain::{
+        task::{Action::*, Participant::*, State},
+        HumanId,
+    };
+    use serde_json::json;
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        org.set_department_leader(root.department_id, 1, Some(boss))
+            .await
+            .unwrap();
+        let owner = HumanId::from_uuid(
+            sqlx::query_scalar("SELECT owner_id FROM companies")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+        );
+        let ceo = TaskService::new(db, Human(owner));
+        let lead = TaskService::new(db, Employee(boss));
+        let main = ceo
+            .propose(Proposal {
+                parent: None,
+                candidate: boss,
+                objective: "交付方案".into(),
+                criteria: "附验收结果".into(),
+                dependencies: vec![],
+            })
+            .await
+            .unwrap();
+        lead.change(main.id, 1, Accept).await.unwrap();
+        let plan = |owner| {
+            Step{outcome:Outcome::Done,progress:json!({"packages":[{"owner":owner,"objective":"独立求解并自检","criteria":"给出证明"}]}).to_string(),input_tokens:5,output_tokens:7}
+        };
+        let id = db.enqueue(boss, Work::Plan(main.id)).await.unwrap();
+        let agent = db.ready_agents().await.unwrap()[0];
+        let first = db.next_job(agent).await.unwrap().unwrap();
+        db.checkpoint(&first, &plan(json!({"vacancy":"算法工程师"})))
+            .await
+            .unwrap();
+        assert_eq!(db.status(boss, id).await.unwrap().unwrap().state, "waiting");
+        assert_eq!(lead.tasks().await.unwrap().len(), 1);
+        let (_, hire) = org
+            .hire(
+                profile("算法员工"),
+                Assignment {
+                    manager_id: Some(boss),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let employee = hire.snapshot().id;
+        db.resume(boss, id).await.unwrap();
+        let second = db.next_job(agent).await.unwrap().unwrap();
+        assert!(second.prompt.contains(&employee.to_string()));
+        let valid = plan(json!({"report":employee.into_uuid()}));
+        db.checkpoint(&second, &valid).await.unwrap();
+        assert_eq!(db.status(boss, id).await.unwrap().unwrap().state, "waiting");
+        lead.change(main.id, 2, RecordKickoff("确定接口".into()))
+            .await
+            .unwrap();
+        let invalid = db.enqueue(boss, Work::Plan(main.id)).await.unwrap();
+        let third = db.next_job(agent).await.unwrap().unwrap();
+        db.checkpoint(&third, &plan(json!({"report":boss.into_uuid()})))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.status(boss, invalid).await.unwrap().unwrap().state,
+            "failed"
+        );
+        assert_eq!(lead.tasks().await.unwrap().len(), 1);
+        let ready = db.enqueue(boss, Work::Plan(main.id)).await.unwrap();
+        let fourth = db.next_job(agent).await.unwrap().unwrap();
+        db.checkpoint(&fourth, &valid).await.unwrap();
+        assert_eq!(db.status(boss, ready).await.unwrap().unwrap().state, "done");
+        assert!(db.checkpoint(&fourth, &valid).await.is_err());
+        let tasks = TaskService::new(db, Employee(employee))
+            .tasks()
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].candidate, Some(employee));
+        assert_eq!(tasks[0].assignee, None);
+        assert_eq!(tasks[0].state, State::Proposed);
+        assert_eq!(tasks[0].reviewer, Employee(boss));
+    }
+    with_db(check).await;
+}

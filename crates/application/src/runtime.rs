@@ -6,6 +6,59 @@ use async_trait::async_trait;
 use std::collections::{HashSet, VecDeque};
 use uuid::Uuid;
 
+#[derive(serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Delegation {
+    pub packages: Vec<Package>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub owner: Target,
+    pub objective: String,
+    pub criteria: String,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Report(Uuid),
+    Vacancy(String),
+}
+
+impl Delegation {
+    pub fn validate(
+        value: serde_json::Value,
+        manager: EmploymentId,
+        reports: &[Uuid],
+    ) -> Result<Self, &'static str> {
+        let plan: Self = serde_json::from_value(value)
+            .map_err(|_| "请只返回约定的 packages 对象，每项明确指定一个 report 或 vacancy。")?;
+        if plan.packages.is_empty() {
+            return Err("必须提出至少一个可独立交付的工作包。");
+        }
+        for work in &plan.packages {
+            if work.objective.trim().is_empty() || work.criteria.trim().is_empty() {
+                return Err("每项须提供独立目标与验收条件。");
+            }
+            match &work.owner{
+                Target::Report(id) if *id==manager.into_uuid() || !reports.contains(id)=>
+                    return Err("只能委派 direct_reports 中的任职 ID，不能分给自己。无人可用时填写 vacancy。"),
+                Target::Vacancy(role) if role.trim().is_empty()=>return Err("请说明待招岗位所需能力。"),
+                _=>{}
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn vacancies(&self) -> bool {
+        self.packages
+            .iter()
+            .any(|p| matches!(p.owner, Target::Vacancy(_)))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Work<'a> {
     Meeting { topic: &'a str, interface: &'a str },
@@ -95,6 +148,27 @@ impl Rotation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plans_only_delegate_to_reports_or_vacancies() {
+        use serde_json::json;
+        let manager = EmploymentId::generate();
+        let report = Uuid::new_v4();
+        let check = |owner| {
+            Delegation::validate(
+                json!({"packages":[{
+                    "owner":owner,"objective":"求解并自检","criteria":"提供可验证的证明"
+                }]}),
+                manager,
+                &[report],
+            )
+        };
+        assert!(check(json!({"report":manager.into_uuid()})).is_err());
+        assert!(check(json!({"report":Uuid::new_v4()})).is_err());
+        assert!(check(json!({"report":report,"vacancy":"工程师"})).is_err());
+        assert!(check(json!({"report": "我自己"})).is_err());
+        assert!(!check(json!({"report":report})).unwrap().vacancies());
+        assert!(check(json!({"vacancy":"算法工程师"})).unwrap().vacancies());
+    }
     #[test]
     fn employees_share_slots_not_jobs() {
         let mut q = Rotation::default();
