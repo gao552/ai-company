@@ -1,4 +1,5 @@
 mod config;
+mod console;
 mod demo;
 
 use std::net::SocketAddr;
@@ -86,7 +87,9 @@ async fn main() -> Result<()> {
         _ => anyhow::bail!("expected init-owner <name>, rotate-token, revoke-token or seed-demo"),
     }
     let health: Arc<dyn HealthProbe> = database.clone();
-    let app = router(AppState::new(health)).merge(ai_company_api::management(database));
+    let app = router(AppState::new(health))
+        .merge(ai_company_api::management(database))
+        .merge(console::routes());
 
     let addr = SocketAddr::new(config.host, config.port);
     let listener = TcpListener::bind(addr)
