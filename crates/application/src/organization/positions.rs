@@ -4,7 +4,7 @@ use ai_company_domain::{EntityStatus, Position, PositionId};
 use chrono::Utc;
 use serde_json::{json, Value};
 
-fn snapshot(p: &Position) -> Value {
+pub(super) fn snapshot(p: &Position) -> Value {
     json!({"id":p.id.to_string(),"title":p.title,"responsibilities":p.responsibilities,
         "status":if p.status.is_active(){"active"}else{"archived"},"version":p.version})
 }

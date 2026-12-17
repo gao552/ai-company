@@ -10,3 +10,4 @@ ai-company-domain = { path = "../domain" }
 uuid = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
 chrono.workspace = true
+serde.workspace = true

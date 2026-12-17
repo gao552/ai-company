@@ -63,6 +63,10 @@ pub struct Event<'a> {
 
 #[async_trait]
 pub trait ApprovalRepository: Send {
+    async fn apply(
+        &mut self,
+        execution: crate::organization::Execution,
+    ) -> Result<Value, crate::organization::OrganizationError>;
     async fn policy(&mut self, action: &str) -> StoreResult<Option<Policy>>;
     async fn policies(&mut self) -> StoreResult<Vec<Policy>>;
     async fn save_policy(&mut self, p: &Policy) -> StoreResult<Policy>;

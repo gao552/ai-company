@@ -1,6 +1,8 @@
 //! 单公司组织管理。调用方从可信上下文传入人类身份，事务内验证所有权。
 
 mod approvals;
+mod execution;
+pub use execution::Execution;
 mod departments;
 use crate::approval::ApprovalRepository;
 mod employees;
@@ -79,6 +81,7 @@ type Result<T> = std::result::Result<T, OrganizationError>;
 pub struct OrganizationService<'a, S> {
     store: &'a S,
     human: HumanId,
+    approved_action: Option<&'a str>,
 }
 
 fn name(input: &str) -> Result<String> {
@@ -101,7 +104,11 @@ fn editable(status: EntityStatus, version: i32, expected: i32) -> Result<()> {
 
 impl<'a, S: OrganizationStore> OrganizationService<'a, S> {
     pub fn new(store: &'a S, human: HumanId) -> Self {
-        Self { store, human }
+        Self {
+            store,
+            human,
+            approved_action: None,
+        }
     }
 
     async fn owner_transaction(&self) -> Result<(S::Transaction, Company)> {
@@ -122,7 +129,8 @@ impl<'a, S: OrganizationStore> OrganizationService<'a, S> {
         before: Option<Value>,
         after: Value,
     ) -> Result<()> {
-        if approvals::ACTIONS.contains(&action)
+        if self.approved_action != Some(action)
+            && approvals::ACTIONS.contains(&action)
             && tx.policy(action).await?.is_some_and(|p| p.required)
         {
             return Err(OrganizationError::ApprovalRequired);

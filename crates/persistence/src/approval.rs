@@ -22,7 +22,7 @@ fn policy(r: PgRow) -> StoreResult<Policy> {
     })
 }
 
-impl PgOrganization {
+impl PgOrganization<'_> {
     async fn event(&mut self, id: ApprovalId, version: i32, e: Event<'_>) -> StoreResult<()> {
         sqlx::query(
             "INSERT INTO approval_events(approval_id,version,actor_id,event,comment,request_id)
@@ -42,7 +42,19 @@ impl PgOrganization {
 }
 
 #[async_trait]
-impl ApprovalRepository for PgOrganization {
+impl ApprovalRepository for PgOrganization<'_> {
+    async fn apply(
+        &mut self,
+        execution: ai_company_application::organization::Execution,
+    ) -> Result<Value, ai_company_application::organization::OrganizationError> {
+        use sqlx::Acquire;
+        // 组织变更在保存点内执行，失败时回滚业务数据，外层仍可写入失败事件。
+        let child = PgOrganization {
+            company: self.company.clone(),
+            tx: self.tx.begin().await.map_err(db_error)?,
+        };
+        execution.run(child).await
+    }
     async fn policy(&mut self, action: &str) -> StoreResult<Option<Policy>> {
         sqlx::query("SELECT * FROM approval_policies WHERE action=$1")
             .bind(action)

@@ -50,3 +50,39 @@ async fn approval_steps_are_frozen_and_ordered() {
     }
     with_db(check).await;
 }
+#[tokio::test]
+async fn approval_execution_is_atomic_and_single_use() {
+    async fn check(db: &Database) {
+        let (svc, _, _) = setup(db).await;
+        let action = "position.created";
+        svc.configure_policy(action, "岗位", true, vec!["确认".into()], None)
+            .await
+            .unwrap();
+        let app = svc
+            .submit_approval(action, "增加岗位", "需要", json!({"title":"审核员"}))
+            .await
+            .unwrap();
+        let id = app["id"].as_str().unwrap().parse().unwrap();
+        assert!(matches!(
+            svc.execute_approval(id, 1).await,
+            Err(Error::InvalidTransition)
+        ));
+        svc.review_approval(id, 1, true, "确认").await.unwrap();
+        let gate = tokio::sync::Barrier::new(2);
+        let run = async || {
+            gate.wait().await;
+            svc.execute_approval(id, 2).await
+        };
+        let (left, right) = tokio::join!(run(), run());
+        assert_ne!(left.is_ok(), right.is_ok());
+        let done = left.or(right).unwrap();
+        assert_eq!(done["status"], "executed");
+        assert_eq!(done["result"]["title"], "审核员");
+        assert!(matches!(
+            svc.execute_approval(id, 4).await,
+            Err(Error::InvalidTransition)
+        ));
+        assert_eq!(svc.positions().await.unwrap().len(), 2);
+    }
+    with_db(check).await;
+}

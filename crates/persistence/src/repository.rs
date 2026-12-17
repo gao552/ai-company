@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use crate::Database;
 
-pub struct PgOrganization {
-    pub(super) tx: Transaction<'static, Postgres>,
-    company: Option<Company>,
+pub struct PgOrganization<'db> {
+    pub(super) tx: Transaction<'db, Postgres>,
+    pub(super) company: Option<Company>,
 }
 
 pub(super) fn db_error(error: sqlx::Error) -> StoreError {
@@ -149,9 +149,9 @@ fn read_employment(row: PgRow) -> StoreResult<Employment> {
 
 #[async_trait]
 impl OrganizationStore for Database {
-    type Transaction = PgOrganization;
+    type Transaction = PgOrganization<'static>;
 
-    async fn begin(&self) -> StoreResult<PgOrganization> {
+    async fn begin(&self) -> StoreResult<Self::Transaction> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let company = sqlx::query("SELECT * FROM companies FOR UPDATE")
             .fetch_optional(&mut *tx)
@@ -164,7 +164,7 @@ impl OrganizationStore for Database {
 }
 
 #[async_trait]
-impl OrganizationTransaction for PgOrganization {
+impl OrganizationTransaction for PgOrganization<'_> {
     async fn valid_owner(
         &mut self,
         principal: ai_company_application::ports::Principal,

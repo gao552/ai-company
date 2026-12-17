@@ -36,6 +36,7 @@ dependencies = [
  "ai-company-domain",
  "async-trait",
  "chrono",
+ "serde",
  "serde_json",
  "thiserror",
  "uuid",

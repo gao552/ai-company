@@ -113,6 +113,7 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         if title.trim().is_empty() || reason.trim().is_empty() || !payload.is_object() {
             return Err(Error::InvalidApproval);
         }
+        super::execution::parse(action, payload.clone())?;
         let id = ApprovalId::generate();
         let app = Application {
             id,
@@ -204,6 +205,66 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         self.record(tx,"approval.decision","approval",id.into_uuid(),
             Some(json!({"step":review.progress.step,"version":version,"status":"pending"})),
             json!({"step":next.step,"version":version+1,"status":detail["status"],"decision":event})).await?;
+        Ok(detail)
+    }
+}
+impl<S: OrganizationStore> OrganizationService<'_, S> {
+    pub async fn execute_approval(&self, id: ApprovalId, version: i32) -> Result<Value> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let mut review = locked(&mut tx, id, version).await?;
+        if review.reviewer != self.human {
+            return Err(Error::Forbidden);
+        }
+        let running = review
+            .progress
+            .next(Decision::Execute)
+            .ok_or(Error::InvalidTransition)?;
+        let request_id = self.store.request_id();
+        tx.advance(
+            &review,
+            running,
+            self.approval_event("execute", "", request_id),
+            None,
+        )
+        .await?;
+        let result = tx
+            .apply(super::Execution {
+                human: self.human,
+                request_id,
+                action: review.action.clone(),
+                payload: review.payload.clone(),
+            })
+            .await;
+        let (decision, event, body) = match result {
+            Ok(data) => (Decision::Succeed, "executed", data),
+            Err(
+                err @ (Error::Store(StoreError::Database(_))
+                | Error::Store(StoreError::MissingTransaction)
+                | Error::Forbidden),
+            ) => return Err(err),
+            Err(err) => (Decision::Fail, "failed", json!({"error":err.to_string()})),
+        };
+        let before = json!({"status":crate::approval::status_name(review.progress.status),"version":version});
+        review.progress = running;
+        review.version += 1;
+        let next = running.next(decision).ok_or(Error::InvalidTransition)?;
+        tx.advance(
+            &review,
+            next,
+            self.approval_event(event, "", request_id),
+            Some(body),
+        )
+        .await?;
+        let detail = tx.detail(id).await?.ok_or(Error::ApprovalNotFound)?;
+        self.record(
+            tx,
+            "approval.execution",
+            "approval",
+            id.into_uuid(),
+            Some(before),
+            json!({"status":event,"version":detail["version"]}),
+        )
+        .await?;
         Ok(detail)
     }
 }

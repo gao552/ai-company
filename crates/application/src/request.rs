@@ -48,11 +48,15 @@ impl<T: OrganizationTransaction> RequestStore<T> {
                 return Ok(Err(saved));
             }
         }
-        Ok(Ok(Self {
+        Ok(Ok(Self::from_transaction(tx, principal.human, id)))
+    }
+
+    pub(crate) fn from_transaction(tx: T, human: HumanId, request_id: Uuid) -> Self {
+        Self {
             tx: Mutex::new(Some(tx)),
-            human: principal.human,
-            request_id: id,
-        }))
+            human,
+            request_id,
+        }
     }
 
     pub fn service(&self) -> OrganizationService<'_, Self> {
