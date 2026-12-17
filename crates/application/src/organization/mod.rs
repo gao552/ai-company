@@ -129,11 +129,8 @@ impl<'a, S: OrganizationStore> OrganizationService<'a, S> {
         before: Option<Value>,
         after: Value,
     ) -> Result<()> {
-        if self.approved_action != Some(action)
-            && approvals::ACTIONS.contains(&action)
-            && tx.policy(action).await?.is_some_and(|p| p.required)
-        {
-            return Err(OrganizationError::ApprovalRequired);
+        if self.approved_action != Some(action) {
+            approvals::check_direct(&mut tx, action, &after).await?;
         }
         tx.append_audit(&AuditEntry {
             actor: Actor::Human(self.human),

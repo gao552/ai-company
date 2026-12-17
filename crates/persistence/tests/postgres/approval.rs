@@ -86,3 +86,42 @@ async fn approval_execution_is_atomic_and_single_use() {
     }
     with_db(check).await;
 }
+#[tokio::test]
+async fn approval_hire_rolls_back_partial_writes_and_can_retry() {
+    async fn check(db: &Database) {
+        let (svc, job, root) = setup(db).await;
+        let action = "agent.hired";
+        svc.configure_policy(action, "招聘", true, vec!["审核".into()], None)
+            .await
+            .unwrap();
+        let payload = json!({"name":"员工","assignment":{"department_id":job.department_id.to_string(),
+           "position_id":job.position_id.to_string(),"manager_employment_id":root.to_string()}});
+        let app = svc
+            .submit_approval(action, "招聘", "项目需要", payload)
+            .await
+            .unwrap();
+        let id = app["id"].as_str().unwrap().parse().unwrap();
+        svc.review_approval(id, 1, true, "同意").await.unwrap();
+        sqlx::query("ALTER TABLE audit_records ADD CONSTRAINT reject_hire CHECK(action <> 'agent.hired') NOT VALID").execute(db.pool()).await.unwrap();
+        let failed = svc.execute_approval(id, 2).await.unwrap();
+        assert_eq!(failed["status"], "failed");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agents")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        sqlx::query("ALTER TABLE audit_records DROP CONSTRAINT reject_hire")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let done = svc.execute_approval(id, 4).await.unwrap();
+        assert_eq!(done["status"], "executed");
+        assert_eq!(done["events"].as_array().unwrap().len(), 6);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agents")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+    with_db(check).await;
+}

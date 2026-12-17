@@ -268,3 +268,37 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         Ok(detail)
     }
 }
+// 检查复合操作涵盖的变更，避免通过批量调配或交接绕过单项限制。
+pub(super) async fn check_direct(
+    tx: &mut impl ApprovalRepository,
+    action: &str,
+    after: &Value,
+) -> Result<()> {
+    if !ACTIONS.contains(&action) && action != "employment.manager_changed" {
+        return Ok(());
+    }
+    let mut keys = vec![action];
+    match action {
+        "employment.manager_changed" | "company.reports_reassigned" => {
+            keys.push("employment.reassigned")
+        }
+        "employment.handover" => {
+            keys.extend(["employment.reassigned", "company.reports_reassigned"]);
+            if !after["department"].is_null() {
+                keys.push("department.leader_changed");
+            }
+            match after["employments"][0]["status"].as_str() {
+                Some("ended") => keys.push("employment.ended"),
+                Some("suspended") => keys.push("employment.suspended"),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    for key in keys {
+        if tx.policy(key).await?.is_some_and(|p| p.required) {
+            return Err(Error::ApprovalRequired);
+        }
+    }
+    Ok(())
+}
