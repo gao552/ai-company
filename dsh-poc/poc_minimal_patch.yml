@@ -1,0 +1,27 @@
+- insert:
+    - id: llm-pi-ai
+      name: '@deepseek-ai/dsh-llm-pi-ai'
+      config:
+        providers:
+          hhh:
+            displayName: hhh
+            apiKeyEnv: HHH_PROXY_KEY
+            api: openai-completions
+            baseURL: !!js process.env.HHH_PROXY_BASE_URL
+            models:
+              - id: deepseek-v4.1-flash
+                name: deepseek-v4.1-flash
+                contextWindow: 475000
+                maxTokens: 131000
+                input:
+                  - text
+                  - image
+                reasoningEfforts:
+                  high: high
+                  max: max
+- id: tool-fs
+  config:
+    read: true
+    readImage: true
+    write: true
+    edit: true

@@ -1,0 +1,665 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="svgTitle svgDesc">
+  <title id="svgTitle">鹈鹕骑自行车在孙悟空驾驶的大型飞机机翼上，鹈鹕展开双翅托起北极熊，秦始皇骑在熊背上打螺丝</title>
+  <desc id="svgDesc">纯手写矢量插画（1920×1080，答案数值由算法部门按“形状可凭手感分辨、可分别取圆形与五角星形”口径定稿）。画面：背景天空与云；大型飞机横贯画面（机身、16 连舷窗排、双引擎、尾翼、起落架），机头驾驶舱内为孙悟空（猴脸、金箍、红披风、虎皮裙）；宽大机翼横贯画面，鹈鹕骑自行车在机翼上方骑行（翅尖扶把、脚踩踏板、轮胎接触阴影与速度线）；鹈鹕双翅展开托着北极熊，秦始皇戴十二旒冕冠坐于熊背，手持电动螺丝刀打螺丝；鹈鹕喊话气泡内为答案数值，机翼题解铭牌给出取法与最坏情况理由，右下角答案徽牌重复同一数值。</desc>
+
+  <defs>
+    <linearGradient id="g-sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8FD3F4"/>
+      <stop offset="0.62" stop-color="#B9E4FB"/>
+      <stop offset="1" stop-color="#D9F1FF"/>
+    </linearGradient>
+    <linearGradient id="g-haze" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.7"/>
+    </linearGradient>
+    <radialGradient id="g-sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFFDF0"/>
+      <stop offset="0.55" stop-color="#FFE680"/>
+      <stop offset="1" stop-color="#FFC94A"/>
+    </radialGradient>
+    <radialGradient id="g-sun-glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFF3AE" stop-opacity="0.8"/>
+      <stop offset="1" stop-color="#FFF3AE" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="g-cloud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#D7E9F7"/>
+    </linearGradient>
+    <linearGradient id="g-fuselage" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.3" stop-color="#F2F6FA"/>
+      <stop offset="0.72" stop-color="#DCE6F0"/>
+      <stop offset="1" stop-color="#C9D6E3"/>
+    </linearGradient>
+    <linearGradient id="g-fin" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#E2EBF2"/>
+      <stop offset="1" stop-color="#F7FAFC"/>
+    </linearGradient>
+    <linearGradient id="g-window" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#C7E9FF"/>
+      <stop offset="0.5" stop-color="#7FC3EA"/>
+      <stop offset="1" stop-color="#4E93C4"/>
+    </linearGradient>
+    <radialGradient id="g-glass" cx="0.34" cy="0.28" r="0.85">
+      <stop offset="0" stop-color="#ECF9FF"/>
+      <stop offset="0.55" stop-color="#A9DCF6"/>
+      <stop offset="1" stop-color="#5FA8D4"/>
+    </radialGradient>
+    <linearGradient id="g-engine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F4F8FB"/>
+      <stop offset="0.45" stop-color="#C9D6E3"/>
+      <stop offset="1" stop-color="#8A99A8"/>
+    </linearGradient>
+    <linearGradient id="g-wing-top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F6FAFD"/>
+      <stop offset="1" stop-color="#D5E1EC"/>
+    </linearGradient>
+    <linearGradient id="g-wing-side" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#B8C6D4"/>
+      <stop offset="0.45" stop-color="#9AA7B4"/>
+      <stop offset="1" stop-color="#E7EEF4"/>
+    </linearGradient>
+    <linearGradient id="g-plaque" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#D6E2EE"/>
+    </linearGradient>
+    <linearGradient id="g-gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFF0B8"/>
+      <stop offset="0.5" stop-color="#F2C14E"/>
+      <stop offset="1" stop-color="#D19A2A"/>
+    </linearGradient>
+    <linearGradient id="g-pelican" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.7" stop-color="#F4F8FC"/>
+      <stop offset="1" stop-color="#DCE6F0"/>
+    </linearGradient>
+    <linearGradient id="g-feather" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.65" stop-color="#EDF3F9"/>
+      <stop offset="1" stop-color="#C9D8E6"/>
+    </linearGradient>
+    <linearGradient id="g-beak" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFC15A"/>
+      <stop offset="0.6" stop-color="#FF9E2C"/>
+      <stop offset="1" stop-color="#F07E00"/>
+    </linearGradient>
+    <linearGradient id="g-pouch" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFC46B"/>
+      <stop offset="0.5" stop-color="#FF9E2C"/>
+      <stop offset="1" stop-color="#F07E00"/>
+    </linearGradient>
+    <linearGradient id="g-bear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.55" stop-color="#FFFDF7"/>
+      <stop offset="1" stop-color="#DDE8F2"/>
+    </linearGradient>
+    <linearGradient id="g-robe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#33364C"/>
+      <stop offset="0.5" stop-color="#1E1F2B"/>
+      <stop offset="1" stop-color="#101119"/>
+    </linearGradient>
+    <linearGradient id="g-metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F2F6FA"/>
+      <stop offset="0.5" stop-color="#B9C6D3"/>
+      <stop offset="1" stop-color="#7E8C9B"/>
+    </linearGradient>
+    <linearGradient id="g-bubble" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFF1CC"/>
+    </linearGradient>
+    <linearGradient id="g-badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFF0B8"/>
+      <stop offset="0.5" stop-color="#F2C14E"/>
+      <stop offset="1" stop-color="#DDA32E"/>
+    </linearGradient>
+    <radialGradient id="g-spark" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.6" stop-color="#FFE680"/>
+      <stop offset="1" stop-color="#FFC94A" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="clip-cockpit">
+      <ellipse cx="1560" cy="752" rx="128" ry="78"/>
+    </clipPath>
+  </defs>
+
+  <!-- ========== 1. 天空 ========== -->
+  <g id="bg-sky">
+    <rect x="0" y="0" width="1920" height="1080" fill="url(#g-sky)"/>
+    <rect x="0" y="850" width="1920" height="230" fill="url(#g-haze)"/>
+  </g>
+
+  <!-- ========== 2. 云 ========== -->
+  <g id="clouds">
+    <g opacity="0.95">
+      <ellipse cx="540" cy="92" rx="56" ry="32" fill="url(#g-cloud)"/>
+      <ellipse cx="596" cy="78" rx="46" ry="30" fill="url(#g-cloud)"/>
+      <ellipse cx="640" cy="96" rx="50" ry="26" fill="url(#g-cloud)"/>
+      <rect x="500" y="92" width="182" height="30" rx="15" fill="url(#g-cloud)"/>
+    </g>
+    <g opacity="0.9">
+      <ellipse cx="240" cy="1012" rx="70" ry="36" fill="url(#g-cloud)"/>
+      <ellipse cx="300" cy="996" rx="54" ry="34" fill="url(#g-cloud)"/>
+      <ellipse cx="152" cy="1004" rx="52" ry="28" fill="url(#g-cloud)"/>
+      <rect x="140" y="1004" width="180" height="34" rx="17" fill="url(#g-cloud)"/>
+    </g>
+    <g opacity="0.9">
+      <ellipse cx="610" cy="1026" rx="66" ry="34" fill="url(#g-cloud)"/>
+      <ellipse cx="666" cy="1010" rx="50" ry="32" fill="url(#g-cloud)"/>
+      <ellipse cx="540" cy="1018" rx="48" ry="26" fill="url(#g-cloud)"/>
+      <rect x="522" y="1014" width="182" height="34" rx="17" fill="url(#g-cloud)"/>
+    </g>
+    <g opacity="0.85">
+      <ellipse cx="1800" cy="404" rx="66" ry="32" fill="url(#g-cloud)"/>
+      <ellipse cx="1848" cy="388" rx="46" ry="30" fill="url(#g-cloud)"/>
+      <ellipse cx="1744" cy="396" rx="46" ry="26" fill="url(#g-cloud)"/>
+      <rect x="1726" y="394" width="164" height="32" rx="16" fill="url(#g-cloud)"/>
+    </g>
+  </g>
+
+  <!-- ========== 3. 飞机机身（机身 / 舷窗排 / 引擎 / 尾翼） ========== -->
+  <g id="plane-body">
+    <!-- 尾翼（垂直安定面 + 水平安定面） -->
+    <path d="M 430,640 L 268,298 L 212,302 L 150,640 Z" fill="url(#g-fin)" stroke="#8FA0B0" stroke-width="4"/>
+    <path d="M 268,298 L 212,302 L 228,368 L 286,362 Z" fill="#E23B2E" opacity="0.92"/>
+    <path d="M 286,362 L 232,368 L 240,406 L 296,400 Z" fill="#FFC94A" opacity="0.92"/>
+    <path d="M 96,300 L 494,286 L 500,322 L 102,338 Z" fill="url(#g-fin)" stroke="#8FA0B0" stroke-width="4"/>
+
+    <!-- 机身主体 -->
+    <path d="M 300,640 L 1520,640 C 1660,640 1758,672 1778,742 C 1792,798 1752,868 1640,890 L 360,900 C 220,900 150,852 148,782 C 146,712 190,646 300,640 Z" fill="url(#g-fuselage)" stroke="#8FA0B0" stroke-width="4"/>
+    <!-- 机腹阴影 -->
+    <path d="M 200,860 C 520,888 1120,890 1570,862 C 1700,852 1750,806 1770,772 C 1780,832 1740,874 1640,890 L 360,900 C 268,898 206,884 200,860 Z" fill="#B9CADA" opacity="0.5"/>
+    <!-- 涂装条带（红 / 黄） -->
+    <path d="M 232,822 C 700,854 1300,854 1730,814 L 1738,836 C 1300,880 700,880 234,848 Z" fill="#E23B2E" opacity="0.92"/>
+    <path d="M 240,806 C 700,838 1300,838 1722,798 L 1726,812 C 1300,852 700,852 242,820 Z" fill="#FFC94A" opacity="0.95"/>
+    <!-- 机身顶部高光 -->
+    <path d="M 380,660 C 700,648 1180,648 1500,656" stroke="#FFFFFF" stroke-width="10" fill="none" opacity="0.75" stroke-linecap="round"/>
+
+    <!-- 主起落架（收放舱门 + 支柱 + 双轮） -->
+    <rect x="828" y="876" width="128" height="18" rx="8" fill="#C9D6E3" stroke="#8FA0B0" stroke-width="2"/>
+    <path d="M 892,890 L 892,986" stroke="#9AA7B4" stroke-width="13" stroke-linecap="round"/>
+    <path d="M 858,986 L 926,986" stroke="#9AA7B4" stroke-width="11" stroke-linecap="round"/>
+    <circle cx="858" cy="986" r="30" fill="#2B2F3A"/>
+    <circle cx="858" cy="986" r="15" fill="#C9D6E3" stroke="#7C8FA3" stroke-width="3"/>
+    <circle cx="858" cy="986" r="5" fill="#7C8FA3"/>
+    <circle cx="926" cy="986" r="30" fill="#2B2F3A"/>
+    <circle cx="926" cy="986" r="15" fill="#C9D6E3" stroke="#7C8FA3" stroke-width="3"/>
+    <circle cx="926" cy="986" r="5" fill="#7C8FA3"/>
+
+    <!-- 舷窗排 -->
+    <rect x="420" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="480" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="540" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="600" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="660" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="720" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="780" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="840" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="900" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="960" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="1020" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="1080" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="1140" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="1200" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="1260" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="1320" y="678" width="34" height="46" rx="8" fill="url(#g-window)" stroke="#5A6E82" stroke-width="2"/>
+
+    <!-- 引擎 A -->
+    <g>
+      <rect x="596" y="846" width="48" height="40" rx="8" fill="#B9C6D3" stroke="#77879A" stroke-width="2"/>
+      <rect x="516" y="872" width="200" height="82" rx="38" fill="url(#g-engine)" stroke="#77879A" stroke-width="3"/>
+      <rect x="530" y="880" width="170" height="11" rx="6" fill="#FFFFFF" opacity="0.6"/>
+      <ellipse cx="560" cy="913" rx="30" ry="36" fill="#2B3440"/>
+      <ellipse cx="560" cy="913" rx="21" ry="26" fill="#3F4C5C"/>
+      <path d="M 560,913 L 578,892" stroke="#8FA0B0" stroke-width="4"/>
+      <path d="M 560,913 L 574,938" stroke="#8FA0B0" stroke-width="4"/>
+      <path d="M 560,913 L 541,930" stroke="#8FA0B0" stroke-width="4"/>
+      <circle cx="560" cy="913" r="7" fill="#D6E2EE"/>
+      <ellipse cx="690" cy="913" rx="18" ry="30" fill="#6B7C8C"/>
+    </g>
+    <!-- 引擎 B -->
+    <g transform="translate(530,0)">
+      <rect x="596" y="846" width="48" height="40" rx="8" fill="#B9C6D3" stroke="#77879A" stroke-width="2"/>
+      <rect x="516" y="872" width="200" height="82" rx="38" fill="url(#g-engine)" stroke="#77879A" stroke-width="3"/>
+      <rect x="530" y="880" width="170" height="11" rx="6" fill="#FFFFFF" opacity="0.6"/>
+      <ellipse cx="560" cy="913" rx="30" ry="36" fill="#2B3440"/>
+      <ellipse cx="560" cy="913" rx="21" ry="26" fill="#3F4C5C"/>
+      <path d="M 560,913 L 578,892" stroke="#8FA0B0" stroke-width="4"/>
+      <path d="M 560,913 L 574,938" stroke="#8FA0B0" stroke-width="4"/>
+      <path d="M 560,913 L 541,930" stroke="#8FA0B0" stroke-width="4"/>
+      <circle cx="560" cy="913" r="7" fill="#D6E2EE"/>
+      <ellipse cx="690" cy="913" rx="18" ry="30" fill="#6B7C8C"/>
+    </g>
+  </g>
+
+  <!-- ========== 4. 驾驶舱内的孙悟空 ========== -->
+  <g id="cockpit-sunwukong">
+    <ellipse cx="1560" cy="752" rx="128" ry="78" fill="url(#g-glass)" stroke="#7C8FA3" stroke-width="6"/>
+    <g clip-path="url(#clip-cockpit)">
+      <!-- 红披风 -->
+      <path d="M 1492,836 C 1496,792 1518,780 1560,780 C 1602,780 1624,792 1628,836 Z" fill="#D93A2B"/>
+      <path d="M 1516,836 C 1520,800 1536,790 1560,790 C 1584,790 1600,800 1604,836 Z" fill="#B3251A"/>
+      <!-- 虎皮裙 -->
+      <path d="M 1514,836 C 1518,806 1536,796 1560,796 C 1584,796 1602,806 1606,836 Z" fill="#FFC94A"/>
+      <path d="M 1530,812 L 1540,834" stroke="#7A4A16" stroke-width="5"/>
+      <path d="M 1556,806 L 1560,834" stroke="#7A4A16" stroke-width="5"/>
+      <path d="M 1584,812 L 1576,834" stroke="#7A4A16" stroke-width="5"/>
+      <!-- 猴耳 -->
+      <circle cx="1512" cy="742" r="15" fill="#B9702A"/>
+      <circle cx="1608" cy="742" r="15" fill="#B9702A"/>
+      <circle cx="1512" cy="742" r="8" fill="#F6D8B4"/>
+      <circle cx="1608" cy="742" r="8" fill="#F6D8B4"/>
+      <!-- 头部（毛 + 脸） -->
+      <circle cx="1560" cy="748" r="46" fill="#C8792F"/>
+      <ellipse cx="1560" cy="758" rx="34" ry="30" fill="#F6D8B4"/>
+      <path d="M 1534,712 C 1544,704 1552,704 1560,712 C 1568,704 1576,704 1586,712 C 1576,708 1566,712 1560,720 C 1554,712 1544,708 1534,712 Z" fill="#B9702A"/>
+      <!-- 五官 -->
+      <ellipse cx="1560" cy="776" rx="20" ry="13" fill="#FBE7CE"/>
+      <ellipse cx="1560" cy="769" rx="6" ry="4" fill="#7A4A2B"/>
+      <path d="M 1548,784 C 1554,790 1566,790 1572,784" stroke="#7A4A2B" stroke-width="3" fill="none" stroke-linecap="round"/>
+      <circle cx="1545" cy="754" r="5.5" fill="#2B1B10"/>
+      <circle cx="1575" cy="754" r="5.5" fill="#2B1B10"/>
+      <circle cx="1547" cy="752" r="2" fill="#FFFFFF"/>
+      <circle cx="1577" cy="752" r="2" fill="#FFFFFF"/>
+      <path d="M 1536,742 C 1544,736 1552,736 1558,740" stroke="#8A4A18" stroke-width="3" fill="none" stroke-linecap="round"/>
+      <path d="M 1562,740 C 1568,736 1576,736 1584,742" stroke="#8A4A18" stroke-width="3" fill="none" stroke-linecap="round"/>
+      <!-- 金箍 -->
+      <path d="M 1514,730 C 1536,710 1584,710 1606,730" stroke="url(#g-gold)" stroke-width="11" fill="none" stroke-linecap="round"/>
+      <circle cx="1512" cy="727" r="8" fill="#F2C14E" stroke="#C08E1E" stroke-width="2"/>
+      <circle cx="1608" cy="727" r="8" fill="#F2C14E" stroke="#C08E1E" stroke-width="2"/>
+      <circle cx="1560" cy="716" r="7" fill="#E23B2E" stroke="#C08E1E" stroke-width="2"/>
+    </g>
+    <!-- 座舱框 -->
+    <path d="M 1478,678 C 1462,722 1462,782 1478,826" stroke="#7C8FA3" stroke-width="5" fill="none" opacity="0.9"/>
+    <path d="M 1642,678 C 1658,722 1658,782 1642,826" stroke="#7C8FA3" stroke-width="5" fill="none" opacity="0.9"/>
+    <path d="M 1470,700 C 1500,676 1540,668 1572,666 C 1528,678 1500,700 1486,728 Z" fill="#FFFFFF" opacity="0.5"/>
+  </g>
+
+  <!-- ========== 5. 宽大机翼（横贯画面） ========== -->
+  <g id="wing">
+    <!-- 上表面 -->
+    <path d="M 196,490 L 1694,490 L 1704,520 L 168,520 Z" fill="url(#g-wing-top)" stroke="#8FA0B0" stroke-width="3"/>
+    <!-- 侧面 -->
+    <path d="M 168,520 L 1704,520 L 1784,552 L 1756,644 L 214,644 L 152,574 Z" fill="url(#g-wing-side)" stroke="#7E8C9B" stroke-width="4"/>
+    <!-- 侧缘金色饰条 -->
+    <path d="M 168,526 L 1716,526" stroke="#FFC94A" stroke-width="4" opacity="0.85" fill="none"/>
+    <!-- 翼尖小翼 -->
+    <path d="M 196,490 L 150,476 L 138,514 L 168,520 Z" fill="url(#g-wing-top)" stroke="#8FA0B0" stroke-width="3"/>
+    <path d="M 1694,490 L 1744,478 L 1758,514 L 1704,520 Z" fill="url(#g-wing-top)" stroke="#8FA0B0" stroke-width="3"/>
+    <!-- 蒙皮分缝线 -->
+    <path d="M 330,530 L 322,636" stroke="#7E8C9B" stroke-width="2" opacity="0.55"/>
+    <path d="M 470,530 L 464,636" stroke="#7E8C9B" stroke-width="2" opacity="0.55"/>
+    <path d="M 640,530 L 636,636" stroke="#7E8C9B" stroke-width="2" opacity="0.55"/>
+    <path d="M 800,530 L 798,636" stroke="#7E8C9B" stroke-width="2" opacity="0.55"/>
+    <path d="M 930,530 L 928,636" stroke="#7E8C9B" stroke-width="2" opacity="0.55"/>
+    <!-- 铆钉 -->
+    <circle cx="250" cy="628" r="3.5" fill="#7E8C9B" opacity="0.6"/>
+    <circle cx="392" cy="628" r="3.5" fill="#7E8C9B" opacity="0.6"/>
+    <circle cx="534" cy="628" r="3.5" fill="#7E8C9B" opacity="0.6"/>
+    <circle cx="676" cy="628" r="3.5" fill="#7E8C9B" opacity="0.6"/>
+    <circle cx="818" cy="628" r="3.5" fill="#7E8C9B" opacity="0.6"/>
+    <circle cx="960" cy="628" r="3.5" fill="#7E8C9B" opacity="0.6"/>
+  </g>
+
+  <!-- ========== 6. 机翼题解铭牌（三行安全区：L1 取法行 / L2 最坏情况行 / L3 口径小字） ========== -->
+  <g id="wing-protocol-plaque">
+    <rect x="1046" y="536" width="672" height="100" rx="14" fill="#3A4A5A" opacity="0.35"/>
+    <rect x="1040" y="530" width="680" height="108" rx="14" fill="url(#g-plaque)" stroke="#7C8FA3" stroke-width="3"/>
+    <rect x="1040" y="530" width="86" height="108" rx="14" fill="url(#g-gold)" stroke="#B8862A" stroke-width="3"/>
+    <rect x="1130" y="536" width="570" height="96" rx="8" fill="#FFFFFF" opacity="0.55"/>
+    <text x="1083" y="592" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans SC, Source Han Sans SC, sans-serif" font-size="26" font-weight="700" fill="#4A2F08">题解</text>
+    <text x="1420" y="564" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans SC, Source Han Sans SC, sans-serif" font-size="26" font-weight="700" fill="#17384F">取9个圆形＋12个星形，共21个</text>
+    <text x="1420" y="594" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans SC, Source Han Sans SC, sans-serif" font-size="20" font-weight="400" fill="#2E4A63">最坏情况：20个时缺一整个口味或只出西瓜。</text>
+    <text x="1420" y="618" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans SC, Source Han Sans SC, sans-serif" font-size="17" font-weight="400" fill="#6B7C8C">形状可凭手感分辨，可分别取圆形与星形</text>
+    <circle cx="1054" cy="546" r="4.5" fill="#F7FAFC" stroke="#8E6A1E" stroke-width="1.5"/>
+    <circle cx="1054" cy="622" r="4.5" fill="#F7FAFC" stroke="#8E6A1E" stroke-width="1.5"/>
+    <circle cx="1710" cy="546" r="4.5" fill="#B9C6D3" stroke="#7E8C9B" stroke-width="1.5"/>
+    <circle cx="1710" cy="622" r="4.5" fill="#B9C6D3" stroke="#7E8C9B" stroke-width="1.5"/>
+  </g>
+
+  <!-- ========== 7. 自行车 ========== -->
+  <g id="bicycle">
+    <!-- 轮胎接触阴影 -->
+    <ellipse cx="640" cy="517" rx="76" ry="10" fill="#2B3440" opacity="0.3"/>
+    <ellipse cx="900" cy="517" rx="76" ry="10" fill="#2B3440" opacity="0.3"/>
+    <!-- 速度线（后） -->
+    <path d="M 372,452 L 516,452" stroke="#FFFFFF" stroke-width="6" opacity="0.85" stroke-linecap="round"/>
+    <path d="M 344,478 L 536,478" stroke="#FFFFFF" stroke-width="5" opacity="0.7" stroke-linecap="round"/>
+    <path d="M 396,504 L 516,504" stroke="#FFFFFF" stroke-width="5" opacity="0.6" stroke-linecap="round"/>
+    <!-- 速度线（前） -->
+    <path d="M 1004,442 L 1108,442" stroke="#FFFFFF" stroke-width="5" opacity="0.55" stroke-linecap="round"/>
+    <path d="M 1016,470 L 1118,470" stroke="#FFFFFF" stroke-width="4" opacity="0.45" stroke-linecap="round"/>
+    <!-- 链条 -->
+    <path d="M 646,452 L 764,446" stroke="#4A5568" stroke-width="5" stroke-linecap="round" stroke-dasharray="7 5"/>
+    <path d="M 646,472 L 766,494" stroke="#4A5568" stroke-width="5" stroke-linecap="round" stroke-dasharray="7 5"/>
+    <!-- 后轮 -->
+    <circle cx="640" cy="462" r="58" fill="none" stroke="#2B2F3A" stroke-width="11"/>
+    <circle cx="640" cy="462" r="47" fill="none" stroke="#C9D6E3" stroke-width="5"/>
+    <path d="M 640,462 L 687,462" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 640,462 L 673.2,495.2" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 640,462 L 640,509" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 640,462 L 606.8,495.2" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 640,462 L 593,462" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 640,462 L 606.8,428.8" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 640,462 L 640,415" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 640,462 L 673.2,428.8" stroke="#E7EEF4" stroke-width="2.5"/>
+    <circle cx="640" cy="462" r="10" fill="#E7EEF4" stroke="#7C8FA3" stroke-width="3"/>
+    <circle cx="640" cy="462" r="12" fill="none" stroke="#9AA7B4" stroke-width="5"/>
+    <!-- 前轮 -->
+    <circle cx="900" cy="462" r="58" fill="none" stroke="#2B2F3A" stroke-width="11"/>
+    <circle cx="900" cy="462" r="47" fill="none" stroke="#C9D6E3" stroke-width="5"/>
+    <path d="M 900,462 L 947,462" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 900,462 L 933.2,495.2" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 900,462 L 900,509" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 900,462 L 866.8,495.2" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 900,462 L 853,462" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 900,462 L 866.8,428.8" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 900,462 L 900,415" stroke="#E7EEF4" stroke-width="2.5"/>
+    <path d="M 900,462 L 933.2,428.8" stroke="#E7EEF4" stroke-width="2.5"/>
+    <circle cx="900" cy="462" r="10" fill="#E7EEF4" stroke="#7C8FA3" stroke-width="3"/>
+    <!-- 车架 -->
+    <path d="M 640,462 L 768,470" stroke="#C4301F" stroke-width="9" stroke-linecap="round" fill="none"/>
+    <path d="M 640,462 L 704,398" stroke="#E23B2E" stroke-width="9" stroke-linecap="round" fill="none"/>
+    <path d="M 768,470 L 704,398" stroke="#E23B2E" stroke-width="10" stroke-linecap="round" fill="none"/>
+    <path d="M 704,398 L 876,392" stroke="#E23B2E" stroke-width="10" stroke-linecap="round" fill="none"/>
+    <path d="M 768,470 L 876,392" stroke="#E23B2E" stroke-width="10" stroke-linecap="round" fill="none"/>
+    <path d="M 876,392 L 884,404" stroke="#FFC94A" stroke-width="12" stroke-linecap="round" fill="none"/>
+    <path d="M 884,404 L 900,462" stroke="#C9D6E3" stroke-width="9" stroke-linecap="round" fill="none"/>
+    <path d="M 876,392 L 930,398" stroke="#9AA7B4" stroke-width="8" stroke-linecap="round" fill="none"/>
+    <!-- 车把 -->
+    <path d="M 892,392 C 920,384 956,392 970,412 C 975,420 977,428 977,436" stroke="#2B2F3A" stroke-width="8" fill="none" stroke-linecap="round"/>
+    <path d="M 880,393 L 902,396" stroke="#1E1F2B" stroke-width="13" stroke-linecap="round"/>
+    <path d="M 972,422 L 980,440" stroke="#1E1F2B" stroke-width="13" stroke-linecap="round"/>
+    <!-- 车座 -->
+    <path d="M 686,398 C 700,386 732,386 744,396 C 730,406 700,406 686,398 Z" fill="#1E1F2B" stroke="#0E0F16" stroke-width="2"/>
+    <!-- 曲柄与脚踏 -->
+    <circle cx="768" cy="470" r="26" fill="none" stroke="#9AA7B4" stroke-width="7"/>
+    <circle cx="768" cy="470" r="8" fill="#D6E2EE" stroke="#7C8FA3" stroke-width="2"/>
+    <path d="M 768,470 L 740,490" stroke="#B9C6D3" stroke-width="8" stroke-linecap="round"/>
+    <path d="M 768,470 L 796,452" stroke="#B9C6D3" stroke-width="8" stroke-linecap="round"/>
+    <rect x="726" y="485" width="32" height="11" rx="4" fill="#2B2F3A"/>
+    <rect x="782" y="446" width="32" height="11" rx="4" fill="#2B2F3A"/>
+  </g>
+
+  <!-- ========== 8. 鹈鹕（长喙+喉囊 / 眼睛 / 白色羽身 / 橙色脚蹼） ========== -->
+  <g id="pelican">
+    <!-- 尾羽 -->
+    <path d="M 690,352 C 664,340 648,336 632,338 C 646,350 660,358 676,364 Z" fill="#DCE6F0" stroke="#A9BCCF" stroke-width="2"/>
+    <path d="M 688,372 C 662,372 644,376 630,384 C 646,390 664,390 682,386 Z" fill="#EDF3F9" stroke="#A9BCCF" stroke-width="2"/>
+    <!-- 颈（绘于身体之下，与躯干自然衔接） -->
+    <path d="M 812,340 C 818,308 846,300 880,302 L 890,336 C 862,340 836,356 820,368 Z" fill="url(#g-pelican)" stroke="#A9BCCF" stroke-width="3"/>
+    <!-- 身体 -->
+    <ellipse cx="765" cy="365" rx="92" ry="68" fill="url(#g-pelican)" stroke="#A9BCCF" stroke-width="3"/>
+    <!-- 腹部高光与阴影 -->
+    <ellipse cx="748" cy="396" rx="58" ry="30" fill="#FFFFFF" opacity="0.85"/>
+    <path d="M 690,394 C 726,418 792,424 838,404 C 800,432 720,430 690,394 Z" fill="#C4D4E2" opacity="0.6"/>
+    <!-- 头 -->
+    <circle cx="878" cy="336" r="34" fill="url(#g-pelican)" stroke="#A9BCCF" stroke-width="3"/>
+    <!-- 眼睛 -->
+    <circle cx="893" cy="330" r="11" fill="#FFFFFF" stroke="#8FA0B0" stroke-width="2"/>
+    <circle cx="895" cy="330" r="7" fill="#2B3440"/>
+    <circle cx="897" cy="327" r="2.5" fill="#FFFFFF"/>
+    <path d="M 882,314 C 888,308 898,308 904,314" stroke="#8FA0B0" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <!-- 长喙（上喙） -->
+    <path d="M 902,320 C 980,328 1080,346 1150,366 C 1080,374 990,368 904,354 Z" fill="url(#g-beak)" stroke="#E07B00" stroke-width="3"/>
+    <!-- 喉囊（下喙） -->
+    <path d="M 900,350 C 928,386 1000,412 1058,396 C 1096,384 1128,372 1150,364 C 1080,368 980,372 904,362 Z" fill="url(#g-pouch)" stroke="#E07B00" stroke-width="3"/>
+    <path d="M 922,372 C 958,394 1016,402 1058,392" stroke="#FFD9A0" stroke-width="6" fill="none" opacity="0.65" stroke-linecap="round"/>
+    <path d="M 1150,366 C 1158,368 1160,374 1152,377 C 1147,374 1146,370 1150,366 Z" fill="#E07B00"/>
+    <!-- 腿与脚蹼 -->
+    <path d="M 748,428 L 742,486" stroke="#FF8A00" stroke-width="11" stroke-linecap="round" fill="none"/>
+    <path d="M 772,430 L 794,452" stroke="#FF8A00" stroke-width="11" stroke-linecap="round" fill="none"/>
+    <path d="M 726,488 C 738,480 756,482 762,492 C 750,498 734,498 726,488 Z" fill="#FF8A00" stroke="#D46E00" stroke-width="2"/>
+    <path d="M 736,486 L 734,494" stroke="#D46E00" stroke-width="2"/>
+    <path d="M 748,486 L 746,495" stroke="#D46E00" stroke-width="2"/>
+    <path d="M 780,450 C 792,442 810,444 816,454 C 804,460 788,460 780,450 Z" fill="#FF8A00" stroke="#D46E00" stroke-width="2"/>
+    <path d="M 790,448 L 788,456" stroke="#D46E00" stroke-width="2"/>
+    <path d="M 802,448 L 800,457" stroke="#D46E00" stroke-width="2"/>
+  </g>
+
+  <!-- ========== 9. 鹈鹕展开的双翅（托举北极熊 + 翅尖扶把） ========== -->
+  <g id="pelican-wings">
+    <!-- 左翅（展开并托举北极熊） -->
+    <path d="M 760,322 C 680,318 520,290 400,250 C 460,232 560,224 630,232 C 690,240 730,250 742,262 Z" fill="url(#g-feather)" stroke="#A9BCCF" stroke-width="3"/>
+    <path d="M 460,250 C 520,240 580,234 640,240 C 580,250 520,258 460,250 Z" fill="#FFFFFF" opacity="0.9" stroke="#A9BCCF" stroke-width="2"/>
+    <path d="M 540,278 C 590,266 640,258 690,262 C 640,274 590,284 540,278 Z" fill="#EDF3F9" stroke="#A9BCCF" stroke-width="2"/>
+    <path d="M 640,262 C 664,268 690,280 706,296" stroke="#B9CADA" stroke-width="2.5" fill="none"/>
+    <path d="M 660,242 C 684,250 712,264 730,282" stroke="#B9CADA" stroke-width="2.5" fill="none"/>
+    <path d="M 500,268 C 556,256 612,250 660,256" stroke="#C4D4E2" stroke-width="2.5" fill="none"/>
+    <path d="M 480,266 C 530,258 580,252 630,256" stroke="#C4D4E2" stroke-width="2.5" fill="none"/>
+    <path d="M 700,290 C 716,296 730,302 740,310" stroke="#C4D4E2" stroke-width="2.5" fill="none"/>
+    <!-- 右翅（展开并托举北极熊） -->
+    <path d="M 780,322 C 860,318 1020,290 1140,250 C 1080,232 980,224 910,232 C 850,240 810,250 798,262 Z" fill="url(#g-feather)" stroke="#A9BCCF" stroke-width="3"/>
+    <path d="M 1080,250 C 1020,240 960,234 900,240 C 960,250 1020,258 1080,250 Z" fill="#FFFFFF" opacity="0.9" stroke="#A9BCCF" stroke-width="2"/>
+    <path d="M 1000,278 C 950,266 900,258 850,262 C 900,274 950,284 1000,278 Z" fill="#EDF3F9" stroke="#A9BCCF" stroke-width="2"/>
+    <path d="M 900,262 C 876,268 850,280 834,296" stroke="#B9CADA" stroke-width="2.5" fill="none"/>
+    <path d="M 880,242 C 856,250 828,264 810,282" stroke="#B9CADA" stroke-width="2.5" fill="none"/>
+    <path d="M 1040,268 C 984,256 928,250 880,256" stroke="#C4D4E2" stroke-width="2.5" fill="none"/>
+    <path d="M 1060,266 C 1010,258 960,252 910,256" stroke="#C4D4E2" stroke-width="2.5" fill="none"/>
+    <path d="M 840,290 C 824,296 810,302 800,310" stroke="#C4D4E2" stroke-width="2.5" fill="none"/>
+    <!-- 远侧翼臂（扶远侧车把） -->
+    <path d="M 812,372 C 840,378 862,384 884,390 L 882,401 C 856,395 830,387 808,382 Z" fill="#DCE6F0" stroke="#A9BCCF" stroke-width="2"/>
+    <ellipse cx="886" cy="392" rx="8" ry="11" fill="#DCE6F0" stroke="#A9BCCF" stroke-width="2"/>
+    <!-- 近侧翼臂（扶近侧车把） -->
+    <path d="M 828,386 C 872,392 920,402 960,416 L 956,428 C 916,415 868,404 826,398 Z" fill="#FFFFFF" stroke="#A9BCCF" stroke-width="2"/>
+    <ellipse cx="966" cy="424" rx="10" ry="12" fill="#FFFFFF" stroke="#A9BCCF" stroke-width="2"/>
+    <path d="M 968,418 L 980,422" stroke="#A9BCCF" stroke-width="2"/>
+    <path d="M 970,428 L 980,434" stroke="#A9BCCF" stroke-width="2"/>
+  </g>
+
+  <!-- ========== 10. 北极熊（白色 / 圆耳 / 厚掌 / 坐于翅上） ========== -->
+  <g id="polar-bear">
+    <!-- 翅面承压接触阴影 -->
+    <ellipse cx="775" cy="296" rx="168" ry="16" fill="#2B3440" opacity="0.28"/>
+    <ellipse cx="690" cy="290" rx="42" ry="9" fill="#2B3440" opacity="0.25"/>
+    <ellipse cx="866" cy="292" rx="34" ry="9" fill="#2B3440" opacity="0.25"/>
+    <!-- 翅羽受压形变线 -->
+    <path d="M 652,300 C 672,310 706,312 728,302" stroke="#A9BCCF" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path d="M 836,298 C 852,308 882,308 898,298" stroke="#A9BCCF" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <!-- 身体 -->
+    <ellipse cx="775" cy="226" rx="146" ry="66" fill="url(#g-bear)" stroke="#C7D6E4" stroke-width="3"/>
+    <!-- 腹部冷影 -->
+    <ellipse cx="786" cy="268" rx="122" ry="26" fill="#DDE8F2" opacity="0.85"/>
+    <!-- 背部高光 -->
+    <path d="M 656,192 C 716,162 840,158 906,178" stroke="#FFFFFF" stroke-width="10" fill="none" opacity="0.85" stroke-linecap="round"/>
+    <!-- 后腿与厚掌 -->
+    <ellipse cx="680" cy="250" rx="54" ry="45" fill="#FFFDF7" stroke="#C7D6E4" stroke-width="3"/>
+    <ellipse cx="700" cy="282" rx="32" ry="16" fill="#F8FBFF" stroke="#C7D6E4" stroke-width="3"/>
+    <path d="M 676,288 L 672,296" stroke="#B9CADA" stroke-width="2.5"/>
+    <path d="M 690,290 L 688,298" stroke="#B9CADA" stroke-width="2.5"/>
+    <path d="M 704,290 L 704,298" stroke="#B9CADA" stroke-width="2.5"/>
+    <!-- 前腿与厚掌 -->
+    <ellipse cx="858" cy="256" rx="22" ry="32" fill="#FFFDF7" stroke="#C7D6E4" stroke-width="3"/>
+    <ellipse cx="864" cy="282" rx="26" ry="14" fill="#F8FBFF" stroke="#C7D6E4" stroke-width="3"/>
+    <ellipse cx="900" cy="260" rx="20" ry="30" fill="#FFFDF7" stroke="#C7D6E4" stroke-width="3"/>
+    <ellipse cx="906" cy="282" rx="24" ry="13" fill="#F8FBFF" stroke="#C7D6E4" stroke-width="3"/>
+    <path d="M 848,288 L 846,296" stroke="#B9CADA" stroke-width="2.5"/>
+    <path d="M 890,288 L 888,296" stroke="#B9CADA" stroke-width="2.5"/>
+    <!-- 圆耳 -->
+    <circle cx="916" cy="184" r="16" fill="#FFFDF7" stroke="#C7D6E4" stroke-width="3"/>
+    <circle cx="916" cy="184" r="7.5" fill="#DDE8F2"/>
+    <circle cx="974" cy="180" r="15" fill="#FFFDF7" stroke="#C7D6E4" stroke-width="3"/>
+    <circle cx="974" cy="180" r="7" fill="#DDE8F2"/>
+    <!-- 头 -->
+    <circle cx="950" cy="215" r="41" fill="url(#g-bear)" stroke="#C7D6E4" stroke-width="3"/>
+    <!-- 口鼻 -->
+    <ellipse cx="968" cy="232" rx="27" ry="20" fill="#F4F9FD" stroke="#C7D6E4" stroke-width="2"/>
+    <ellipse cx="978" cy="224" rx="8" ry="6" fill="#2B2F3A"/>
+    <path d="M 968,244 C 974,250 984,250 990,244" stroke="#A9BCCF" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <!-- 眼 -->
+    <circle cx="946" cy="205" r="6.5" fill="#2B2F3A"/>
+    <circle cx="948" cy="203" r="2.2" fill="#FFFFFF"/>
+    <!-- 毛发纹理 -->
+    <path d="M 700,208 C 720,200 740,198 760,200" stroke="#DDE8F2" stroke-width="2.5" fill="none"/>
+    <path d="M 820,218 C 836,212 852,210 868,212" stroke="#DDE8F2" stroke-width="2.5" fill="none"/>
+  </g>
+
+  <!-- ========== 11. 秦始皇（冕旒冠 / 帝王袍带 / 胡须 / 手持工具） ========== -->
+  <g id="qin-shihuang">
+    <!-- 袍摆（坐于熊背） -->
+    <path d="M 675,196 C 679,170 695,160 735,158 C 775,160 793,172 799,196 C 775,206 705,206 675,196 Z" fill="url(#g-robe)" stroke="#F2C14E" stroke-width="2"/>
+    <!-- 身躯 -->
+    <path d="M 701,192 C 703,150 715,116 741,108 C 767,116 781,150 785,192 Z" fill="url(#g-robe)" stroke="#F2C14E" stroke-width="2"/>
+    <!-- 交领 -->
+    <path d="M 713,120 C 727,108 759,108 773,120 C 755,132 731,132 713,120 Z" fill="url(#g-gold)" stroke="#B8862A" stroke-width="2"/>
+    <!-- 玉带 -->
+    <path d="M 703,150 C 725,158 761,158 783,150 L 783,164 C 761,172 725,172 703,164 Z" fill="#D93A2B" stroke="#8E1F14" stroke-width="2"/>
+    <circle cx="743" cy="158" r="9" fill="url(#g-gold)" stroke="#B8862A" stroke-width="2"/>
+    <!-- 龙纹绣饰 -->
+    <path d="M 720,176 C 732,168 748,170 756,178 C 748,184 730,186 720,180 Z" fill="#F2C14E" opacity="0.75"/>
+    <!-- 左臂（垂于膝前） -->
+    <path d="M 715,130 C 714,148 718,160 726,170" stroke="#1E1F2B" stroke-width="18" fill="none" stroke-linecap="round"/>
+    <circle cx="728" cy="172" r="8" fill="#F0CBA8" stroke="#C79B72" stroke-width="2"/>
+    <!-- 右臂（前伸持工具） -->
+    <path d="M 767,124 C 790,130 812,142 826,150 L 820,161 C 800,152 778,143 761,136 Z" fill="#1E1F2B" stroke="#F2C14E" stroke-width="1.5"/>
+    <!-- 头 -->
+    <circle cx="743" cy="86" r="30" fill="#F0CBA8" stroke="#C79B72" stroke-width="3"/>
+    <!-- 鬓发 -->
+    <path d="M 716,78 C 712,88 714,96 720,100 C 718,90 718,84 720,78 Z" fill="#1E1F2B"/>
+    <path d="M 770,78 C 774,88 772,96 766,100 C 768,90 768,84 766,78 Z" fill="#1E1F2B"/>
+    <!-- 五官 -->
+    <circle cx="733" cy="84" r="4" fill="#1E1F2B"/>
+    <circle cx="753" cy="84" r="4" fill="#1E1F2B"/>
+    <path d="M 727,76 C 732,73 738,73 741,76" stroke="#1E1F2B" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path d="M 745,76 C 748,73 754,73 759,76" stroke="#1E1F2B" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path d="M 736,90 L 743,94 L 750,90" stroke="#C79B72" stroke-width="2.5" fill="none"/>
+    <!-- 胡须 -->
+    <path d="M 727,98 C 735,92 751,92 759,98 C 751,103 735,103 727,98 Z" fill="#1E1F2B"/>
+    <path d="M 728,100 C 732,140 738,160 743,170 C 748,160 754,140 758,100 C 750,108 736,108 728,100 Z" fill="#1E1F2B"/>
+    <!-- 冕冠：冠底 -->
+    <path d="M 719,62 C 727,44 759,44 767,62 C 759,56 727,56 719,62 Z" fill="#1E1F2B" stroke="#F2C14E" stroke-width="2"/>
+    <!-- 冕冠：延板 -->
+    <path d="M 701,34 L 787,30 L 789,44 L 703,48 Z" fill="#23243A" stroke="#F2C14E" stroke-width="3"/>
+    <!-- 十二旒 -->
+    <path d="M 711,47 L 711,68" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="711" cy="54" r="2.4" fill="#F2C14E"/>
+    <circle cx="711" cy="62" r="2.4" fill="#D93A2B"/>
+    <path d="M 717,47 L 717,68" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="717" cy="54" r="2.4" fill="#D93A2B"/>
+    <circle cx="717" cy="62" r="2.4" fill="#F2C14E"/>
+    <path d="M 723,47 L 723,68" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="723" cy="54" r="2.4" fill="#F2C14E"/>
+    <circle cx="723" cy="62" r="2.4" fill="#D93A2B"/>
+    <path d="M 729,46 L 729,67" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="729" cy="54" r="2.4" fill="#D93A2B"/>
+    <circle cx="729" cy="62" r="2.4" fill="#F2C14E"/>
+    <path d="M 735,46 L 735,67" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="735" cy="54" r="2.4" fill="#F2C14E"/>
+    <circle cx="735" cy="62" r="2.4" fill="#D93A2B"/>
+    <path d="M 741,46 L 741,66" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="741" cy="54" r="2.4" fill="#D93A2B"/>
+    <circle cx="741" cy="62" r="2.4" fill="#F2C14E"/>
+    <path d="M 747,46 L 747,66" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="747" cy="54" r="2.4" fill="#F2C14E"/>
+    <circle cx="747" cy="62" r="2.4" fill="#D93A2B"/>
+    <path d="M 753,45 L 753,65" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="753" cy="53" r="2.4" fill="#D93A2B"/>
+    <circle cx="753" cy="61" r="2.4" fill="#F2C14E"/>
+    <path d="M 759,45 L 759,65" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="759" cy="53" r="2.4" fill="#F2C14E"/>
+    <circle cx="759" cy="61" r="2.4" fill="#D93A2B"/>
+    <path d="M 765,45 L 765,64" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="765" cy="53" r="2.4" fill="#D93A2B"/>
+    <circle cx="765" cy="61" r="2.4" fill="#F2C14E"/>
+    <path d="M 771,44 L 771,64" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="771" cy="53" r="2.4" fill="#F2C14E"/>
+    <circle cx="771" cy="61" r="2.4" fill="#D93A2B"/>
+    <path d="M 777,44 L 777,63" stroke="#F2C14E" stroke-width="1.5"/>
+    <circle cx="777" cy="52" r="2.4" fill="#D93A2B"/>
+    <circle cx="777" cy="60" r="2.4" fill="#F2C14E"/>
+  </g>
+
+  <!-- ========== 12. 打螺丝细节（电动螺丝刀 + 螺丝 + 螺纹 + 落点 + 动效） ========== -->
+  <g id="screw-tools">
+    <!-- 承力工件板（螺母/工件承载面） -->
+    <rect x="846" y="152" width="86" height="42" rx="9" fill="#3A4A5A" opacity="0.3"/>
+    <rect x="844" y="150" width="84" height="42" rx="8" fill="url(#g-metal)" stroke="#5A6E82" stroke-width="3"/>
+    <circle cx="856" cy="162" r="4.5" fill="#D6E2EE" stroke="#5A6E82" stroke-width="1.5"/>
+    <circle cx="856" cy="182" r="4.5" fill="#D6E2EE" stroke="#5A6E82" stroke-width="1.5"/>
+    <!-- 已拧好的螺丝 -->
+    <circle cx="870" cy="178" r="7" fill="#E7EEF4" stroke="#5A6E82" stroke-width="2"/>
+    <path d="M 866,178 L 874,178" stroke="#5A6E82" stroke-width="2"/>
+    <path d="M 870,174 L 870,182" stroke="#5A6E82" stroke-width="2"/>
+    <!-- 落点螺孔 -->
+    <ellipse cx="900" cy="184" rx="9" ry="4" fill="#3A4A5A"/>
+    <!-- 正在拧入的螺丝（含螺纹） -->
+    <rect x="892" y="152" width="16" height="10" rx="2" fill="#E7EEF4" stroke="#5A6E82" stroke-width="2"/>
+    <path d="M 898,152 L 898,148" stroke="#5A6E82" stroke-width="2"/>
+    <rect x="895" y="162" width="10" height="22" fill="#C9D6E3" stroke="#5A6E82" stroke-width="1.5"/>
+    <path d="M 895,166 L 905,168" stroke="#5A6E82" stroke-width="1.5"/>
+    <path d="M 895,171 L 905,173" stroke="#5A6E82" stroke-width="1.5"/>
+    <path d="M 895,176 L 905,178" stroke="#5A6E82" stroke-width="1.5"/>
+    <path d="M 895,181 L 905,183" stroke="#5A6E82" stroke-width="1.5"/>
+    <!-- 电动螺丝刀 -->
+    <g transform="rotate(-2 896 149)">
+      <rect x="862" y="145" width="34" height="7" rx="3" fill="#C9D6E3" stroke="#5A6E82" stroke-width="1.5"/>
+      <rect x="846" y="141" width="18" height="16" rx="3" fill="#9AA7B4" stroke="#5A6E82" stroke-width="2"/>
+      <rect x="788" y="134" width="60" height="30" rx="12" fill="#E23B2E" stroke="#A32A20" stroke-width="2"/>
+      <rect x="793" y="139" width="22" height="9" rx="4" fill="#FFC94A"/>
+      <path d="M 822,144 L 838,144" stroke="#A32A20" stroke-width="3"/>
+      <path d="M 822,151 L 838,151" stroke="#A32A20" stroke-width="3"/>
+      <path d="M 822,158 L 838,158" stroke="#A32A20" stroke-width="3"/>
+      <rect x="792" y="162" width="38" height="24" rx="6" fill="#2B2F3A"/>
+      <rect x="798" y="170" width="26" height="5" rx="2.5" fill="#F2C14E"/>
+    </g>
+    <!-- 握持的手 -->
+    <circle cx="832" cy="155" r="9" fill="#F0CBA8" stroke="#C79B72" stroke-width="2"/>
+    <path d="M 826,152 C 830,150 834,150 838,152" stroke="#C79B72" stroke-width="2" fill="none"/>
+    <!-- 旋转 / 冲击动效线 -->
+    <path d="M 872,132 A 26,26 0 0 1 904,124" stroke="#FFC94A" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <path d="M 916,126 A 26,26 0 0 1 924,158" stroke="#FFC94A" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <path d="M 886,124 L 882,110" stroke="#FFC94A" stroke-width="4" stroke-linecap="round"/>
+    <path d="M 908,124 L 914,110" stroke="#FFC94A" stroke-width="4" stroke-linecap="round"/>
+    <path d="M 896,120 L 896,106" stroke="#FFC94A" stroke-width="4" stroke-linecap="round"/>
+    <!-- 火花 -->
+    <circle cx="912" cy="134" r="4" fill="#FFF3AE"/>
+    <circle cx="884" cy="120" r="3" fill="#FFF3AE"/>
+    <circle cx="928" cy="146" r="3" fill="#FFF3AE"/>
+  </g>
+
+  <!-- ========== 13. 鹈鹕喊话气泡（占位文本 1 处，字号全图最大） ========== -->
+  <g id="speech-bubble">
+    <polygon points="1798,186 1744,230 1686,275 1566,291 1445,307 1329,286 1216,264 1172,217 1132,170 1186,126 1244,81 1364,65 1485,49 1601,70 1714,92 1758,139" fill="#FFE9A8" stroke="#E2A32B" stroke-width="5" stroke-linejoin="round"/>
+    <polygon points="1220,255 1146,350 1312,288" fill="#FFFFFF" stroke="#E2A32B" stroke-width="6" stroke-linejoin="round"/>
+    <ellipse cx="1465" cy="178" rx="310" ry="120" fill="url(#g-bubble)" stroke="#E2A32B" stroke-width="6"/>
+    <path d="M 1240,120 C 1300,90 1400,74 1500,74" stroke="#FFFFFF" stroke-width="10" fill="none" opacity="0.9" stroke-linecap="round"/>
+    <text x="1465" y="202" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans SC, Source Han Sans SC, sans-serif" font-size="68" font-weight="700" fill="#D93A2B" letter-spacing="1">答案：21 个</text>
+  </g>
+
+  <!-- ========== 14. 右下角答案徽牌（占位文本 1 处，独立底板） ========== -->
+  <g id="answer-badge">
+    <rect x="1306" y="936" width="580" height="120" rx="24" fill="#1E1F2B" opacity="0.25"/>
+    <rect x="1300" y="930" width="580" height="120" rx="24" fill="url(#g-badge)" stroke="#B3251A" stroke-width="5"/>
+    <rect x="1314" y="944" width="552" height="92" rx="16" fill="none" stroke="#FFFFFF" stroke-width="3" opacity="0.65"/>
+    <circle cx="1334" cy="960" r="7" fill="#D93A2B"/>
+    <circle cx="1846" cy="1020" r="7" fill="#D93A2B"/>
+    <text x="1590" y="1006" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans SC, Source Han Sans SC, sans-serif" font-size="50" font-weight="700" fill="#7A1A10" letter-spacing="1">答案：21</text>
+  </g>
+
+  <!-- ========== 15. 光效（阳光 / 光晕 / 风线 / 闪烁） ========== -->
+  <g id="lighting-fx">
+    <circle cx="150" cy="120" r="150" fill="url(#g-sun-glow)"/>
+    <circle cx="150" cy="120" r="62" fill="url(#g-sun)"/>
+    <path d="M 150,66 L 150,2" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.8"/>
+    <path d="M 232,82 L 272,42" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.75"/>
+    <path d="M 256,120 L 314,120" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
+    <path d="M 232,158 L 272,198" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.65"/>
+    <path d="M 150,174 L 150,238" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.6"/>
+    <path d="M 68,158 L 28,198" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.65"/>
+    <path d="M 44,120 L 2,120" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
+    <path d="M 68,82 L 28,42" stroke="#FFE27A" stroke-width="5" stroke-linecap="round" opacity="0.75"/>
+    <!-- 风线 -->
+    <path d="M 196,398 L 344,398" stroke="#FFFFFF" stroke-width="5" opacity="0.55" stroke-linecap="round"/>
+    <path d="M 168,440 L 302,440" stroke="#FFFFFF" stroke-width="5" opacity="0.45" stroke-linecap="round"/>
+    <path d="M 240,470 L 356,470" stroke="#FFFFFF" stroke-width="4" opacity="0.4" stroke-linecap="round"/>
+    <!-- 闪烁星点 -->
+    <circle cx="1250" cy="452" r="26" fill="url(#g-spark)"/>
+    <path d="M 1250,438 L 1255,447 L 1264,452 L 1255,457 L 1250,466 L 1245,457 L 1236,452 L 1245,447 Z" fill="#FFFFFF" opacity="0.9"/>
+    <circle cx="1700" cy="430" r="20" fill="url(#g-spark)"/>
+    <path d="M 1700,418 L 1704,426 L 1712,430 L 1704,434 L 1700,442 L 1696,434 L 1688,430 L 1696,426 Z" fill="#FFFFFF" opacity="0.85"/>
+    <circle cx="300" cy="420" r="22" fill="url(#g-spark)"/>
+    <path d="M 300,407 L 304,416 L 313,420 L 304,424 L 300,433 L 296,424 L 287,420 L 296,416 Z" fill="#FFFFFF" opacity="0.85"/>
+    <circle cx="1120" cy="470" r="18" fill="url(#g-spark)"/>
+    <path d="M 1120,459 L 1124,466 L 1131,470 L 1124,474 L 1120,481 L 1116,474 L 1109,470 L 1116,466 Z" fill="#FFFFFF" opacity="0.8"/>
+  </g>
+</svg>

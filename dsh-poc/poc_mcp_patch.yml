@@ -1,0 +1,43 @@
+- insert:
+    - id: llm-pi-ai
+      name: '@deepseek-ai/dsh-llm-pi-ai'
+      config:
+        providers:
+          hhh:
+            displayName: hhh
+            apiKeyEnv: HHH_PROXY_KEY
+            api: openai-completions
+            baseURL: !!js process.env.HHH_PROXY_BASE_URL
+            models:
+              - id: deepseek-v4.1-flash
+                name: deepseek-v4.1-flash
+                contextWindow: 475000
+                maxTokens: 131000
+                input:
+                  - text
+                  - image
+                reasoningEfforts:
+                  high: high
+                  max: max
+    - id: mcp-company
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: company
+        transport: stdio
+        command: !!js process.env.COMPANY_MCP_PYTHON
+        args:
+          - '-X'
+          - 'utf8'
+          - !!js process.env.COMPANY_MCP_SCRIPT
+        env:
+          MOCK_EMPLOYEE_ID: !!js process.env.MOCK_EMPLOYEE_ID
+          MOCK_STATE_PATH: !!js process.env.MOCK_STATE_PATH
+        startupTimeoutMs: 15000
+        failOnStartupError: true
+        toolLoading: eager
+- id: tool-fs
+  config:
+    read: true
+    readImage: true
+    write: true
+    edit: true
