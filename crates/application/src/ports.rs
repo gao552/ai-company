@@ -92,7 +92,7 @@ pub trait OrganizationStore: Send + Sync {
 }
 
 #[async_trait]
-pub trait OrganizationTransaction: Send + Sized {
+pub trait OrganizationTransaction: crate::approval::ApprovalRepository + Send + Sized {
     async fn valid_owner(&mut self, principal: Principal) -> StoreResult<bool>;
     async fn active_human(&mut self, id: HumanId) -> StoreResult<bool>;
     async fn company(&mut self) -> StoreResult<Option<Company>>;

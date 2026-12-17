@@ -7,6 +7,6 @@ edition.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 ai-company-domain = { path = "../domain" }
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
 chrono.workspace = true

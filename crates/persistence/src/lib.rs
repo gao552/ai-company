@@ -1,5 +1,6 @@
 //! SQLx/PostgreSQL 持久化实现。
 
+mod approval;
 mod credentials;
 mod repository;
 

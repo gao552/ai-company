@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::Database;
 
 pub struct PgOrganization {
-    tx: Transaction<'static, Postgres>,
+    pub(super) tx: Transaction<'static, Postgres>,
     company: Option<Company>,
 }
 
