@@ -302,3 +302,22 @@ pub(super) async fn check_direct(
     }
     Ok(())
 }
+impl<S: OrganizationStore> OrganizationService<'_, S> {
+    pub async fn approval_detail(&self, id: ApprovalId) -> Result<Value> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let detail = tx.detail(id).await?.ok_or(Error::ApprovalNotFound)?;
+        self.store.finish(tx).await?;
+        Ok(detail)
+    }
+
+    pub async fn approval_requests(
+        &self,
+        status: Option<&str>,
+        page: crate::ports::Page,
+    ) -> Result<Vec<Value>> {
+        let (mut tx, _) = self.owner_transaction().await?;
+        let rows = tx.requests(status, page).await?;
+        self.store.finish(tx).await?;
+        Ok(rows)
+    }
+}

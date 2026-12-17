@@ -4,7 +4,6 @@ mod approvals;
 mod execution;
 pub use execution::Execution;
 mod departments;
-use crate::approval::ApprovalRepository;
 mod employees;
 mod positions;
 mod reporting;

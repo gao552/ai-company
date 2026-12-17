@@ -65,9 +65,20 @@ pub async fn transaction<S: OrganizationStore + 'static>(
         if let Some(n) = expected {
             req.extensions_mut().insert(Version(n));
         } else if req.method() != Method::POST
-            || ["/archive", "/suspend", "/resume", "/end", "/handover"]
-                .iter()
-                .any(|suffix| req.uri().path().ends_with(suffix))
+            || [
+                "/archive",
+                "/suspend",
+                "/resume",
+                "/end",
+                "/handover",
+                "/approve",
+                "/reject",
+                "/withdraw",
+                "/cancel",
+                "/execute",
+            ]
+            .iter()
+            .any(|suffix| req.uri().path().ends_with(suffix))
         {
             return Err(ApiError(Status::PRECONDITION_REQUIRED, "VERSION_REQUIRED"));
         }
