@@ -158,6 +158,21 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         self.decide(id, version, Decision::Cancel, comment).await
     }
 
+    pub async fn review_approval(
+        &self,
+        id: ApprovalId,
+        version: i32,
+        approve: bool,
+        comment: &str,
+    ) -> Result<Value> {
+        let decision = if approve {
+            Decision::Approve
+        } else {
+            Decision::Reject
+        };
+        self.decide(id, version, decision, comment).await
+    }
+
     async fn decide(
         &self,
         id: ApprovalId,
@@ -170,6 +185,8 @@ impl<S: OrganizationStore> OrganizationService<'_, S> {
         let event = match decision {
             Decision::Withdraw if review.applicant == self.human => "withdraw",
             Decision::Cancel => "cancel",
+            Decision::Approve if review.reviewer == self.human => "approve",
+            Decision::Reject if review.reviewer == self.human => "reject",
             _ => return Err(Error::Forbidden),
         };
         let next = review

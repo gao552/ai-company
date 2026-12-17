@@ -1,0 +1,52 @@
+use super::{employees::setup, with_db};
+use ai_company_application::organization::OrganizationError as Error;
+use ai_company_domain::approval::ApprovalId;
+use ai_company_persistence::Database;
+use serde_json::json;
+
+#[tokio::test]
+async fn approval_steps_are_frozen_and_ordered() {
+    async fn check(db: &Database) {
+        let (svc, _, _) = setup(db).await;
+        let action = "position.created";
+        svc.configure_policy(
+            action,
+            "岗位审批",
+            true,
+            vec!["预算".into(), "确认".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            svc.create_position("不允许", vec![]).await,
+            Err(Error::ApprovalRequired)
+        ));
+        let app = svc
+            .submit_approval(
+                action,
+                "新岗位",
+                "研发",
+                json!({"title":"开发","responsibilities":[]}),
+            )
+            .await
+            .unwrap();
+        let id: ApprovalId = app["id"].as_str().unwrap().parse().unwrap();
+        svc.configure_policy(action, "简化", false, vec!["确认".into()], Some(1))
+            .await
+            .unwrap();
+        let second = svc.review_approval(id, 1, true, "同意").await.unwrap();
+        assert_eq!(second["step"], 2);
+        assert_eq!(second["status"], "pending");
+        assert_eq!(second["steps"][0]["decision"], "approve");
+        assert_eq!(second["policy_snapshot"]["version"], 1);
+        let rejected = svc.review_approval(id, 2, false, "暂缓").await.unwrap();
+        assert_eq!(rejected["status"], "rejected");
+        assert_eq!(rejected["events"].as_array().unwrap().len(), 3);
+        assert!(matches!(
+            svc.review_approval(id, 3, true, "").await,
+            Err(Error::InvalidTransition)
+        ));
+    }
+    with_db(check).await;
+}
