@@ -225,8 +225,22 @@ async fn task_split_serializes_with_submission() {
             .unwrap()
             .id;
         worker.change(sub, 1, Accept).await.unwrap();
+        assert!(matches!(
+            worker.propose(proposal(Some(sub), boss, "向上派单")).await,
+            Err(TaskError::Forbidden)
+        ));
+        let (_, report) = org
+            .hire(
+                profile("乙"),
+                Assignment {
+                    manager_id: Some(a.snapshot().id),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
         let (split, submit) = tokio::join!(
-            worker.propose(proposal(Some(sub), boss, "地图规范")),
+            worker.propose(proposal(Some(sub), report.snapshot().id, "地图规范")),
             worker.change(sub, 2, Submit("地图".into()))
         );
         assert!(matches!(

@@ -299,6 +299,22 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 
 暂停任职时不能操作收件箱，恢复后可继续处理。重新入职使用新收件箱。当前仅实现消息接收事件，尚未接入运行时唤醒、任务和会议。
 
+## 员工 Harness 接入
+
+所有者使用管理令牌向 `POST /v1/employments/{id}/tokens` 提交 `{}` 或 `{"ttl_seconds":3600}`，并提供 `Idempotency-Key`。员工使用返回的 Bearer 令牌调用 `/employee/v1`。签发和撤销都会记录审计。明文只返回一次，同一键重试会得到 `already_issued: true`。若首次响应丢失，所有者可向 `POST /v1/employments/{id}/tokens/revoke` 提交新的幂等键，撤销该任职的全部令牌，再用新键签发。迁移 0012 清理旧响应中的明文，升级前签发的令牌建议轮换。
+
+创建总任务（`POST /owner/v1/tasks`）、子任务（`POST /employee/v1/tasks/{id}/subtasks`）和用人需求（`POST /employee/v1/hiring-requests`）时，建议每个逻辑请求使用唯一的 `Idempotency-Key`。同一人类或任职用相同键和参数重试时返回已有资源的当前状态，仍检查可见性。参数冲突返回 409。为兼容旧客户端，省略键时每次均新建。
+
+总任务验收人使用 `/owner/v1/tasks/{id}`，子任务验收人使用 `/employee/v1/tasks/{id}`，在路径后追加以下操作并发送 POST。所有操作均须提供当前任务版本 `expected`。
+
+| 操作 | 额外字段 | 用途 |
+|---|---|---|
+| `/revise` | `candidate`、`objective`、`criteria` | 拒绝后在原任务上重新提议，或与现任负责人协商修改范围 |
+| `/offer-transfer` | `candidate` | 邀请他人接手，接受前原负责人继续负责 |
+| `/cancel-transfer` | 无 | 撤销尚未接受的转交 |
+
+员工只能向当前在职直属下属派单，接受提议或转交时再次检查关系。自动规划发现空缺时，在保存等待状态的同一事务中创建用人需求。同一负责人、同一任务、相同岗位描述只保留一条自动生成的待处理需求。所有者可通过 `GET /v1/hiring-requests?status=pending` 查阅，招聘和标记处理结果仍由所有者决定。
+
 ## 第四阶段 · 任务与交付责任
 
 可信调用方将人类所有者或员工当前任职绑定到 [TaskService](crates/application/src/task.rs)。参与者通过 `tasks()` 查询自己受邀、负责或验收的任务。通过 `history(id)` 查看该任务的协商记录、版本快照、提交成果和退回原因。没有向上级自动开放整棵任务树。
@@ -320,6 +336,47 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 
 服务启动时及此后每分钟检查当天日程。到点后按有效任职和日期生成持久化提醒，同日重启会补发且不重复，不跨日补发。变更制度不撤销已经生成的提醒。员工用 `reminder(日期)` 查本人提醒时间。尚未自动唤醒模型、提交日报或逐级汇总。
 
+## 需求分配与独立执行
+
+迁移 `0013_task_context.sql` 增加结构化任务。会议可传入完整原题。派单者选择原文片段，执行阶段由 [ContextBuilder](crates/application/src/context.rs) 生成独立输入。参见 [SVG 示例](apps/server/examples/svg_trial.rs) 和 [独立执行测试](crates/persistence/tests/postgres/runtime.rs)。
+
+### 1. 保存原始需求
+
+所有者调用 `PUT /owner/v1/requirements/{uuid}/versions/1`。UUID 由调用方生成，同一版本重放相同内容会成功，改写或跳号返回 412。片段须按原文顺序出现、非空且不重叠，键由 1 至 64 个英文字母、数字、下划线或连字符组成。会议专属背景可以留在原文中，不选为工作输入。
+
+```json
+{
+  "content": "绘制鹈鹕骑车的精细插画。求解糖果问题。会上确定交接方式。",
+  "fragments": [
+    {"key":"scene","text":"绘制鹈鹕骑车的精细插画。"},
+    {"key":"math","text":"求解糖果问题。"}
+  ]
+}
+```
+
+### 2. 选择任务输入
+
+`POST /owner/v1/tasks` 保留 `candidate`、`objective`、`criteria`，可附加以下 `brief` 字段。将示例 UUID 替换为第一步的需求 ID。
+
+```json
+{
+  "source":{"id":"2dca391e-92ee-48ed-92a6-b22a6668808b","version":1},
+  "refs":["scene","math"],
+  "outputs":["result.svg","答案说明"],
+  "checks":[{"origin":"technical","level":"required","text":"交付文件可打开"}]
+}
+```
+
+`POST /employee/v1/tasks/{id}/subtasks` 和自动规划的每个工作包沿用父任务的版本，只能引用父任务已授权的键，必须省略 `source`。例如美术子任务使用 `{"refs":["scene"],"outputs":["result.svg"]}`。`checks` 可选。`origin` 支持 `manager`、`meeting`、`technical`。`required` 进入执行提示，`preferred` 保留在说明中，默认不注入执行。目标和基础验收条件仍由派单者填写，建议简短描述结果，把实现方法留给执行人。
+
+按原文顺序解析后固定快照。新版本不改变旧任务。`revise` 只修改目标、基础验收条件或候选人，换原始需求版本须另建任务。参与者可以通过 `GET /employee/v1/tasks/{id}/brief` 或 `GET /owner/v1/tasks/{id}/brief` 查看本任务的说明。老任务返回 `null`，仍走原来的派单流程。
+
+自动规划会在落库前检查全部工作包覆盖当前授权输入，并拒绝重复包。手动逐项派单在有子任务的父任务提交时检查覆盖。系统按片段键核对范围，无法判断自然语言是否错误转述，也无法发现最初没有被选入的需求。第一版对额外说明采用 2048 个 Unicode 字符的合计上限，统计目标、基础验收条件、交付项和补充条件。超限或逐字夹带未选片段会拒绝派单。原文不占这个额度，也不会被截断。
+
+### 3. 独立执行
+
+结构化 `Work::Execute` 使用简短系统提示和纯文本工作要求，只恢复同一运行的进度。首次不附加会议发言、收件箱、历史记忆、人员名单或管理协议。模型返回非空纯文本且正常停止时，框架保存为运行结果。业务提交和验收仍由外部调用方分别触发。此模式不会把模型返回的 JSON 当作管理命令。`dsh-poc/test_item_runner.py` 独立运行，尚未接入这条 Rust 调度路径。
+
 ## 第六阶段 · 共享模型时间片调度
 
 默认不开启推理。参照 [.env.example](.env.example) 设置服务进程环境变量，重启生效。每个数据库只启用一个调度实例，并发限制在单进程内生效。
@@ -333,15 +390,16 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 | RUNTIME_SLICE_SECONDS | 300 | 员工连续决策时间，已发出的请求可跨片完成 |
 | RUNTIME_TIMEOUT_SECONDS | 180 | 单次请求超时，独立于时间片 |
 
-可信调用方通过 [RuntimeStore](crates/application/src/runtime.rs) 的 `enqueue(任职, Work)` 提交工作，按任职和返回的 ID 调用 `status` 读取结果。模型返回的消息正文应为 JSON，例如 `{"action":"continue","progress":"接口已确认，下一步编写测试"}`。
+可信调用方通过 [RuntimeStore](crates/application/src/runtime.rs) 的 `enqueue(任职, Work)` 提交工作，按任职和返回的 ID 调用 `status` 读取结果。旧版执行任务仍使用 JSON 进度协议，例如 `{"action":"continue","progress":"接口已确认，下一步编写测试"}`。
 
 | 工作阶段 | 模型获得的业务输入 |
 |---|---|
-| Meeting | 议题与协作接口，仅协调分工、人员和交接 |
+| Meeting | 可共享完整原题，讨论职责、人员、接口和交接 |
 | Plan | 本任务目标、验收条件、启动会状态、在职直属员工的任职 ID 与岗位，用于委派和提出增员需求 |
-| Execute | 仅本人已接手的叶子任务目标与验收条件。部门负责人和带在职下属的管理者不能进入此模式 |
+| Execute | 本人已接手的叶子任务、授权原文和必要交付要求。部门负责人和带在职下属的管理者不能进入此模式 |
 | Review | 直接验收人获得指定任务的交付物和验收约定 |
 | Integrate | 父任务负责人获得已全部验收完成的直接子任务交付物 |
+| Reflect | 仅已完成任务的执行人可发起，读取本任务和正式成果，不自动写入记忆 |
 
 任务阶段只接收任务 ID。创建子任务时应把必要的输入和接口写在本项约定中，不能整段复制原始需求或会议聊天。系统不会自动附加会议记录、兄弟任务或其他员工的推理。运行时分别保存进度，任务版本、责任或任职失效后不再调度旧工作。迁移前没有阶段标记的旧工作保留，须按新入口重新发起。
 

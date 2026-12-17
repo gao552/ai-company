@@ -1,5 +1,8 @@
 //! Trusted callers bind either the human owner or a current employment.
-use crate::ports::StoreError;
+use crate::{
+    context::{Requirement, ResolvedBrief, Source, TaskBrief},
+    ports::StoreError,
+};
 use ai_company_domain::{
     identity::TaskId,
     task::{Action, Participant, Task, TransitionError},
@@ -58,7 +61,20 @@ pub type Result<T> = std::result::Result<T, TaskError>;
 
 #[async_trait]
 pub trait TaskStore: Sync {
-    async fn propose(&self, actor: Participant, proposal: Proposal) -> Result<Task>;
+    async fn publish_requirement(
+        &self,
+        actor: Participant,
+        source: Source,
+        requirement: Requirement,
+    ) -> Result<()>;
+    async fn task_brief(&self, actor: Participant, id: TaskId) -> Result<Option<ResolvedBrief>>;
+    async fn propose(
+        &self,
+        actor: Participant,
+        key: Option<&str>,
+        proposal: Proposal,
+        brief: Option<TaskBrief>,
+    ) -> Result<Task>;
     async fn change(
         &self,
         actor: Participant,
@@ -81,6 +97,17 @@ impl<'a> TaskService<'a> {
     }
 
     pub async fn propose(&self, p: Proposal) -> Result<Task> {
+        self.propose_with_key(None, p).await
+    }
+    pub async fn propose_with_key(&self, key: Option<&str>, p: Proposal) -> Result<Task> {
+        self.propose_brief(key, p, None).await
+    }
+    pub async fn propose_brief(
+        &self,
+        key: Option<&str>,
+        p: Proposal,
+        brief: Option<TaskBrief>,
+    ) -> Result<Task> {
         if p.objective.trim().is_empty()
             || p.criteria.trim().is_empty()
             || self.actor == Participant::Employee(p.candidate)
@@ -91,7 +118,7 @@ impl<'a> TaskService<'a> {
         if p.parent.is_none() != matches!(self.actor, Participant::Human(_)) {
             return Err(TaskError::Forbidden);
         }
-        self.store.propose(self.actor, p).await
+        self.store.propose(self.actor, key, p, brief).await
     }
 
     pub async fn change(&self, id: TaskId, expected: i32, action: Action) -> Result<Task> {

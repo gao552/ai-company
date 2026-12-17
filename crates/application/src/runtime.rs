@@ -1,5 +1,8 @@
 //! Execution inputs come from the accepted task, never from a meeting transcript.
-use crate::ports::StoreResult;
+use crate::{
+    context::{child_brief, ResolvedBrief, TaskBrief},
+    ports::StoreResult,
+};
 use ai_company_domain::identity::TaskId;
 use ai_company_domain::{AgentId, EmploymentId};
 use async_trait::async_trait;
@@ -18,6 +21,8 @@ pub struct Package {
     pub owner: Target,
     pub objective: String,
     pub criteria: String,
+    #[serde(default)]
+    pub brief: Option<TaskBrief>,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -52,6 +57,35 @@ impl Delegation {
         Ok(plan)
     }
 
+    pub fn resolve_briefs(
+        &self,
+        parent: Option<&ResolvedBrief>,
+    ) -> Result<Vec<Option<ResolvedBrief>>, &'static str> {
+        let mut covered = HashSet::new();
+        let mut packages = HashSet::new();
+        let mut result = Vec::new();
+        for package in &self.packages {
+            let brief = child_brief(parent, package.brief.as_ref())?;
+            if let Some(b) = &brief {
+                b.validate_scope(
+                    &package.objective,
+                    &package.criteria,
+                    &parent.ok_or("缺少上级任务说明")?.inputs,
+                )?;
+                let keys: Vec<_> = b.inputs.iter().map(|f| f.key.clone()).collect();
+                covered.extend(keys.iter().cloned());
+                if !packages.insert((package.objective.trim(), keys, b.outputs.clone())) {
+                    return Err("不能重复分派相同工作包。");
+                }
+            }
+            result.push(brief);
+        }
+        if parent.is_some_and(|b| b.inputs.iter().any(|f| !covered.contains(&f.key))) {
+            return Err("分工遗漏了当前任务的需求片段。");
+        }
+        Ok(result)
+    }
+
     pub fn vacancies(&self) -> bool {
         self.packages
             .iter()
@@ -66,6 +100,7 @@ pub enum Work<'a> {
     Execute(TaskId),
     Review(TaskId),
     Integrate(TaskId),
+    Reflect(TaskId),
 }
 
 impl Work<'_> {
@@ -75,6 +110,7 @@ impl Work<'_> {
             Self::Plan(id) => ("plan", Some(id)),
             Self::Execute(id) => ("execute", Some(id)),
             Self::Review(id) => ("review", Some(id)),
+            Self::Reflect(id) => ("reflect", Some(id)),
             Self::Integrate(id) => ("integrate", Some(id)),
         }
     }

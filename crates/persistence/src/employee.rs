@@ -69,6 +69,8 @@ fn decode_hiring(row: PgRow) -> HiringRequest {
 
 pub(crate) async fn issue_token_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    owner: HumanId,
+    request_id: Uuid,
     employment: EmploymentId,
     ttl_seconds: i64,
 ) -> StoreResult<Option<String>> {
@@ -94,11 +96,22 @@ pub(crate) async fn issue_token_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
+    credential_audit(
+        tx,
+        owner,
+        request_id,
+        employment,
+        "employee_token.issued",
+        json!({"ttl_seconds":ttl_seconds}),
+    )
+    .await?;
     Ok(Some(token))
 }
 
 pub(crate) async fn revoke_tokens_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    owner: HumanId,
+    request_id: Uuid,
     employment: EmploymentId,
 ) -> StoreResult<bool> {
     let exists = sqlx::query("SELECT id FROM employments WHERE id=$1")
@@ -109,7 +122,7 @@ pub(crate) async fn revoke_tokens_in_tx(
     if exists.is_none() {
         return Ok(false);
     }
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE employee_credentials SET revoked_at = clock_timestamp()
         WHERE employment_id = $1 AND revoked_at IS NULL",
     )
@@ -117,7 +130,31 @@ pub(crate) async fn revoke_tokens_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
+    credential_audit(
+        tx,
+        owner,
+        request_id,
+        employment,
+        "employee_token.revoked",
+        json!({"count":result.rows_affected()}),
+    )
+    .await?;
     Ok(true)
+}
+
+async fn credential_audit(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: HumanId,
+    request_id: Uuid,
+    employment: EmploymentId,
+    action: &str,
+    detail: serde_json::Value,
+) -> StoreResult<()> {
+    sqlx::query("INSERT INTO audit_records(actor_type,actor_human_id,action,target_type,target_id,after,request_id)
+        VALUES ('human',$1,$2,'employment',$3,$4,$5)")
+        .bind(owner.into_uuid()).bind(action).bind(employment.into_uuid()).bind(detail).bind(request_id)
+        .execute(&mut **tx).await.map_err(db_error)?;
+    Ok(())
 }
 
 pub(crate) async fn list_hiring_in_tx(
@@ -226,7 +263,9 @@ impl EmployeeCredentialStore for Database {
         }
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         require_owner(&mut tx, owner).await?;
-        let Some(token) = issue_token_in_tx(&mut tx, employment, ttl_seconds).await? else {
+        let Some(token) =
+            issue_token_in_tx(&mut tx, owner, Uuid::new_v4(), employment, ttl_seconds).await?
+        else {
             return Err(EmployeeToolError::NotFound);
         };
         tx.commit().await.map_err(db_error)?;
@@ -236,7 +275,7 @@ impl EmployeeCredentialStore for Database {
     async fn revoke_employee_tokens(&self, owner: HumanId, employment: EmploymentId) -> Result<()> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         require_owner(&mut tx, owner).await?;
-        if !revoke_tokens_in_tx(&mut tx, employment).await? {
+        if !revoke_tokens_in_tx(&mut tx, owner, Uuid::new_v4(), employment).await? {
             return Err(EmployeeToolError::NotFound);
         }
         tx.commit().await.map_err(db_error)?;
@@ -311,38 +350,38 @@ impl HiringRequestStore for Database {
                 return Err(EmployeeToolError::NotFound);
             }
         }
-        let row = sqlx::query(
-            "INSERT INTO hiring_requests(requester_employment_id, related_task_id, role_title, skills_required, reason)
-            VALUES ($1, $2, $3, $4, $5)
-            RETURNING *",
-        )
-        .bind(actor.into_uuid())
-        .bind(draft.related_task_id.map(TaskId::into_uuid))
-        .bind(draft.role_title.trim())
-        .bind(draft.skills_required.trim())
-        .bind(draft.reason.trim())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        let req = decode_hiring(row);
-        sqlx::query(
-            "INSERT INTO audit_records(actor_type, actor_agent_id, action, target_type, target_id, after, reason)
-            VALUES ('agent', $1, 'hiring_request.submitted', 'hiring_request', $2, $3, $4)",
-        )
-        .bind(agent_id)
-        .bind(req.id)
-        .bind(json!({
-            "requester_employment_id": actor.to_string(),
-            "related_task_id": req.related_task_id.map(|t| t.to_string()),
-            "role_title": req.role_title,
-            "skills_required": req.skills_required,
-            "status": req.status.as_str(),
-            "version": req.version,
-        }))
-        .bind(&req.reason)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+        let id = Uuid::new_v4();
+        if let Some(key) = draft.key {
+            let payload = json!([
+                "hiring",
+                draft.related_task_id.map(TaskId::into_uuid),
+                draft.role_title,
+                draft.skills_required,
+                draft.reason
+            ]);
+            if let Some(existing) = crate::repository::reserve_tool(
+                &mut tx,
+                "employment",
+                actor.into_uuid(),
+                key,
+                payload,
+                id,
+            )
+            .await?
+            {
+                return sqlx::query(
+                    "SELECT * FROM hiring_requests WHERE id=$1 AND requester_employment_id=$2",
+                )
+                .bind(existing)
+                .bind(actor.into_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .map(decode_hiring)
+                .ok_or(EmployeeToolError::NotFound);
+            }
+        }
+        let req = insert_hiring(&mut tx, id, actor, agent_id, draft).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(req)
     }
@@ -397,4 +436,46 @@ impl HiringRequestStore for Database {
         tx.commit().await.map_err(db_error)?;
         Ok(updated)
     }
+}
+
+pub(super) async fn insert_hiring(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    actor: EmploymentId,
+    agent_id: Uuid,
+    draft: HiringRequestDraft<'_>,
+) -> StoreResult<HiringRequest> {
+    let row = sqlx::query(
+            "INSERT INTO hiring_requests(id,requester_employment_id, related_task_id, role_title, skills_required, reason)
+            VALUES ($6, $1, $2, $3, $4, $5)
+            RETURNING *",
+        )
+        .bind(actor.into_uuid())
+        .bind(draft.related_task_id.map(TaskId::into_uuid))
+        .bind(draft.role_title.trim())
+        .bind(draft.skills_required.trim())
+        .bind(draft.reason.trim()).bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    let req = decode_hiring(row);
+    sqlx::query(
+            "INSERT INTO audit_records(actor_type, actor_agent_id, action, target_type, target_id, after, reason)
+            VALUES ('agent', $1, 'hiring_request.submitted', 'hiring_request', $2, $3, $4)",
+        )
+        .bind(agent_id)
+        .bind(req.id)
+        .bind(json!({
+            "requester_employment_id": actor.to_string(),
+            "related_task_id": req.related_task_id.map(|t| t.to_string()),
+            "role_title": req.role_title,
+            "skills_required": req.skills_required,
+            "status": req.status.as_str(),
+            "version": req.version,
+        }))
+        .bind(&req.reason)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    Ok(req)
 }

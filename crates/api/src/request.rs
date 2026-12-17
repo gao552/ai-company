@@ -20,7 +20,7 @@ pub type Context<T> = Extension<Arc<RequestStore<T>>>;
 #[derive(Clone, Copy)]
 pub struct Version(pub i32);
 
-fn header<'a>(headers: &'a HeaderMap, key: &str) -> Result<Option<&'a str>, ApiError> {
+pub(crate) fn header<'a>(headers: &'a HeaderMap, key: &str) -> Result<Option<&'a str>, ApiError> {
     let mut values = headers.get_all(key).iter();
     let first = values
         .next()
@@ -118,15 +118,25 @@ pub async fn transaction<S: OrganizationStore + 'static>(
         return Ok(res);
     }
     if let Some(write) = write {
-        let (parts, body) = res.into_parts();
+        let (mut parts, body) = res.into_parts();
         let bytes = to_bytes(body, usize::MAX)
             .await
             .map_err(|_| ApiError(Status::INTERNAL_SERVER_ERROR, "INVALID_RESPONSE"))?;
-        let saved = SavedResponse {
+        let mut saved = SavedResponse {
             status: parts.status.as_u16().into(),
             body: serde_json::from_slice(&bytes)
                 .map_err(|_| ApiError(Status::INTERNAL_SERVER_ERROR, "INVALID_RESPONSE"))?,
         };
+        // A successful issuance can be acknowledged again, but never replay its secret.
+        if let Some(fields) = saved.body.as_object_mut() {
+            if fields.remove("token").is_some() {
+                parts.headers.insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+                fields.insert("already_issued".into(), true.into());
+            }
+        }
         scope
             .commit(Some((&write.key, &saved)))
             .await

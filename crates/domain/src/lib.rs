@@ -10,6 +10,7 @@ pub mod identity;
 pub mod memory;
 pub mod message;
 pub mod organization;
+pub mod requirement;
 pub mod task;
 
 pub use error::DomainError;

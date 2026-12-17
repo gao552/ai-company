@@ -1,6 +1,7 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
-    ports::StoreError,
+    context::{child_brief, Requirement, ResolvedBrief, Source, TaskBrief},
+    ports::{StoreError, StoreResult},
     task::{Event, Proposal, Result, TaskError, TaskStore},
 };
 use ai_company_domain::{
@@ -140,25 +141,60 @@ async fn record(
     Ok(())
 }
 
+async fn authorize_candidate(
+    tx: &mut Tx<'_>,
+    reviewer: Participant,
+    candidate: EmploymentId,
+) -> Result<()> {
+    if let Participant::Employee(manager) = reviewer {
+        sqlx::query("SELECT id FROM employments WHERE id=$1 AND manager_employment_id=$2 AND status='active' FOR SHARE")
+            .bind(candidate.into_uuid()).bind(manager.into_uuid()).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(TaskError::Forbidden)?;
+        Ok(())
+    } else {
+        authorize(tx, Participant::Employee(candidate)).await
+    }
+}
+
+pub(super) async fn validate_scope(
+    tx: &mut Tx<'_>,
+    brief: &ResolvedBrief,
+    objective: &str,
+    criteria: &str,
+) -> Result<()> {
+    // Check against every excluded original, including fragments that were
+    // already omitted several levels above this task. Never expose them to the caller.
+    let doc: sqlx::types::Json<Requirement> =
+        sqlx::query_scalar("SELECT document FROM requirement_versions WHERE id=$1 AND version=$2")
+            .bind(brief.source.id)
+            .bind(brief.source.version)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?;
+    brief
+        .validate_scope(objective, criteria, &doc.fragments)
+        .map_err(|_| TaskError::Invalid)
+}
+
 pub(super) async fn insert_proposal(
+    id: TaskId,
     tx: &mut Tx<'_>,
     actor: Participant,
     p: Proposal,
+    brief: Option<ResolvedBrief>,
 ) -> Result<Task> {
     let (human, _) = ids(actor);
-    authorize(tx, Participant::Employee(p.candidate)).await?;
-    let id = TaskId::generate();
+    authorize_candidate(tx, actor, p.candidate).await?;
     let parent = p.parent.map(TaskId::into_uuid);
     sqlx::query(
-        "INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,state,version)
-            VALUES($1,$2,$3,$4,$5,$6,'proposed',1)",
+        "INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,brief,state,version)
+            VALUES($1,$2,$3,$4,$5,$6,$7,'proposed',1)",
     )
     .bind(id.into_uuid())
     .bind(parent)
     .bind(human)
     .bind(p.objective)
     .bind(p.criteria)
-    .bind(p.candidate.into_uuid())
+    .bind(p.candidate.into_uuid()).bind(brief.map(sqlx::types::Json))
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
@@ -183,12 +219,95 @@ pub(super) async fn insert_proposal(
     Ok(task)
 }
 
+pub(super) async fn load_brief(tx: &mut Tx<'_>, id: Uuid) -> StoreResult<Option<ResolvedBrief>> {
+    let row: Option<sqlx::types::Json<ResolvedBrief>> =
+        sqlx::query_scalar("SELECT brief FROM tasks WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?;
+    Ok(row.map(|b| b.0))
+}
+
 #[async_trait]
 impl TaskStore for Database {
-    async fn propose(&self, actor: Participant, p: Proposal) -> Result<Task> {
+    async fn publish_requirement(
+        &self,
+        actor: Participant,
+        source: Source,
+        requirement: Requirement,
+    ) -> Result<()> {
+        let Participant::Human(owner) = actor else {
+            return Err(TaskError::Forbidden);
+        };
+        if source.version <= 0 || !requirement.valid() {
+            return Err(TaskError::Invalid);
+        }
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        authorize(&mut tx, actor).await?;
+        let inserted=sqlx::query("INSERT INTO requirement_versions(id,version,owner_id,document)
+            SELECT $1,$2,$3,$4 WHERE $2=1 OR EXISTS(SELECT 1 FROM requirement_versions WHERE id=$1 AND version=$2-1 AND owner_id=$3)
+            ON CONFLICT DO NOTHING")
+            .bind(source.id).bind(source.version).bind(owner.into_uuid()).bind(sqlx::types::Json(&requirement))
+            .execute(&mut *tx).await.map_err(db_error)?;
+        if inserted.rows_affected() == 0 {
+            let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM requirement_versions WHERE id=$1 AND version=$2 AND owner_id=$3 AND document=$4)")
+                .bind(source.id).bind(source.version).bind(owner.into_uuid()).bind(sqlx::types::Json(&requirement))
+                .fetch_one(&mut *tx).await.map_err(db_error)?;
+            if !same {
+                return Err(StoreError::StaleVersion.into());
+            }
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn task_brief(&self, actor: Participant, id: TaskId) -> Result<Option<ResolvedBrief>> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        authorize(&mut tx, actor).await?;
+        visible(&mut tx, actor, id).await?;
+        let brief = load_brief(&mut tx, id.into_uuid()).await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(brief)
+    }
+
+    async fn propose(
+        &self,
+        actor: Participant,
+        key: Option<&str>,
+        p: Proposal,
+        brief: Option<TaskBrief>,
+    ) -> Result<Task> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         authorize(&mut tx, actor).await?;
         let (human, employee) = ids(actor);
+        let id = TaskId::generate();
+        if let Some(key) = key {
+            let (kind, who) = match actor {
+                Participant::Human(h) => ("human", h.into_uuid()),
+                Participant::Employee(e) => ("employment", e.into_uuid()),
+            };
+            let mut payload = serde_json::json!([
+                "task",
+                p.parent.map(TaskId::into_uuid),
+                p.candidate.into_uuid(),
+                p.objective,
+                p.criteria,
+                p.dependencies
+                    .iter()
+                    .map(|d| d.into_uuid())
+                    .collect::<Vec<_>>()
+            ]);
+            if let Some(b) = &brief {
+                payload.as_array_mut().unwrap().push(serde_json::json!(b));
+            }
+            if let Some(existing) =
+                crate::repository::reserve_tool(&mut tx, kind, who, key, payload, id.into_uuid())
+                    .await?
+            {
+                return visible(&mut tx, actor, TaskId::from_uuid(existing)).await;
+            }
+        }
         if let Some(parent) = p.parent {
             let parent_row=sqlx::query("SELECT pending_kickoff FROM tasks WHERE id=$1 AND assignee=$2 AND state IN ('working','blocked') FOR UPDATE")
                 .bind(parent.into_uuid()).bind(employee).fetch_optional(&mut *tx).await.map_err(db_error)?
@@ -202,7 +321,24 @@ impl TaskStore for Database {
         } else if human.is_none() {
             return Err(TaskError::Forbidden);
         }
-        let task = insert_proposal(&mut tx, actor, p).await?;
+        let resolved = if let Some(parent) = p.parent {
+            let base = load_brief(&mut tx, parent.into_uuid()).await?;
+            child_brief(base.as_ref(), brief.as_ref()).map_err(|_| TaskError::Invalid)?
+        } else if let Some(b) = brief {
+            let source = b.source.as_ref().ok_or(TaskError::Invalid)?;
+            let doc:sqlx::types::Json<Requirement>=sqlx::query_scalar("SELECT document FROM requirement_versions WHERE id=$1 AND version=$2 AND owner_id=$3")
+                .bind(source.id).bind(source.version).bind(human).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(TaskError::NotFound)?;
+            Some(
+                b.resolve(source, &doc.fragments)
+                    .map_err(|_| TaskError::Invalid)?,
+            )
+        } else {
+            None
+        };
+        if let Some(b) = &resolved {
+            validate_scope(&mut tx, b, &p.objective, &p.criteria).await?;
+        }
+        let task = insert_proposal(id, &mut tx, actor, p, resolved).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(task)
     }
@@ -236,11 +372,47 @@ impl TaskStore for Database {
         } else {
             false
         };
+        if let Action::Revise {
+            objective,
+            criteria,
+            ..
+        } = &action
+        {
+            if let Some(b) = load_brief(&mut tx, id.into_uuid()).await? {
+                validate_scope(&mut tx, &b, objective, criteria).await?;
+            }
+        }
+        let revise = matches!(action, Action::Revise { .. });
+        let submitting = matches!(action, Action::Submit(_));
         let (event, note) = task.apply(actor, action, unfinished)?;
-        if let Some(next) = task.candidate.filter(|c| Some(*c) != original.candidate) {
-            authorize(&mut tx, Participant::Employee(next)).await?;
+        if submitting {
+            // Manual delegation is incremental. Check coverage once all
+            // children have been accepted, before committing parent delivery.
+            let missing: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                SELECT 1 FROM tasks p, jsonb_array_elements(p.brief->'inputs') f
+                WHERE p.id=$1 AND EXISTS (SELECT 1 FROM tasks WHERE parent_id=p.id)
+                AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id=p.id
+                    AND (c.brief->'inputs') @> jsonb_build_array(f)))",
+            )
+            .bind(id.into_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if missing {
+                return Err(TaskError::Unfinished);
+            }
+        }
+        if let Some(next) = task
+            .candidate
+            .filter(|c| revise || Some(*c) != original.candidate)
+        {
+            authorize_candidate(&mut tx, task.reviewer, next).await?;
         }
         if task.assignee != original.assignee {
+            if let Some(next) = task.assignee {
+                authorize_candidate(&mut tx, task.reviewer, next).await?;
+            }
             let conflict: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM tasks
                 WHERE parent_id=$1 AND state<>'completed' AND $2 IN (assignee,candidate))",

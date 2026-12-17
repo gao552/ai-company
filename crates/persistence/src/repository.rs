@@ -704,13 +704,21 @@ impl OrganizationTransaction for PgOrganization<'_> {
     }
     async fn issue_employee_token(
         &mut self,
+        owner: HumanId,
+        request_id: Uuid,
         employment: EmploymentId,
         ttl_seconds: i64,
     ) -> StoreResult<Option<String>> {
-        crate::employee::issue_token_in_tx(&mut self.tx, employment, ttl_seconds).await
+        crate::employee::issue_token_in_tx(&mut self.tx, owner, request_id, employment, ttl_seconds)
+            .await
     }
-    async fn revoke_employee_tokens(&mut self, employment: EmploymentId) -> StoreResult<bool> {
-        crate::employee::revoke_tokens_in_tx(&mut self.tx, employment).await
+    async fn revoke_employee_tokens(
+        &mut self,
+        owner: HumanId,
+        request_id: Uuid,
+        employment: EmploymentId,
+    ) -> StoreResult<bool> {
+        crate::employee::revoke_tokens_in_tx(&mut self.tx, owner, request_id, employment).await
     }
     async fn hiring_requests(
         &mut self,
@@ -739,4 +747,36 @@ impl OrganizationTransaction for PgOrganization<'_> {
     async fn rollback(self) -> StoreResult<()> {
         self.tx.rollback().await.map_err(db_error)
     }
+}
+
+// The reservation and resource creation commit together. A conflicting insert
+// waits for the first writer, then reads the committed resource ID.
+pub(super) async fn reserve_tool(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    actor: Uuid,
+    key: &str,
+    payload: serde_json::Value,
+    id: Uuid,
+) -> StoreResult<Option<Uuid>> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(payload.to_string().as_bytes()).to_vec();
+    let inserted = sqlx::query(
+        "INSERT INTO tool_requests(actor_kind,actor_id,request_key,fingerprint,resource_id)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+    )
+    .bind(kind)
+    .bind(actor)
+    .bind(key)
+    .bind(&digest)
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    if inserted.rows_affected() == 1 {
+        return Ok(None);
+    }
+    let existing=sqlx::query_scalar("SELECT resource_id FROM tool_requests WHERE actor_kind=$1 AND actor_id=$2 AND request_key=$3 AND fingerprint=$4")
+        .bind(kind).bind(actor).bind(key).bind(&digest).fetch_optional(&mut **tx).await.map_err(db_error)?;
+    existing.map(Some).ok_or(StoreError::IdempotencyConflict)
 }

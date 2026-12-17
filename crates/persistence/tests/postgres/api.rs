@@ -27,7 +27,11 @@ impl Client {
     ) -> Value {
         let mut req = Request::builder()
             .method(method)
-            .uri(format!("/v1/{path}"))
+            .uri(if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/v1/{path}")
+            })
             .header("content-type", "application/json");
         if !self.token.is_empty() {
             req = req.header("authorization", format!("Bearer {}", self.token));
@@ -338,6 +342,260 @@ async fn approval_api_enforces_authority_snapshots_and_replay() {
             .unwrap();
         c.request("GET", &url, "", None, Value::Null, 403).await;
         c.request("POST", &approve, "denied", Some(1), json!({}), 403)
+            .await;
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn employee_harness_round_trip() {
+    async fn check(db: &Database) {
+        let store = Arc::new(db.clone());
+        let app = management(store.clone())
+            .merge(ai_company_api::employee_tools(store.clone()))
+            .merge(ai_company_api::owner_tasks(store));
+        let owner = Client {
+            app: app.clone(),
+            token: db.init_owner("owner").await.unwrap(),
+        };
+        let org = owner
+            .post(
+                "company",
+                "init",
+                json!({"name":"Company","root_name":"HQ"}),
+            )
+            .await;
+        let pos = owner
+            .post("positions", "role", json!({"title":"staff"}))
+            .await;
+        let mut ids = vec![];
+        let mut clients = vec![];
+        for (name, manager) in [
+            ("boss", None),
+            ("a", Some(0usize)),
+            ("b", Some(0)),
+            ("c", Some(1)),
+        ] {
+            let manager = manager.map(|i| &ids[i]);
+            let hire=owner.post("agents",name,json!({"name":name,"assignment":{"department_id":org["root_department"]["id"],"position_id":pos["id"],"manager_employment_id":manager}})).await;
+            let id = hire["current"]["id"].as_str().unwrap().to_owned();
+            let path = format!("employments/{id}/tokens");
+            let key = format!("issue-{name}");
+            let issued = owner.post(&path, &key, json!({})).await;
+            let replay = owner.post(&path, &key, json!({})).await;
+            assert_eq!(replay["already_issued"], true);
+            assert!(replay.get("token").is_none());
+            clients.push(Client {
+                app: app.clone(),
+                token: issued["token"].as_str().unwrap().to_owned(),
+            });
+            ids.push(id);
+        }
+        let leaks: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM api_idempotency_keys WHERE response_body ? 'token'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(leaks, 0);
+        let lead = &clients[0];
+        let a = &clients[1];
+        let b = &clients[2];
+        let proposal =
+            |i: usize| json!({"candidate":ids[i],"objective":"build","criteria":"tested"});
+        let create = || owner.post("/owner/v1/tasks", "main", proposal(0));
+        let (task, replay) = tokio::join!(create(), create());
+        assert_eq!(task, replay);
+        owner
+            .request("POST", "/owner/v1/tasks", "main", None, proposal(1), 409)
+            .await;
+        let root = format!("/employee/v1/tasks/{}", task["id"].as_str().unwrap());
+        lead.post(&format!("{root}/accept"), "", json!({"expected":1}))
+            .await;
+        lead.post(
+            &format!("{root}/kickoff"),
+            "",
+            json!({"expected":2,"minutes":"plan"}),
+        )
+        .await;
+        let split = format!("{root}/subtasks");
+        lead.request("POST", &split, "child", None, proposal(3), 403)
+            .await;
+        let child = lead.post(&split, "child", proposal(1)).await;
+        assert_eq!(child, lead.post(&split, "child", proposal(1)).await);
+        let sub = format!("/employee/v1/tasks/{}", child["id"].as_str().unwrap());
+        a.post(
+            &format!("{sub}/decline"),
+            "",
+            json!({"expected":1,"reason":"busy"}),
+        )
+        .await;
+        let mut revise = proposal(3);
+        revise["expected"] = json!(2);
+        lead.request(
+            "POST",
+            &format!("{sub}/revise"),
+            "",
+            None,
+            revise.clone(),
+            403,
+        )
+        .await;
+        revise["candidate"] = json!(ids[2]);
+        lead.post(&format!("{sub}/revise"), "", revise).await;
+        b.post(&format!("{sub}/accept"), "", json!({"expected":3}))
+            .await;
+        lead.post(
+            &format!("{sub}/offer-transfer"),
+            "",
+            json!({"expected":4,"candidate":ids[1]}),
+        )
+        .await;
+        lead.post(&format!("{sub}/cancel-transfer"), "", json!({"expected":5}))
+            .await;
+        b.post(
+            &format!("{sub}/submit"),
+            "",
+            json!({"expected":6,"delivery":"done"}),
+        )
+        .await;
+        lead.post(
+            &format!("{sub}/review"),
+            "",
+            json!({"expected":7,"decision":"approve"}),
+        )
+        .await;
+        lead.post(
+            &format!("{root}/submit"),
+            "",
+            json!({"expected":3,"delivery":"done"}),
+        )
+        .await;
+        let result = owner
+            .post(
+                &format!("/owner/v1/tasks/{}/review", task["id"].as_str().unwrap()),
+                "",
+                json!({"expected":4,"decision":"approve"}),
+            )
+            .await;
+        assert_eq!(result["state"], "completed");
+        let draft = json!({"role_title":"dev","skills_required":"Rust","reason":"help"});
+        let req = || lead.post("/employee/v1/hiring-requests", "hire", draft.clone());
+        assert_eq!(req().await, req().await);
+        assert_eq!(
+            owner.get("hiring-requests").await.as_array().unwrap().len(),
+            1
+        );
+        owner
+            .post(
+                &format!("employments/{}/tokens/revoke", ids[0]),
+                "revoke",
+                json!({}),
+            )
+            .await;
+        lead.request("GET", "/employee/v1/me", "", None, Value::Null, 401)
+            .await;
+        let audits:i64=sqlx::query_scalar("SELECT count(*) FROM audit_records WHERE action IN ('employee_token.issued','employee_token.revoked')").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(audits, 5);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn immutable_requirement_versions_and_manual_brief_scope() {
+    async fn check(db: &Database) {
+        let store = Arc::new(db.clone());
+        let app = management(store.clone())
+            .merge(ai_company_api::employee_tools(store.clone()))
+            .merge(ai_company_api::owner_tasks(store));
+        let owner = Client {
+            app: app.clone(),
+            token: db.init_owner("owner").await.unwrap(),
+        };
+        let org = owner
+            .post(
+                "company",
+                "init",
+                json!({"name":"Company","root_name":"HQ"}),
+            )
+            .await;
+        let pos = owner
+            .post("positions", "role", json!({"title":"staff"}))
+            .await;
+        let hire = async |key: &str, manager: Value| {
+            let hire=owner.post("agents",key,json!({"name":key,"assignment":{"department_id":org["root_department"]["id"],"position_id":pos["id"],"manager_employment_id":manager}})).await;
+            let id = hire["current"]["id"].as_str().unwrap().to_owned();
+            let issued = owner
+                .post(
+                    &format!("employments/{id}/tokens"),
+                    &format!("token-{key}"),
+                    json!({}),
+                )
+                .await;
+            (
+                id,
+                Client {
+                    app: app.clone(),
+                    token: issued["token"].as_str().unwrap().to_owned(),
+                },
+            )
+        };
+        let (boss, lead) = hire("boss", Value::Null).await;
+        let (worker, member) = hire("member", json!(boss)).await;
+        let uid = uuid::Uuid::new_v4();
+        let publish = async |v: i32, text: &str, expected: u16| {
+            owner.request("PUT",&format!("/owner/v1/requirements/{uid}/versions/{v}"),"",None,
+            json!({"content":"画飞机，求整数","fragments":[{"key":"art","text":text},{"key":"math","text":"求整数"}]}),expected).await
+        };
+        publish(1, "编造", 422).await;
+        publish(2, "画飞机", 412).await;
+        let source = publish(1, "画飞机", 200).await;
+        publish(1, "画飞机", 200).await;
+        publish(1, "飞机", 412).await;
+        publish(2, "飞机", 200).await;
+        let mut proposal = json!({"candidate":boss,"objective":"部门任务","criteria":"双方验收",
+            "brief":{"source":source,"refs":["art"],"outputs":["作品"]}});
+        let task = owner
+            .post("/owner/v1/tasks", "root", proposal.clone())
+            .await;
+        proposal["brief"]["refs"] = json!(["math"]);
+        owner
+            .request("POST", "/owner/v1/tasks", "root", None, proposal, 409)
+            .await;
+        let path = format!("/employee/v1/tasks/{}", task["id"].as_str().unwrap());
+        lead.post(&format!("{path}/accept"), "", json!({"expected":1}))
+            .await;
+        lead.post(
+            &format!("{path}/kickoff"),
+            "",
+            json!({"expected":2,"minutes":"会议"}),
+        )
+        .await;
+        let split = format!("{path}/subtasks");
+        let mut child = json!({"candidate":worker,"objective":"绘图","criteria":"画面清晰"});
+        lead.request("POST", &split, "", None, child.clone(), 422)
+            .await;
+        child["brief"] = json!({"refs":["math"],"outputs":["作品"]});
+        lead.request("POST", &split, "", None, child.clone(), 422)
+            .await;
+        child["brief"] = json!({"source":source,"refs":["art"],"outputs":["作品"]});
+        lead.request("POST", &split, "", None, child.clone(), 422)
+            .await;
+        child["brief"] = json!({"refs":["art"],"outputs":["作品"]});
+        let mut copied = child.clone();
+        copied["criteria"] = json!("还要求整数");
+        lead.request("POST", &split, "sub", None, copied, 422).await;
+        let sub = lead.post(&split, "sub", child).await;
+        let brief = member
+            .get(&format!(
+                "/employee/v1/tasks/{}/brief",
+                sub["id"].as_str().unwrap()
+            ))
+            .await;
+        assert_eq!(brief["inputs"], json!([{"key":"art","text":"画飞机"}]));
+        assert_eq!(brief["source"], source);
+        member
+            .request("GET", &format!("{path}/brief"), "", None, Value::Null, 404)
             .await;
     }
     with_db(check).await;

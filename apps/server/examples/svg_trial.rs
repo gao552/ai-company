@@ -1,9 +1,10 @@
 #[path = "../src/runtime.rs"]
 mod runtime;
 use ai_company_application::{
+    context::{Fragment, Requirement, Source, TaskBrief},
     organization::{Assignment, EmployeeProfile, OrganizationService},
     runtime::{RuntimeStore, Work},
-    task::{Proposal, TaskService},
+    task::{Proposal, TaskService, TaskStore},
 };
 use ai_company_domain::{
     task::{Action::*, Participant::*},
@@ -89,20 +90,63 @@ async fn main() -> Result<()> {
     let vp = staff[0];
     let owner = TaskService::new(d, Human(human));
     let coordinator = TaskService::new(d, Employee(vp));
+    let original = include_str!("../../../dsh-poc/problem.txt").trim();
+    let (scene, tail) = original.split_once('“').expect("math opening quote");
+    let (math, tail) = tail.split_once('”').expect("math closing quote");
+    let (_, file) = tail.split_once("请把").expect("file requirement");
+    let (file, explain) = file.split_once("。").expect("answer requirement");
+    let fragments = [
+        ("scene", scene.trim()),
+        ("math", math),
+        ("file", file),
+        ("explain", explain),
+    ]
+    .into_iter()
+    .map(|(key, text)| Fragment {
+        key: key.into(),
+        text: text.into(),
+    })
+    .collect();
+    let source = Source::initial();
+    d.publish_requirement(
+        Human(human),
+        source.clone(),
+        Requirement {
+            content: original.into(),
+            fragments,
+        },
+    )
+    .await?;
+    let brief = |source, keys: &[&str], output: &str| {
+        Some(TaskBrief {
+            source,
+            refs: keys.iter().map(|s| s.to_string()).collect(),
+            outputs: vec![output.into()],
+            checks: vec![],
+        })
+    };
     let goal = "制作一张带有数学答案气泡的 SVG 插画";
     let interface="算法交付整数和证明，美术交付含可替换 answer 字段的 SVG，总办合成。请提出部门职责、接口与交付顺序建议，不讨论具体题目或画法。";
     let task = owner
-        .propose(Proposal {
-            parent: None,
-            candidate: vp,
-            objective: goal.into(),
-            criteria: "插画及数值分别验收，再整合".into(),
-            dependencies: vec![],
-        })
+        .propose_brief(
+            None,
+            Proposal {
+                parent: None,
+                candidate: vp,
+                objective: goal.into(),
+                criteria: "插画及数值分别验收，再整合".into(),
+                dependencies: vec![],
+            },
+            brief(
+                Some(source),
+                &["scene", "math", "file", "explain"],
+                "result.svg 和答案说明",
+            ),
+        )
         .await?;
     coordinator.change(task.id, 1, Accept).await?;
     let meeting = Work::Meeting {
-        topic: goal,
+        topic: original,
         interface,
     };
     let (a, b) = tokio::try_join!(
@@ -114,7 +158,7 @@ async fn main() -> Result<()> {
         d,
         vp,
         Work::Meeting {
-            topic: goal,
+            topic: original,
             interface: &combined,
         },
         "总办会议纪要",
@@ -124,20 +168,35 @@ async fn main() -> Result<()> {
         .change(task.id, 2, RecordKickoff(minutes))
         .await?;
     // The fixture supplies separate briefs, not a transcript or a suggested solution.
-    let briefs=[
-        ("苹果、桃子、西瓜的圆糖分别为7、9、8颗，星糖为7、6、4颗。求保证摸出异形苹果与桃子各一颗的最少数量。","交付整数及最坏情形证明"),
-        ("精细静态 SVG：孙悟空驾驶大型客机，鹈鹕在机翼上骑自行车，双翼托北极熊，秦始皇骑熊打螺丝。","交付可编辑图层，鹈鹕气泡留空并标记 id=answer")];
+    let briefs = [
+        (
+            "独立求解并说明理由",
+            "最少数量及其证明",
+            ["math", "explain"],
+            "整数及证明",
+        ),
+        (
+            "创作精细 SVG 插画",
+            "画面符合原始描述，鹈鹕气泡预留整数位置，供总办填入",
+            ["scene", "file"],
+            "result.svg",
+        ),
+    ];
     let mut plans = vec![];
-    for (i, (objective, criteria)) in briefs.iter().enumerate() {
+    for (i, (objective, criteria, keys, output)) in briefs.iter().enumerate() {
         let person = staff[i + 1];
         let sub = coordinator
-            .propose(Proposal {
-                parent: Some(task.id),
-                candidate: person,
-                objective: objective.to_string(),
-                criteria: criteria.to_string(),
-                dependencies: vec![],
-            })
+            .propose_brief(
+                None,
+                Proposal {
+                    parent: Some(task.id),
+                    candidate: person,
+                    objective: objective.to_string(),
+                    criteria: criteria.to_string(),
+                    dependencies: vec![],
+                },
+                brief(None, keys, output),
+            )
             .await?;
         let svc = TaskService::new(d, Employee(person));
         svc.change(sub.id, 1, Accept).await?;
@@ -150,7 +209,7 @@ async fn main() -> Result<()> {
     )?;
     println!(
         "{}",
-        json!({"label":"状态","progress":"用人方案已保存，等待人员安排。尚未提交正式招聘审批或启动执行。"})
+        json!({"label":"状态","progress":"用人方案已保存，等待人员安排。待招岗位已记录为用人需求，尚未启动执行。"})
     );
     Ok(())
 }

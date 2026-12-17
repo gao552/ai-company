@@ -5,6 +5,7 @@ use crate::{
     request::{Context, Version},
 };
 use ai_company_application::{
+    context::{Requirement, Source, TaskBrief},
     document::{DocumentService, DocumentStore, Reader},
     employee::{
         Colleague, EmployeeCredentialStore, EmployeePrincipal, EmployeeToolError, HiringRequest,
@@ -27,7 +28,7 @@ use ai_company_domain::{
 };
 use axum::{
     extract::{Path, Query, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{from_fn, from_fn_with_state, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -274,6 +275,7 @@ struct ReviewBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubtaskBody {
+    brief: Option<TaskBrief>,
     candidate: Uuid,
     objective: String,
     criteria: String,
@@ -424,25 +426,116 @@ async fn review_task<S: TaskStore>(
     apply_task_action(store.as_ref(), p.employment, id, body.expected, action).await
 }
 
+struct Reviewer(Participant);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Reviewer {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, ApiError> {
+        if let Some(p) = parts.extensions.get::<EmployeePrincipal>() {
+            return Ok(Self(Participant::Employee(p.employment)));
+        }
+        parts
+            .extensions
+            .get::<Principal>()
+            .filter(|p| p.owner)
+            .map(|p| Self(Participant::Human(p.human)))
+            .ok_or(ApiError(StatusCode::FORBIDDEN, "FORBIDDEN"))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviseBody {
+    expected: i32,
+    candidate: Uuid,
+    objective: String,
+    criteria: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferBody {
+    expected: i32,
+    candidate: Uuid,
+}
+
+async fn revise<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Reviewer(actor): Reviewer,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ReviseBody>,
+) -> Reply {
+    let action = Action::Revise {
+        candidate: EmploymentId::from_uuid(body.candidate),
+        objective: body.objective,
+        criteria: body.criteria,
+    };
+    let task = TaskService::new(store.as_ref(), actor)
+        .change(TaskId::from_uuid(id), body.expected, action)
+        .await?;
+    Ok(Json(task_json(&task)))
+}
+
+async fn offer_transfer<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Reviewer(actor): Reviewer,
+    Path(id): Path<Uuid>,
+    Json(body): Json<TransferBody>,
+) -> Reply {
+    let action = Action::OfferTransfer(EmploymentId::from_uuid(body.candidate));
+    let task = TaskService::new(store.as_ref(), actor)
+        .change(TaskId::from_uuid(id), body.expected, action)
+        .await?;
+    Ok(Json(task_json(&task)))
+}
+
+async fn cancel_transfer<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Reviewer(actor): Reviewer,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ExpectedBody>,
+) -> Reply {
+    let task = TaskService::new(store.as_ref(), actor)
+        .change(TaskId::from_uuid(id), body.expected, Action::CancelTransfer)
+        .await?;
+    Ok(Json(task_json(&task)))
+}
+
+fn creation_key(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+    let key = crate::request::header(headers, "idempotency-key")?;
+    if key.is_some_and(|k| k.trim().is_empty() || k.len() > 200) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY"));
+    }
+    Ok(key)
+}
+
 async fn delegate_subtask<S: TaskStore>(
     State(store): State<Arc<S>>,
     Extension(p): Extension<EmployeePrincipal>,
     Path(parent_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(body): Json<SubtaskBody>,
 ) -> Reply {
     let svc = TaskService::new(store.as_ref(), Participant::Employee(p.employment));
     let created = svc
-        .propose(Proposal {
-            parent: Some(TaskId::from_uuid(parent_id)),
-            candidate: EmploymentId::from_uuid(body.candidate),
-            objective: body.objective,
-            criteria: body.criteria,
-            dependencies: body
-                .dependencies
-                .into_iter()
-                .map(TaskId::from_uuid)
-                .collect(),
-        })
+        .propose_brief(
+            creation_key(&headers)?,
+            Proposal {
+                parent: Some(TaskId::from_uuid(parent_id)),
+                candidate: EmploymentId::from_uuid(body.candidate),
+                objective: body.objective,
+                criteria: body.criteria,
+                dependencies: body
+                    .dependencies
+                    .into_iter()
+                    .map(TaskId::from_uuid)
+                    .collect(),
+            },
+            body.brief,
+        )
         .await?;
     Ok(Json(task_json(&created)))
 }
@@ -662,6 +755,7 @@ struct PageQuery {
 async fn submit_hiring_request<S: HiringRequestStore>(
     State(store): State<Arc<S>>,
     Extension(p): Extension<EmployeePrincipal>,
+    headers: HeaderMap,
     Json(body): Json<HiringSubmitBody>,
 ) -> Reply {
     let svc = HiringRequestService::new(store.as_ref());
@@ -669,6 +763,7 @@ async fn submit_hiring_request<S: HiringRequestStore>(
         .submit(
             p.employment,
             HiringRequestDraft {
+                key: creation_key(&headers)?,
                 related_task_id: body.related_task_id.map(TaskId::from_uuid),
                 role_title: &body.role_title,
                 skills_required: &body.skills_required,
@@ -706,6 +801,10 @@ where
         .route("/me", get(me))
         .route("/roster", get(roster::<S>))
         .route("/tasks", get(tasks::<S>))
+        .route("/tasks/{id}/brief", get(task_brief::<S>))
+        .route("/tasks/{id}/revise", post(revise::<S>))
+        .route("/tasks/{id}/offer-transfer", post(offer_transfer::<S>))
+        .route("/tasks/{id}/cancel-transfer", post(cancel_transfer::<S>))
         .route("/tasks/{id}/history", get(task_history::<S>))
         .route("/tasks/{id}/accept", post(accept_task::<S>))
         .route("/tasks/{id}/decline", post(decline_task::<S>))
@@ -765,7 +864,12 @@ async fn issue_token<T: OrganizationTransaction>(
     }
     let mut tx = ctx.begin().await.map_err(EmployeeToolError::from)?;
     let token = tx
-        .issue_employee_token(EmploymentId::from_uuid(id), ttl)
+        .issue_employee_token(
+            ctx.human_id(),
+            ctx.request_id(),
+            EmploymentId::from_uuid(id),
+            ttl,
+        )
         .await
         .map_err(EmployeeToolError::from)?;
     ctx.finish(tx).await.map_err(EmployeeToolError::from)?;
@@ -783,7 +887,11 @@ async fn revoke_tokens<T: OrganizationTransaction>(
 ) -> Reply {
     let mut tx = ctx.begin().await.map_err(EmployeeToolError::from)?;
     let found = tx
-        .revoke_employee_tokens(EmploymentId::from_uuid(id))
+        .revoke_employee_tokens(
+            ctx.human_id(),
+            ctx.request_id(),
+            EmploymentId::from_uuid(id),
+        )
         .await
         .map_err(EmployeeToolError::from)?;
     ctx.finish(tx).await.map_err(EmployeeToolError::from)?;
@@ -866,6 +974,7 @@ pub(super) fn owner_routes<T: OrganizationTransaction + 'static>() -> Router {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnerProposeBody {
+    brief: Option<TaskBrief>,
     candidate: Uuid,
     objective: String,
     criteria: String,
@@ -883,17 +992,22 @@ async fn owner_list_tasks<S: TaskStore>(
 async fn owner_propose_task<S: TaskStore>(
     State(store): State<Arc<S>>,
     Extension(p): Extension<Principal>,
+    headers: HeaderMap,
     Json(body): Json<OwnerProposeBody>,
 ) -> Reply {
     let svc = TaskService::new(store.as_ref(), Participant::Human(p.human));
     let created = svc
-        .propose(Proposal {
-            parent: None,
-            candidate: EmploymentId::from_uuid(body.candidate),
-            objective: body.objective,
-            criteria: body.criteria,
-            dependencies: vec![],
-        })
+        .propose_brief(
+            creation_key(&headers)?,
+            Proposal {
+                parent: None,
+                candidate: EmploymentId::from_uuid(body.candidate),
+                objective: body.objective,
+                criteria: body.criteria,
+                dependencies: vec![],
+            },
+            body.brief,
+        )
         .await?;
     Ok(Json(task_json(&created)))
 }
@@ -945,15 +1059,46 @@ async fn owner_review_task<S: TaskStore>(
     Ok(Json(task_json(&updated)))
 }
 
+async fn publish_requirement<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path((id, version)): Path<(Uuid, i32)>,
+    Json(doc): Json<Requirement>,
+) -> Reply {
+    let source = Source { id, version };
+    store
+        .publish_requirement(Participant::Human(p.human), source.clone(), doc)
+        .await?;
+    Ok(Json(json!(source)))
+}
+
+async fn task_brief<S: TaskStore>(
+    State(store): State<Arc<S>>,
+    Reviewer(actor): Reviewer,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    Ok(Json(json!(
+        store.task_brief(actor, TaskId::from_uuid(id)).await?
+    )))
+}
+
 pub fn owner_tasks<S>(store: Arc<S>) -> Router
 where
     S: CredentialStore + TaskStore + 'static,
 {
     let routes = Router::new()
         .route(
+            "/requirements/{id}/versions/{version}",
+            axum::routing::put(publish_requirement::<S>),
+        )
+        .route(
             "/tasks",
             get(owner_list_tasks::<S>).post(owner_propose_task::<S>),
         )
+        .route("/tasks/{id}/brief", get(task_brief::<S>))
+        .route("/tasks/{id}/revise", post(revise::<S>))
+        .route("/tasks/{id}/offer-transfer", post(offer_transfer::<S>))
+        .route("/tasks/{id}/cancel-transfer", post(cancel_transfer::<S>))
         .route("/tasks/{id}/history", get(owner_task_history::<S>))
         .route("/tasks/{id}/review", post(owner_review_task::<S>))
         .with_state(store.clone())

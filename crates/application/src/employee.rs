@@ -103,6 +103,7 @@ pub struct HiringRequest {
 }
 
 pub struct HiringRequestDraft<'a> {
+    pub key: Option<&'a str>,
     pub related_task_id: Option<TaskId>,
     pub role_title: &'a str,
     pub skills_required: &'a str,

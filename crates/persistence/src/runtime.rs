@@ -1,5 +1,6 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
+    context::ContextBuilder,
     ports::{StoreError, StoreResult},
     runtime::{Delegation, Job, Outcome, RunStatus, RuntimeStore, Step, Target, Work},
     task::{Proposal, TaskError},
@@ -47,8 +48,19 @@ async fn delegate(
     let Ok(plan) = Delegation::validate(value, job.employment, &reports) else {
         return Ok("failed");
     };
-    if pending || plan.vacancies() {
-        return Ok("waiting");
+    let brief = crate::task::load_brief(tx, parent).await?;
+    let Ok(briefs) = plan.resolve_briefs(brief.as_ref()) else {
+        return Ok("failed");
+    };
+    // Validate the entire batch before producing hiring requests or proposals.
+    for (package, b) in plan.packages.iter().zip(&briefs) {
+        if let Some(b) = b {
+            match crate::task::validate_scope(tx, b, &package.objective, &package.criteria).await {
+                Ok(()) => {}
+                Err(TaskError::Store(err)) => return Err(err),
+                Err(_) => return Ok("failed"),
+            }
+        }
     }
     let already_split: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE parent_id=$1)")
@@ -59,11 +71,56 @@ async fn delegate(
     if already_split {
         return Ok("waiting");
     }
-    for package in plan.packages {
+    if plan.vacancies() {
+        let agent: Uuid = sqlx::query_scalar(
+            "SELECT agent_id FROM employments WHERE id=$1 AND status='active' FOR SHARE",
+        )
+        .bind(job.employment.into_uuid())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(StoreError::StaleVersion)?;
+        // The parent row lock serializes concurrent plans and retries for this task.
+        let mut roles = std::collections::BTreeMap::<&str, Vec<String>>::new();
+        for package in &plan.packages {
+            if let Target::Vacancy(role) = &package.owner {
+                roles
+                    .entry(role.trim())
+                    .or_default()
+                    .push(format!("{} — {}", package.objective, package.criteria));
+            }
+        }
+        for (role, work) in roles {
+            let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hiring_requests WHERE requester_employment_id=$1 AND related_task_id=$2 AND role_title=$3 AND status='pending')")
+                .bind(job.employment.into_uuid()).bind(parent).bind(role).fetch_one(&mut **tx).await.map_err(db_error)?;
+            if !pending {
+                crate::employee::insert_hiring(
+                    tx,
+                    Uuid::new_v4(),
+                    job.employment,
+                    agent,
+                    ai_company_application::employee::HiringRequestDraft {
+                        key: None,
+                        related_task_id: Some(TaskId::from_uuid(parent)),
+                        role_title: role,
+                        skills_required: role,
+                        reason: &work.join("\n"),
+                    },
+                )
+                .await?;
+            }
+        }
+        return Ok("waiting");
+    }
+    if pending {
+        return Ok("waiting");
+    }
+    for (package, brief) in plan.packages.into_iter().zip(briefs) {
         let Target::Report(id) = package.owner else {
             unreachable!()
         };
         crate::task::insert_proposal(
+            TaskId::generate(),
             tx,
             Participant::Employee(job.employment),
             Proposal {
@@ -73,6 +130,7 @@ async fn delegate(
                 criteria: package.criteria,
                 dependencies: vec![],
             },
+            brief,
         )
         .await
         .map_err(|e| match e {
@@ -95,8 +153,8 @@ impl RuntimeStore for Database {
             ),
             _ => {
                 let id = task.unwrap().into_uuid();
-                let (mut data, version): (serde_json::Value, i32) = sqlx::query_as(
-                    "SELECT jsonb_build_object('objective',objective,'criteria',criteria),version
+                let (objective, criteria, version): (String, String, i32) = sqlx::query_as(
+                    "SELECT objective,criteria,version
                      FROM tasks WHERE id=$1 FOR SHARE",
                 )
                 .bind(id)
@@ -104,6 +162,9 @@ impl RuntimeStore for Database {
                 .await
                 .map_err(db_error)?
                 .ok_or(StoreError::StaleVersion)?;
+                let brief = crate::task::load_brief(&mut tx, id).await?;
+                let mut data =
+                    ContextBuilder::assignment(work, &objective, &criteria, brief.as_ref());
                 match work {
                     Work::Plan(_) => {
                         data["direct_reports"] = reports(&mut tx, actor).await?;
@@ -116,8 +177,8 @@ impl RuntimeStore for Database {
                         .map_err(db_error)?
                         .into();
                     }
-                    Work::Review(_) => data["delivery"] = sqlx::query_scalar(
-                        "SELECT to_jsonb(delivery) FROM tasks WHERE id=$1 AND state='submitted'",
+                    Work::Review(_) | Work::Reflect(_) => data["delivery"] = sqlx::query_scalar(
+                        "SELECT to_jsonb(delivery) FROM tasks WHERE id=$1 AND state IN ('submitted','completed')",
                     )
                     .bind(id)
                     .fetch_optional(&mut *tx)

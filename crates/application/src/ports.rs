@@ -146,10 +146,17 @@ pub trait OrganizationTransaction: crate::approval::ApprovalRepository + Send + 
     async fn append_audit(&mut self, entry: &AuditEntry) -> StoreResult<()>;
     async fn issue_employee_token(
         &mut self,
+        owner: HumanId,
+        request_id: Uuid,
         employment: EmploymentId,
         ttl_seconds: i64,
     ) -> StoreResult<Option<String>>;
-    async fn revoke_employee_tokens(&mut self, employment: EmploymentId) -> StoreResult<bool>;
+    async fn revoke_employee_tokens(
+        &mut self,
+        owner: HumanId,
+        request_id: Uuid,
+        employment: EmploymentId,
+    ) -> StoreResult<bool>;
     async fn hiring_requests(
         &mut self,
         status: Option<crate::employee::HiringRequestStatus>,
