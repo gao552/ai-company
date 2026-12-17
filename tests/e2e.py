@@ -264,6 +264,31 @@ class OrganizationTests(unittest.TestCase):
         self.assertTrue(failed["result"]["error"])
         self.assertEqual(len(self.api("agents")), 12)
 
+    def test_restart_demo(self):
+        people = self.demo()
+        profile = {"name": "林远", "personality": "稳健"}
+        path = "agents/" + people["林远"]["agent_id"]
+        updated = self.api(path, profile, method="PATCH", version=1, key="update")
+        form = {"action": "agent.hired", "title": "测试申请", "reason": "新增岗位",
+                "payload": {"name": "新人", "assignment": {
+                    "department_id": people["张悦"]["department_id"],
+                    "position_id": people["张悦"]["position_id"],
+                    "manager_employment_id": people["许衡"]["id"]}}}
+        req = self.api("approvals", form)
+        review = "approvals/" + req["id"]
+        self.api(review + "/approve", {}, version=1)
+        self.api(review + "/execute", {}, version=2)
+        paths = ["company", "company/overview", "org-chart", "agents", "employments",
+                 "approval-policies", "approvals", review, "audit-records?limit=200"]
+        before = {p: self.api(p) for p in paths}
+        self.stop()
+        self.control("restart")
+        self.start()
+        self.assertEqual(self.api(path, profile, method="PATCH", version=1, key="update"), updated)
+        for p in paths:
+            with self.subTest(path=p):
+                self.assertEqual(self.api(p), before[p])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
