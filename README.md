@@ -4,6 +4,8 @@
 
 设计依据见 [第一阶段设计文档](docs/ai_company_framework_v0.2.md)。
 
+首次使用请看 [T09 验收指南](docs/stage1_acceptance.md)，包含从空库创建公司、招聘首位员工、验证幂等与审计的 PowerShell 示例，以及已知限制。
+
 ## 当前已实现
 
 - Cargo workspace：`domain` / `application` / `persistence` / `api` / `apps/server`
@@ -44,6 +46,9 @@
   - [人工审批](docs/approvals.md)，支持制度配置、逐步确认、驳回、撤回和执行
 - T08
   - 公司概览、部门和汇报关系聚合、示例公司与[端到端测试](tests/e2e.py)
+
+- T09
+  - [复现步骤、测试索引与已知限制](docs/stage1_acceptance.md)
 
 ## 环境要求
 
