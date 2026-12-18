@@ -1101,6 +1101,8 @@ pub(super) fn owner_routes<T: OrganizationTransaction + 'static>() -> Router {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnerProposeBody {
+    #[serde(default)]
+    autonomous: bool,
     brief: Option<TaskBrief>,
     candidate: Uuid,
     objective: String,
@@ -1124,7 +1126,7 @@ async fn owner_propose_task<S: TaskStore>(
 ) -> Reply {
     let svc = TaskService::new(store.as_ref(), Participant::Human(p.human));
     let created = svc
-        .propose_brief(
+        .propose_delivery(
             creation_key(&headers)?,
             Proposal {
                 parent: None,
@@ -1134,6 +1136,7 @@ async fn owner_propose_task<S: TaskStore>(
                 dependencies: vec![],
             },
             body.brief,
+            body.autonomous,
         )
         .await?;
     Ok(Json(task_json(&created)))

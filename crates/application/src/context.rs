@@ -208,6 +208,7 @@ impl ContextBuilder {
 #[serde(deny_unknown_fields)]
 struct ExecutionSnapshot {
     work_prompt: String,
+    delivery_keys: Option<Vec<String>>,
 }
 
 pub struct ModelInput {
@@ -227,7 +228,11 @@ impl ContextBuilder {
             user.push_str(&job.progress);
         }
         Some(ModelInput {
-            system: "独立完成以下任务，自主选择方法并自检。不得声称执行未提供的工具。",
+            system: if snapshot.delivery_keys.is_some() {
+                r#"独立完成任务并自检。交付文件用交付项原名作为相对路径，系统仅提交同名文件。其他交付项在最终 JSON 的 outputs 内逐项给出文本或整数。最终返回 {"progress":"交付说明","outputs":{}}，草稿不用提交。"#
+            } else {
+                "独立完成以下任务，自主选择方法并自检。不得声称执行未提供的工具。"
+            },
             user,
         })
     }

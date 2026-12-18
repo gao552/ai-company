@@ -115,12 +115,14 @@ async fn delegate(
     if pending {
         return Ok("waiting");
     }
+    let mut created = Vec::new();
     for (package, brief) in plan.packages.into_iter().zip(briefs) {
         let Target::Report(id) = package.owner else {
             unreachable!()
         };
+        let child = TaskId::generate();
         crate::task::insert_proposal(
-            TaskId::generate(),
+            child,
             tx,
             Participant::Employee(job.employment),
             Proposal {
@@ -128,15 +130,17 @@ async fn delegate(
                 candidate: EmploymentId::from_uuid(id),
                 objective: package.objective,
                 criteria: package.criteria,
-                dependencies: vec![],
+                dependencies: package.depends_on.iter().map(|&n| created[n]).collect(),
             },
             brief,
+            false,
         )
         .await
         .map_err(|e| match e {
             TaskError::Store(err) => err,
             _ => StoreError::StaleVersion,
         })?;
+        created.push(child);
     }
     Ok("done")
 }
@@ -153,24 +157,33 @@ impl RuntimeStore for Database {
             ),
             _ => {
                 let id = task.unwrap().into_uuid();
-                let (objective, criteria, version): (String, String, i32) = sqlx::query_as(
-                    "SELECT objective,criteria,version
+                let (objective, criteria, version, autonomous): (String, String, i32, bool) =
+                    sqlx::query_as(
+                        "SELECT objective,criteria,version,autonomous
                      FROM tasks WHERE id=$1 FOR SHARE",
-                )
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_error)?
-                .ok_or(StoreError::StaleVersion)?;
-                if matches!(work, Work::Execute(_)) {
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_error)?
+                    .ok_or(StoreError::StaleVersion)?;
+                if autonomous && !matches!(work, Work::Reflect(_)) {
+                    let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM autonomous_actions WHERE id=$1 AND version=$2 AND actor=$3 AND purpose=$4)
+                        OR EXISTS(SELECT 1 FROM scoped_runtime_jobs WHERE task_id=$1 AND task_version=$2 AND employment_id=$3 AND purpose=$4)")
+                        .bind(id).bind(version).bind(actor.into_uuid()).bind(purpose).fetch_one(&mut *tx).await.map_err(db_error)?;
+                    if !allowed {
+                        return Err(StoreError::StaleVersion);
+                    }
+                }
+                if autonomous || matches!(work, Work::Execute(_)) {
                     // Callers racing to start the same task revision share one session.
                     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 15))")
                         .bind(id.to_string())
                         .execute(&mut *tx)
                         .await
                         .map_err(db_error)?;
-                    if let Some(existing)=sqlx::query_scalar("SELECT id FROM scoped_runtime_jobs WHERE task_id=$1 AND employment_id=$2 AND purpose='execute' ORDER BY queue_position LIMIT 1")
-                        .bind(id).bind(actor.into_uuid()).fetch_optional(&mut *tx).await.map_err(db_error)? {
+                    if let Some(existing)=sqlx::query_scalar("SELECT id FROM scoped_runtime_jobs WHERE task_id=$1 AND employment_id=$2 AND purpose=$3 ORDER BY queue_position LIMIT 1")
+                        .bind(id).bind(actor.into_uuid()).bind(purpose).fetch_optional(&mut *tx).await.map_err(db_error)? {
                         tx.commit().await.map_err(db_error)?;
                         return Ok(existing);
                     }
@@ -178,8 +191,36 @@ impl RuntimeStore for Database {
                 let brief = crate::task::load_brief(&mut tx, id).await?;
                 let mut data =
                     ContextBuilder::assignment(work, &objective, &criteria, brief.as_ref());
+                if autonomous {
+                    data["delivery_keys"] = serde_json::json!(brief.as_ref().unwrap().outputs);
+                    if matches!(work, Work::Execute(_) | Work::Integrate(_)) {
+                        let previous: Option<serde_json::Value> = sqlx::query_scalar(
+                            "SELECT jsonb_build_object('reason',e.note,'outputs',s.outputs)
+                             FROM task_events e JOIN latest_submission s ON s.task_id=e.task_id
+                             WHERE e.task_id=$1 AND e.version=$2 AND e.action='return'",
+                        )
+                        .bind(id)
+                        .bind(version)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                        if let Some(previous) = previous {
+                            if let Some(serde_json::Value::String(text)) =
+                                data.get_mut("work_prompt")
+                            {
+                                text.push_str(&format!("\n\n退回意见与本人上次交付：{previous}"));
+                            } else {
+                                data["revision"] = previous;
+                            }
+                        }
+                    }
+                }
                 match work {
                     Work::Plan(_) => {
+                        if autonomous {
+                            data["minutes"]=sqlx::query_scalar::<_,String>("SELECT note FROM task_events WHERE task_id=$1 AND action='kickoff_minutes' ORDER BY version DESC LIMIT 1")
+                                .bind(id).fetch_optional(&mut *tx).await.map_err(db_error)?.into();
+                        }
                         data["direct_reports"] = reports(&mut tx, actor).await?;
                         data["pending_kickoff"] = sqlx::query_scalar::<_, bool>(
                             "SELECT pending_kickoff IS NOT NULL FROM tasks WHERE id=$1",

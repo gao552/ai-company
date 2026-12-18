@@ -74,6 +74,7 @@ pub trait TaskStore: Sync {
         key: Option<&str>,
         proposal: Proposal,
         brief: Option<TaskBrief>,
+        autonomous: bool,
     ) -> Result<Task>;
     async fn change(
         &self,
@@ -109,6 +110,19 @@ impl<'a> TaskService<'a> {
         p: Proposal,
         brief: Option<TaskBrief>,
     ) -> Result<Task> {
+        self.propose_delivery(key, p, brief, false).await
+    }
+
+    pub async fn propose_delivery(
+        &self,
+        key: Option<&str>,
+        p: Proposal,
+        brief: Option<TaskBrief>,
+        autonomous: bool,
+    ) -> Result<Task> {
+        if autonomous && (p.parent.is_some() || brief.is_none()) {
+            return Err(TaskError::Invalid);
+        }
         if p.objective.trim().is_empty()
             || p.criteria.trim().is_empty()
             || self.actor == Participant::Employee(p.candidate)
@@ -119,7 +133,9 @@ impl<'a> TaskService<'a> {
         if p.parent.is_none() != matches!(self.actor, Participant::Human(_)) {
             return Err(TaskError::Forbidden);
         }
-        self.store.propose(self.actor, key, p, brief).await
+        self.store
+            .propose(self.actor, key, p, brief, autonomous)
+            .await
     }
 
     pub async fn change(&self, id: TaskId, expected: i32, action: Action) -> Result<Task> {

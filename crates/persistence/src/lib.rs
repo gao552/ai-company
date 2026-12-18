@@ -1,6 +1,7 @@
 //! SQLx/PostgreSQL 持久化实现。
 
 mod approval;
+mod autonomous;
 mod calendar;
 mod credentials;
 mod delivery;

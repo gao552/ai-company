@@ -19,6 +19,8 @@ pub struct Delegation {
 #[serde(deny_unknown_fields)]
 pub struct Package {
     pub owner: Target,
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
     pub objective: String,
     pub criteria: String,
     #[serde(default)]
@@ -43,7 +45,15 @@ impl Delegation {
         if plan.packages.is_empty() {
             return Err("必须提出至少一个可独立交付的工作包。");
         }
-        for work in &plan.packages {
+        for (index, work) in plan.packages.iter().enumerate() {
+            let mut seen = HashSet::new();
+            if work
+                .depends_on
+                .iter()
+                .any(|&n| n >= index || !seen.insert(n))
+            {
+                return Err("depends_on 只能引用前面工作包的索引，从 0 开始且不可重复。");
+            }
             if work.objective.trim().is_empty() || work.criteria.trim().is_empty() {
                 return Err("每项须提供独立目标与验收条件。");
             }
@@ -96,6 +106,7 @@ impl Delegation {
 #[derive(Clone, Copy)]
 pub enum Work<'a> {
     Meeting { topic: &'a str, interface: &'a str },
+    Kickoff(TaskId),
     Plan(TaskId),
     Execute(TaskId),
     Review(TaskId),
@@ -107,6 +118,7 @@ impl Work<'_> {
     pub fn scope(self) -> (&'static str, Option<TaskId>) {
         match self {
             Self::Meeting { .. } => ("meeting", None),
+            Self::Kickoff(id) => ("kickoff", Some(id)),
             Self::Plan(id) => ("plan", Some(id)),
             Self::Execute(id) => ("execute", Some(id)),
             Self::Review(id) => ("review", Some(id)),

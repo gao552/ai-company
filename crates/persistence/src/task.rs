@@ -181,20 +181,21 @@ pub(super) async fn insert_proposal(
     actor: Participant,
     p: Proposal,
     brief: Option<ResolvedBrief>,
+    autonomous: bool,
 ) -> Result<Task> {
     let (human, _) = ids(actor);
     authorize_candidate(tx, actor, p.candidate).await?;
     let parent = p.parent.map(TaskId::into_uuid);
     sqlx::query(
-        "INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,brief,state,version)
-            VALUES($1,$2,$3,$4,$5,$6,$7,'proposed',1)",
+        "INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,brief,state,version,autonomous)
+            VALUES($1,$2,$3,$4,$5,$6,$7,'proposed',1,COALESCE((SELECT autonomous FROM tasks WHERE id=$2),$8))",
     )
     .bind(id.into_uuid())
     .bind(parent)
     .bind(human)
     .bind(p.objective)
     .bind(p.criteria)
-    .bind(p.candidate.into_uuid()).bind(brief.map(sqlx::types::Json))
+    .bind(p.candidate.into_uuid()).bind(brief.map(sqlx::types::Json)).bind(autonomous)
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
@@ -277,6 +278,7 @@ impl TaskStore for Database {
         key: Option<&str>,
         p: Proposal,
         brief: Option<TaskBrief>,
+        autonomous: bool,
     ) -> Result<Task> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         authorize(&mut tx, actor).await?;
@@ -300,6 +302,12 @@ impl TaskStore for Database {
             ]);
             if let Some(b) = &brief {
                 payload.as_array_mut().unwrap().push(serde_json::json!(b));
+            }
+            if autonomous {
+                payload
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"autonomous":true}));
             }
             if let Some(existing) =
                 crate::repository::reserve_tool(&mut tx, kind, who, key, payload, id.into_uuid())
@@ -338,7 +346,7 @@ impl TaskStore for Database {
         if let Some(b) = &resolved {
             validate_scope(&mut tx, b, &p.objective, &p.criteria).await?;
         }
-        let task = insert_proposal(id, &mut tx, actor, p, resolved).await?;
+        let task = insert_proposal(id, &mut tx, actor, p, resolved, autonomous).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(task)
     }

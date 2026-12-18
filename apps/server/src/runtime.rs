@@ -85,11 +85,11 @@ impl Settings {
 
     fn payload(&self, job: &Job) -> Result<Value> {
         let role=match job.purpose.as_str(){
-            "meeting"=>"只协商责任划分、资源、接口、依赖、验收和交接。不得解题、猜答案、制作交付物或组织相互复核。本次发言结束用 done。",
+            "meeting" | "kickoff"=>"只协商责任划分、资源、接口、依赖、验收和交接。不得解题、猜答案、制作交付物或组织相互复核。本次发言结束用 done。",
             "plan"=>r#"你是交付负责人，只分配工作、协调接口、验收和整合。你本人永远不是执行候选人，即使团队为空也不得认领建模、求解、绘制或其他制作工作。
 先判断一个执行者能否独立交付并自检。可以就只设一个工作包。仅在产物可独立验收时拆分，避免按思考步骤串联多人。验收由你负责，不额外安排同事互评、复算或专职复核。每包只写必要输入、产物与可验证条件，不能夹带你自己的答案或指定其他执行者。
 每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":"所需岗位和技能"}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
-若 assignment 中有 brief，每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标只写工作结果，criteria 只写必要验收要求，不转述会议、不预设创作方法或添加无关指标。无 brief 时不添加该字段。
+有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序。若 assignment 中有 brief，每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标只写工作结果，criteria 只写必要验收要求，不转述会议、不预设创作方法或添加无关指标。无 brief 时不添加该字段。
 返回示例（无 brief） {"packages":[{"owner":{"vacancy":"岗位和技能"},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
             "execute"=>"你独立执行本人任务。只按所给目标和验收条件完成并自检。缺少输入时用 wait 指明缺口，不向同事征集答案或参与平级互审。",
             "review"=>"你是本项交付的直接验收人。只核对交付物与验收条件，给出通过或退回及具体依据。不得代做、改写成果或安排平级员工互评。",
@@ -97,9 +97,14 @@ impl Settings {
             "integrate"=>"你是整合负责人。只整合已验收成果，检查约定接口和最终交付要求。存在缺口时列出需退回的事项，不代做子任务。",
             _=>anyhow::bail!("unknown work scope"),
         };
-        let format = if job.purpose == "plan" {
+        let autonomous = delivery_keys(job).is_some();
+        let format = if autonomous && job.purpose == "review" {
+            r#"仅返回 {"action":"approve","progress":"验收依据"} 或 {"action":"return","progress":"具体整改要求"}。"#
+        } else if autonomous && job.purpose == "integrate" {
+            r#"仅返回 {"action":"done","progress":"整合说明","outputs":{"交付项":"内容"}}，按 delivery_keys 完整给出文本或整数。无法整合时用 wait 说明缺口。"#
+        } else if job.purpose == "plan" {
             ""
-        } else if job.purpose == "meeting" {
+        } else if matches!(job.purpose.as_str(), "meeting" | "kickoff") {
             r#"仅返回 {"action":"done","progress":"本轮完整发言"}。待确认事项写入发言，由主持人决定是否安排下一轮。"#
         } else {
             "返回 JSON 对象，action 为 continue、wait 或 done，progress 为非空字符串，包含本次工作进度或结果。"
@@ -153,7 +158,11 @@ impl Settings {
     }
 
     async fn request(&self, job: &Job) -> Result<Step> {
-        Ok(parse_step(&self.send(&self.payload(job)?).await?, job))
+        let mut step = parse_step(&self.send(&self.payload(job)?).await?, job);
+        if job.purpose == "execute" && step.outcome == Outcome::Done {
+            finish_delivery(job, &mut step, &Default::default());
+        }
+        Ok(step)
     }
 
     // Only resolve file handles actually declared by this task. Never send
@@ -254,6 +263,7 @@ impl Settings {
             Ok(Turn::Finished(text)) => {
                 step.outcome = Outcome::Done;
                 step.progress = text;
+                finish_delivery(job, &mut step, session.files());
             }
             Err(_) => return Ok((step, None)),
         }
@@ -277,6 +287,44 @@ impl Settings {
         }
         Ok((self.request(job).await?, None))
     }
+}
+
+fn delivery_keys(job: &Job) -> Option<Vec<String>> {
+    let data: Value = serde_json::from_str(&job.prompt).ok()?;
+    serde_json::from_value(data.get("delivery_keys")?.clone()).ok()
+}
+
+fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files) {
+    let Some(keys) = delivery_keys(job) else {
+        return;
+    };
+    let answer: Value = serde_json::from_str(&step.progress).unwrap_or_default();
+    let Some(summary) = answer["progress"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+    else {
+        step.outcome = Outcome::Failed;
+        step.progress = "缺少有效交付说明".into();
+        return;
+    };
+    let mut outputs = json!({});
+    for key in keys {
+        let value = files
+            .get(&key)
+            .map(|text| json!(text))
+            .unwrap_or_else(|| answer["outputs"][&key].clone());
+        if !(value.is_i64()
+            || value
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0')))
+        {
+            step.outcome = Outcome::Failed;
+            step.progress = format!("缺少有效交付项：{key}");
+            return;
+        }
+        outputs[key] = value;
+    }
+    step.progress = json!({"progress":summary,"outputs":outputs}).to_string();
 }
 
 fn parse_step(raw: &Value, job: &Job) -> Step {
@@ -347,6 +395,23 @@ fn parse_step(raw: &Value, job: &Job) -> Step {
     let Some(progress) = result["progress"].as_str().filter(|s| !s.trim().is_empty()) else {
         return step;
     };
+    if delivery_keys(job).is_some() {
+        match (job.purpose.as_str(), result["action"].as_str()) {
+            ("review", Some("approve" | "return")) => {
+                step.outcome = Outcome::Done;
+                step.progress = result.to_string();
+                return step;
+            }
+            ("review", _) => return step,
+            ("integrate", Some("done")) => {
+                step.outcome = Outcome::Done;
+                step.progress = result.to_string();
+                finish_delivery(job, &mut step, &Default::default());
+                return step;
+            }
+            _ => {}
+        }
+    }
     step.outcome = match result["action"].as_str() {
         // One valid statement completes a turn. Only the chair can open another.
         Some("continue" | "wait" | "done") if job.purpose == "meeting" => Outcome::Done,
@@ -412,6 +477,9 @@ pub async fn run(db: Arc<Database>, config: Settings) {
         }
         if workers.len() >= config.slots {
             continue;
+        }
+        if let Err(error) = db.advance_deliveries().await {
+            tracing::error!(%error,"cannot advance autonomous deliveries");
         }
         match db.ready_agents().await {
             Ok(agents) => {
@@ -481,27 +549,27 @@ mod context_tests {
         assert_eq!(step.progress, "纯文本成果");
         server.abort();
     }
-    #[tokio::test]
-    async fn offline_employee_executes_tools_and_resumes_after_pause() {
-        use ai_company_application::{
-            context::{Fragment, Requirement, Source, TaskBrief},
-            organization::{Assignment, EmployeeProfile, OrganizationService},
-            ports::CredentialStore,
-            runtime::Work,
-            task::{Proposal, TaskService, TaskStore},
-        };
-        use ai_company_domain::task::{Action, Participant::*};
-        use sqlx::Executor;
+    use ai_company_application::{
+        context::{Fragment, Requirement, Source, TaskBrief},
+        organization::{Assignment, EmployeeProfile, OrganizationService},
+        ports::CredentialStore,
+        runtime::Work,
+        task::{Proposal, TaskService, TaskStore},
+    };
+    use ai_company_domain::task::{Action, Participant::*};
+    use sqlx::Executor;
 
-        let url = env::var("TEST_DATABASE_URL").expect("dedicated PostgreSQL test database");
-        // Run the first slice in a separate process. Only PostgreSQL survives its exit.
-        if env::var_os("TEST_HARNESS_CHILD").is_some() {
-            let db = Database::connect(&url, 2).await.unwrap();
-            let settings = Settings::load().unwrap().unwrap();
-            let agent = db.ready_agents().await.unwrap()[0];
-            run_slice(&db, &settings, agent).await.unwrap();
-            return;
-        }
+    async fn fixture(
+        url: &str,
+    ) -> (
+        Database,
+        String,
+        ai_company_domain::HumanId,
+        EmploymentId,
+        EmploymentId,
+        AgentId,
+        Source,
+    ) {
         let schema = format!("harness_{}", Source::initial().id.simple());
         let sep = if url.contains('?') { '&' } else { '?' };
         let db = Database::connect(&format!("{url}{sep}options[search_path]={schema}"), 4)
@@ -538,6 +606,7 @@ mod context_tests {
         let (_, boss) = hire(None, "manager").await;
         let (agent, emp) = hire(Some(boss.snapshot().id), "employee").await;
         let employee = emp.snapshot().id;
+        hire(Some(boss.snapshot().id), "second").await;
         let source = Source::initial();
         db.publish_requirement(
             Human(human),
@@ -552,6 +621,31 @@ mod context_tests {
         )
         .await
         .unwrap();
+
+        (
+            db,
+            schema,
+            human,
+            boss.snapshot().id,
+            employee,
+            agent.id,
+            source,
+        )
+    }
+    #[tokio::test]
+    async fn offline_employee_executes_tools_and_resumes_after_pause() {
+        let url = env::var("TEST_DATABASE_URL").expect("dedicated PostgreSQL test database");
+        // Run the first slice in a separate process. Only PostgreSQL survives its exit.
+        if env::var_os("TEST_HARNESS_CHILD").is_some() {
+            let db = Database::connect(&url, 2).await.unwrap();
+            let settings = Settings::load().unwrap().unwrap();
+            let agent = db.ready_agents().await.unwrap()[0];
+            run_slice(&db, &settings, agent).await.unwrap();
+            return;
+        }
+
+        let (db, schema, human, boss, employee, agent, source) = fixture(&url).await;
+        let sep = if url.contains('?') { '&' } else { '?' };
         let task = TaskService::new(&db, Human(human))
             .propose_brief(
                 None,
@@ -627,11 +721,11 @@ mod context_tests {
             expected,
         };
         let file = db
-            .save_file(boss.snapshot().id, None, draft("department", None))
+            .save_file(boss, None, draft("department", None))
             .await
             .unwrap();
         let shared = file["id"].as_str().unwrap();
-        let mut scope = db.next_job(agent.id).await.unwrap().unwrap();
+        let mut scope = db.next_job(agent).await.unwrap().unwrap();
         let handle = json!({"messages":[{"role":"tool","content":json!({"read_shared_file":shared}).to_string()}]});
         let mut request = handle.clone();
         Settings::resolve_shared(&db, &scope, &mut request)
@@ -645,7 +739,7 @@ mod context_tests {
             .unwrap();
         assert!(request.to_string().contains("部门授权内容"));
         db.save_file(
-            boss.snapshot().id,
+            boss,
             Some(shared.parse().unwrap()),
             draft("private", Some(1)),
         )
@@ -656,8 +750,8 @@ mod context_tests {
             .await
             .unwrap();
         assert!(!request.to_string().contains("部门授权内容"));
-        let old = db.next_job(agent.id).await.unwrap().unwrap();
-        assert!(db.pause(boss.snapshot().id, id).await.is_err());
+        let old = db.next_job(agent).await.unwrap().unwrap();
+        assert!(db.pause(boss, id).await.is_err());
         db.pause(employee, id).await.unwrap();
         db.resume(employee, id).await.unwrap();
         assert!(db.check_execution(&old).await.is_err());
@@ -687,21 +781,18 @@ mod context_tests {
         assert!(!files.to_string().contains("data:image"));
         settings.endpoint = format!("http://{addr}/reject").parse().unwrap();
         db.resume(employee, id).await.unwrap();
-        run_slice(&db, &settings, agent.id).await.unwrap();
+        run_slice(&db, &settings, agent).await.unwrap();
         let rejected = db.status(employee, id).await.unwrap().unwrap();
         assert_eq!(rejected.state, "waiting");
         assert!(rejected.progress.contains("image_url"));
         settings.endpoint = format!("http://{addr}/").parse().unwrap();
-        assert_eq!(
-            db.work_files(boss.snapshot().id, task.id).await.unwrap(),
-            json!([])
-        );
+        assert_eq!(db.work_files(boss, task.id).await.unwrap(), json!([]));
         db.resume(employee, id).await.unwrap();
-        run_slice(&db, &settings, agent.id).await.unwrap();
+        run_slice(&db, &settings, agent).await.unwrap();
         let status = db.status(employee, id).await.unwrap().unwrap();
         assert_eq!(status.state, "waiting");
         db.resume(employee, id).await.unwrap();
-        run_slice(&db, &settings, agent.id).await.unwrap();
+        run_slice(&db, &settings, agent).await.unwrap();
         let status = db.status(employee, id).await.unwrap().unwrap();
         assert_eq!(status.state, "done");
         assert_eq!(status.progress, "完成");
@@ -709,6 +800,191 @@ mod context_tests {
         assert_eq!(
             db.work_files(employee, task.id).await.unwrap()[0]["files"]["demo.txt"],
             "已修改"
+        );
+        server.abort();
+        db.pool()
+            .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn autonomous_delivery_with_revision_and_dependency() {
+        let (db, schema, human, boss, employee, _, source) =
+            fixture(&env::var("TEST_DATABASE_URL").unwrap()).await;
+        let root = TaskService::new(&db, Human(human))
+            .propose_delivery(
+                None,
+                Proposal {
+                    parent: None,
+                    candidate: boss,
+                    objective: "汇总文本".into(),
+                    criteria: "两份文件".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: Some(source),
+                    refs: vec!["a".into()],
+                    outputs: vec!["final".into()],
+                    checks: vec![],
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gateway = move |Json(body): Json<Value>| async move {
+            let text = body["messages"][1]["content"].as_str().unwrap();
+            let envelope = serde_json::from_str::<Value>(text).unwrap_or_default();
+            let data =
+                serde_json::from_str::<Value>(envelope["assignment"].as_str().unwrap_or("null"))
+                    .unwrap();
+            let answer = match envelope["purpose"].as_str() {
+                Some("kickoff") => json!({"action":"done","progress":"确认交接"}),
+                Some("plan") => {
+                    assert_eq!(
+                        data["minutes"]
+                            .as_str()
+                            .unwrap()
+                            .matches("确认交接")
+                            .count(),
+                        3
+                    );
+                    let owner = json!({"report":employee.into_uuid()});
+                    let other = data["direct_reports"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["name"] == "second")
+                        .unwrap();
+                    json!({"packages":[
+                        {"owner":owner,"objective":"第一份","criteria":"完整","brief":{"refs":["a"],"outputs":["one"]}},
+                        {"owner":{"report":other["id"]},"objective":"第二份","criteria":"完整","depends_on":[0],"brief":{"refs":["a"],"outputs":["two"]}}
+                    ]})
+                }
+                Some("review") => {
+                    assert!(!text.contains("private.tmp"));
+                    if data["outputs"]["one"] == "初稿" {
+                        json!({"action":"return","progress":"补齐末尾"})
+                    } else {
+                        json!({"action":"approve","progress":"合格"})
+                    }
+                }
+                Some("integrate") => {
+                    assert_eq!(data["deliveries"].as_array().unwrap().len(), 2);
+                    assert!(
+                        text.contains("定稿") && text.contains("第二项") && !text.contains("初稿")
+                    );
+                    json!({"action":"done","progress":"已整合","outputs":{"final":"定稿与第二项"}})
+                }
+                None if body["messages"].as_array().unwrap().len() == 2 => {
+                    let (path, value) = if text.contains("第二份") {
+                        ("two", "第二项")
+                    } else if text.contains("补齐末尾") {
+                        assert!(text.contains("初稿"));
+                        ("one", "定稿")
+                    } else {
+                        ("one", "初稿")
+                    };
+                    let write = |name: &str| json!({"id":name,"type":"function","function":{"name":"write_file","arguments":json!({"path":name,"content":value}).to_string()}});
+                    return Json(
+                        json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[write(path),write("private.tmp")]}}]}),
+                    );
+                }
+                None => json!({"progress":"文件就绪","outputs":{}}),
+                _ => panic!("unexpected job"),
+            };
+            Json(
+                json!({"choices":[{"finish_reason":"stop","message":{"content":answer.to_string()}}]}),
+            )
+        };
+        let app = Router::new().route("/", post(gateway));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let settings = Settings {
+            endpoint: format!("http://{addr}/").parse().unwrap(),
+            model: "mock".into(),
+            key: None,
+            effort: None,
+            harness: Some(Harness::new(None, 8).unwrap()),
+            slots: 2,
+            slice: Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
+        };
+        let mut purposes = vec![];
+        let mut executors = vec![];
+        for _ in 0..26 {
+            db.advance_deliveries().await.unwrap();
+            for agent in db.ready_agents().await.unwrap() {
+                let job = db.next_job(agent).await.unwrap().unwrap();
+                if job.purpose == "execute" {
+                    executors.push(job.employment);
+                }
+                purposes.push(job.purpose.clone());
+                run_slice(&db, &settings, agent).await.unwrap();
+                assert_eq!(
+                    db.status(job.employment, job.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    "done",
+                    "{}",
+                    job.purpose
+                );
+            }
+        }
+        assert_eq!(&executors[..2], &[employee, employee]);
+        assert_ne!(executors[2], employee);
+        assert_eq!(
+            purposes,
+            [
+                "kickoff",
+                "kickoff",
+                "kickoff",
+                "plan",
+                "execute",
+                "review",
+                "execute",
+                "review",
+                "execute",
+                "review",
+                "integrate"
+            ]
+        );
+        let submission = db.submission(Human(human), root.id, None).await.unwrap();
+        assert_eq!(submission["outputs"], json!({"final":"定稿与第二项"}));
+        let version = submission["version"].as_i64().unwrap() as i32;
+        TaskService::new(&db, Human(human))
+            .change(root.id, version, Action::Return("调整汇总".into()))
+            .await
+            .unwrap();
+        db.advance_deliveries().await.unwrap();
+        let ready = db.ready_agents().await.unwrap();
+        assert_eq!(ready.len(), 1);
+        let revision = db.next_job(ready[0]).await.unwrap().unwrap();
+        assert_eq!(revision.purpose, "integrate");
+        assert_eq!(revision.employment, boss);
+        assert!(revision.prompt.contains("调整汇总"));
+        run_slice(&db, &settings, ready[0]).await.unwrap();
+        db.advance_deliveries().await.unwrap();
+        assert_eq!(
+            db.submission(Human(human), root.id, Some(version))
+                .await
+                .unwrap(),
+            submission
+        );
+        assert_eq!(
+            db.submission(Human(human), root.id, None).await.unwrap()["version"],
+            version + 2
+        );
+        let outputs:Vec<Value>=sqlx::query_scalar("SELECT s.outputs FROM task_submissions s JOIN tasks t ON s.task_id=t.id WHERE t.parent_id=$1 ORDER BY t.objective,s.version").bind(root.id.into_uuid()).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            outputs,
+            vec![
+                json!({"one":"初稿"}),
+                json!({"one":"定稿"}),
+                json!({"two":"第二项"})
+            ]
         );
         server.abort();
         db.pool()
