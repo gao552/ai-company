@@ -383,7 +383,9 @@ impl DshHarness {
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| base_dir.join("h"));
+        let tmp_dir = ws_dir.join("_tmp");
         fs::create_dir_all(&ws_dir).context("create DSH workspace directory")?;
+        fs::create_dir_all(&tmp_dir).context("create DSH workspace temp directory")?;
         fs::create_dir_all(&dsh_home_dir).context("create DSH home directory")?;
         session.backend = default_backend();
         session.workspace_dir = Some(ws_dir.to_string_lossy().into_owned());
@@ -434,7 +436,12 @@ impl DshHarness {
                 full.push_str("\n\n当前任务已授权的只读共享参考文件位于工作目录：");
                 full.push_str(&shared_names.join("、"));
             }
-            full.push_str("\n\n注意：请在当前工作目录内完成文件产出与自检；最终回复请严格按上述要求返回纯 JSON（不要使用 Markdown 代码块包裹）。");
+            full.push_str(
+                "\n\n运行约定：\n\
+                 1. 在当前工作目录内完成文件产出与自检；临时文件、渲染中间产物及浏览器临时目录请写入工作区内的 `_tmp/`（已设为 `TEMP`/`TMP`），不要写系统目录。\n\
+                 2. 需要查看渲染图或视觉自检时，请在同一轮并行调用 `read_image` 一次查看整图与各关键局部，或先将多张局部裁图拼为一张网格对比图后单次查看；先汇总本轮发现的全部问题再集中修改，避免逐张串行看图或每改一处就重复渲染看图。\n\
+                 3. 最终回复请严格按上述要求返回纯 JSON（不要使用 Markdown 代码块包裹）。",
+            );
             full
         };
 
@@ -468,6 +475,9 @@ impl DshHarness {
             .current_dir(&ws_dir)
             .env("ELECTRON_RUN_AS_NODE", "1")
             .env("DSH_HOME", &dsh_home_dir)
+            .env("TEMP", &tmp_dir)
+            .env("TMP", &tmp_dir)
+            .env("TMPDIR", &tmp_dir)
             .env("DSH_RUNTIME_BASE_URL", &self.config.base_url)
             .env(
                 "DSH_RUNTIME_API_KEY",
@@ -674,7 +684,7 @@ pub fn collect_workspace_files(root: &Path) -> Result<Files> {
             if ft.is_dir() {
                 if matches!(
                     name_str.as_ref(),
-                    "_shared" | ".git" | "node_modules" | "__pycache__"
+                    "_shared" | "_tmp" | ".git" | "node_modules" | "__pycache__"
                 ) || name_str.starts_with('.')
                 {
                     continue;
@@ -797,14 +807,16 @@ mod tests {
     }
 
     #[test]
-    fn collect_workspace_files_skips_shared_and_hidden() {
+    fn collect_workspace_files_skips_shared_tmp_and_hidden() {
         let dir = env::temp_dir().join(format!("dsh-collect-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(dir.join("_shared")).unwrap();
+        fs::create_dir_all(dir.join("_tmp")).unwrap();
         fs::create_dir_all(dir.join(".hidden")).unwrap();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("result.svg"), "<svg/>").unwrap();
         fs::write(dir.join("sub").join("note.txt"), "hi").unwrap();
         fs::write(dir.join("_shared").join("secret.txt"), "skip").unwrap();
+        fs::write(dir.join("_tmp").join("preview.txt"), "skip").unwrap();
         fs::write(dir.join(".hidden").join("skip.txt"), "skip").unwrap();
 
         let files = collect_workspace_files(&dir).unwrap();
