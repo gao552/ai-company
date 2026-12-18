@@ -831,6 +831,32 @@ mod context_tests {
             )
             .await
             .unwrap();
+        use ai_company_application::meeting::{Booking, MeetingStore, Response};
+        let now = chrono::Utc::now();
+        let prior = db
+            .book(
+                employee,
+                Booking {
+                    kind: "coordination".into(),
+                    topic: "已有预约".into(),
+                    starts_at: now + chrono::Duration::minutes(2),
+                    ends_at: now + chrono::Duration::minutes(12),
+                    invitees: vec![boss.into_uuid()],
+                },
+            )
+            .await
+            .unwrap();
+        db.advance_deliveries().await.unwrap(); // accept
+        db.advance_deliveries().await.unwrap(); // book, but do not start
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        let delayed:bool=sqlx::query_scalar("SELECT k.starts_at=m.ends_at+interval '5 minutes'
+            AND k.ends_at=k.starts_at+interval '15 minutes' FROM current_kickoffs k JOIN meetings m ON m.id=$1 WHERE k.task_id=$2")
+            .bind(prior).bind(root.id.into_uuid()).fetch_one(db.pool()).await.unwrap();
+        assert!(delayed);
+        db.respond(employee, prior, Response::Cancel).await.unwrap();
+        // Move the reserved slot to the test clock.
+        sqlx::query("UPDATE meetings SET starts_at=now(),ends_at=now()+interval '15 minutes' WHERE task_id=$1")
+            .bind(root.id.into_uuid()).execute(db.pool()).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let gateway = move |Json(body): Json<Value>| async move {

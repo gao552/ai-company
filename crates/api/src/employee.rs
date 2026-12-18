@@ -13,6 +13,7 @@ use ai_company_application::{
         HiringRequestDraft, HiringRequestService, HiringRequestStatus, HiringRequestStore,
         RosterStore,
     },
+    meeting::{Booking, MeetingStore, Response as MeetingResponse},
     memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
     message::{MessageService, MessageStore},
     ports::{CredentialStore, OrganizationStore, OrganizationTransaction, Page, Principal},
@@ -563,6 +564,28 @@ struct MessageQuery {
     offset: Option<u32>,
 }
 
+async fn book_meeting<S: MeetingStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(body): Json<Booking>,
+) -> Reply {
+    Ok(Json(json!({"id":store.book(p.employment,body).await?})))
+}
+async fn meetings<S: MeetingStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    Ok(Json(store.meetings(p.employment).await?))
+}
+async fn respond_meeting<S: MeetingStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path((id, action)): Path<(Uuid, MeetingResponse)>,
+) -> Reply {
+    store.respond(p.employment, id, action).await?;
+    Ok(Json(json!({"id":id})))
+}
+
 async fn send_message<S: MessageStore>(
     State(store): State<Arc<S>>,
     Extension(p): Extension<EmployeePrincipal>,
@@ -910,6 +933,7 @@ where
         + RosterStore
         + HiringRequestStore
         + TaskStore
+        + MeetingStore
         + MessageStore
         + DocumentStore
         + MemoryStore
@@ -917,6 +941,8 @@ where
 {
     let routes = Router::new()
         .route("/me", get(me))
+        .route("/meetings", get(meetings::<S>).post(book_meeting::<S>))
+        .route("/meetings/{id}/{action}", post(respond_meeting::<S>))
         .route("/tasks/{id}/execute", post(execute_task::<S>))
         .route("/tasks/{id}/work-files", get(work_files::<S>))
         .route("/jobs/{id}/pause", post(pause_job::<S>))

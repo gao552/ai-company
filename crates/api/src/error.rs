@@ -1,7 +1,7 @@
 use ai_company_application::{
-    document::DocumentError, employee::EmployeeToolError, memory::MemoryError,
-    message::MessageError, organization::OrganizationError as Org, ports::StoreError,
-    task::TaskError,
+    document::DocumentError, employee::EmployeeToolError, meeting::MeetingError,
+    memory::MemoryError, message::MessageError, organization::OrganizationError as Org,
+    ports::StoreError, task::TaskError,
 };
 use axum::{
     extract::Request,
@@ -175,4 +175,15 @@ pub async fn envelope(mut request: Request, next: Next) -> Response {
     res.headers_mut()
         .insert("x-request-id", id.to_string().parse().unwrap());
     res
+}
+
+impl From<MeetingError> for ApiError {
+    fn from(error: MeetingError) -> Self {
+        match error {
+            MeetingError::Invalid => Self(Status::UNPROCESSABLE_ENTITY, "INVALID_MEETING"),
+            MeetingError::Forbidden => Self(Status::FORBIDDEN, "MEETING_UNAVAILABLE"),
+            MeetingError::Conflict => Self(Status::CONFLICT, "MEETING_CONFLICT"),
+            MeetingError::Store(e) => store_error(e),
+        }
+    }
 }

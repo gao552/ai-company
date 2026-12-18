@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 impl Database {
     pub async fn advance_deliveries(&self) -> StoreResult<()> {
+        self.schedule_meetings().await?;
         let rows = sqlx::query("SELECT * FROM autonomous_actions")
             .fetch_all(self.pool())
             .await

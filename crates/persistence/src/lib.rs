@@ -7,6 +7,7 @@ mod credentials;
 mod delivery;
 mod document;
 mod employee;
+mod meeting;
 mod memory;
 mod message;
 mod repository;

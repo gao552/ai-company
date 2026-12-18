@@ -401,6 +401,37 @@ async fn employee_harness_round_trip() {
         let lead = &clients[0];
         let a = &clients[1];
         let b = &clients[2];
+        let calendar = "/employee/v1/meetings";
+        let invite = lead
+            .post(
+                calendar,
+                "",
+                json!({"topic":"同步","kind":"coordination","invitees":[ids[1]],
+            "starts_at":"2040-01-01T00:00:00+08:00","ends_at":"2040-01-01T00:15:00+08:00"}),
+            )
+            .await;
+        let meeting = format!("{calendar}/{}", invite["id"].as_str().unwrap());
+        assert_eq!(a.get(calendar).await[0]["id"], invite["id"]);
+        assert_eq!(b.get(calendar).await, json!([]));
+        a.post(&format!("{meeting}/accept"), "", json!({})).await;
+        assert_eq!(
+            lead.get(calendar).await[0]["accepted"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        a.request(
+            "POST",
+            &format!("{meeting}/cancel"),
+            "",
+            None,
+            json!({}),
+            403,
+        )
+        .await;
+        lead.post(&format!("{meeting}/cancel"), "", json!({})).await;
+        assert_eq!(a.get(calendar).await, json!([]));
         let proposal =
             |i: usize| json!({"candidate":ids[i],"objective":"build","criteria":"tested"});
         let create = || owner.post("/owner/v1/tasks", "main", proposal(0));

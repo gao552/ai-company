@@ -9,5 +9,5 @@ thiserror.workspace = true
 ai-company-domain = { path = "../domain" }
 uuid = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 serde.workspace = true

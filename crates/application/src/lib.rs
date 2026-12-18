@@ -7,6 +7,7 @@ pub mod delivery;
 pub mod document;
 pub mod employee;
 pub mod health;
+pub mod meeting;
 pub mod memory;
 pub mod message;
 pub mod organization;

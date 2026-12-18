@@ -339,7 +339,7 @@ impl RuntimeStore for Database {
     async fn next_job(&self, agent: AgentId) -> StoreResult<Option<Job>> {
         let row=sqlx::query("SELECT j.*,a.name,p.title FROM scoped_runtime_jobs j JOIN employments e ON e.id=j.employment_id
             JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
-            WHERE e.agent_id=$1 AND e.status='active' AND j.state='ready' ORDER BY j.queue_position LIMIT 1")
+            WHERE e.agent_id=$1 AND e.status='active' AND j.state='ready' ORDER BY (j.purpose IN ('kickoff','meeting')) DESC,j.queue_position LIMIT 1")
             .bind(agent.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?;
         Ok(row.map(|r| Job {
             id: r.get("id"),
