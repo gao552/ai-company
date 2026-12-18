@@ -1,15 +1,31 @@
-//! Local DeepSeek Harness (DSH Desktop / `@deepseek-ai/dsh`) headless driver.
+//! Local DeepSeek Harness (DSH Desktop / `@deepseek-ai/dsh`) runtime backend.
 //!
-//! Spawns the locally installed DSH Desktop runtime in Node mode
-//! (`ELECTRON_RUN_AS_NODE=1`) with `--profile headless --json`, an isolated
-//! per-job `DSH_HOME`, and an isolated workspace directory outside the repo.
-use crate::Files;
+//! Implements the vendor-neutral [`AgentRuntime`] trait:
+//! - [`CapabilityTier::NoTools`] (`meeting`, `kickoff`, `plan`, `unblock`, `reflect`,
+//!   `integrate`): persistent warm `dsh --profile acp` checkout pool with all
+//!   local filesystem/shell tools physically disabled (~0 ms cold start).
+//! - [`CapabilityTier::ReadOnlyInspect`] (`review`): persistent warm
+//!   `dsh --profile acp` checkout pool in `read-only` sandbox with only `read`,
+//!   `readImage`, and read-only search enabled (`write`/`edit`/`applyPatch`/`pwsh`
+//!   physically disabled).
+//! - [`CapabilityTier::WorkspaceExec`] (`execute`): isolated `dsh --profile headless
+//!   --json` execution with `_tmp/` `TEMP`/`TMP` redirection and full workspace
+//!   file collection.
+use crate::{
+    acp::{AcpLaunchSpec, AcpPool},
+    runtime::{
+        AgentRuntime, CapabilityTier, EventCallback, RuntimeEvent, RuntimeOutcome, RuntimeRequest,
+        RuntimeSession, RuntimeStepUsage,
+    },
+    Files,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use serde::{Deserialize, Serialize};
+use async_trait::async_trait;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::{Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -17,6 +33,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    sync::OnceCell,
     time::timeout,
 };
 
@@ -36,67 +53,19 @@ pub struct DshConfig {
     pub permission_mode: String,
     pub step_timeout: Duration,
     pub total_timeout: Duration,
+    pub acp_pool_size: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct DshSession {
-    #[serde(default = "default_backend")]
-    pub backend: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dsh_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dsh_home_dir: Option<String>,
-    #[serde(default)]
-    pub files: Files,
-}
-
-fn default_backend() -> String {
-    "dsh".into()
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct DshStepUsage {
-    pub step: u64,
-    pub elapsed_ms: u128,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub reasoning_tokens: Option<u64>,
-    pub cache_read_tokens: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-pub enum DshEvent {
-    ToolCall { step: u64, tool: String },
-    StepUsage(DshStepUsage),
-}
-
-#[derive(Clone, Debug)]
-pub struct DshRunOutput {
-    pub text: String,
-    pub completed: bool,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct SharedFile {
-    pub name: String,
-    pub content: String,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct DshRunRequest<'a> {
-    pub job_id: &'a str,
-    pub system_prompt: &'a str,
-    pub user_prompt: &'a str,
-    pub followup_prompt: Option<&'a str>,
-    pub shared_files: &'a [SharedFile],
+struct AcpTierPool {
+    home_dir: PathBuf,
+    default_cwd: PathBuf,
+    pool: AcpPool,
 }
 
 pub struct DshHarness {
     config: DshConfig,
+    no_tools_acp: OnceCell<AcpTierPool>,
+    read_only_acp: OnceCell<AcpTierPool>,
 }
 
 struct ProcessTreeGuard {
@@ -255,6 +224,7 @@ impl DshHarness {
         api_key: Option<String>,
         effort: Option<String>,
         step_timeout: Duration,
+        concurrency: usize,
     ) -> Result<Self> {
         let exe = discover_dsh_executable().ok_or_else(|| {
             anyhow!(
@@ -300,6 +270,7 @@ impl DshHarness {
             permission_mode,
             step_timeout,
             total_timeout: Duration::from_secs(total_secs),
+            acp_pool_size: concurrency.max(1),
         })
     }
 
@@ -307,14 +278,18 @@ impl DshHarness {
         ensure!(config.exe.is_file(), "DSH executable not found");
         ensure!(!config.model.trim().is_empty(), "empty model");
         ensure!(!config.base_url.trim().is_empty(), "empty base_url");
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            no_tools_acp: OnceCell::new(),
+            read_only_acp: OnceCell::new(),
+        })
     }
 
     pub fn config(&self) -> &DshConfig {
         &self.config
     }
 
-    fn build_patch_yaml(&self) -> Result<String> {
+    fn build_provider_patch_section(&self, include_acp: bool) -> Result<String> {
         let model_json = serde_json::to_string(&self.config.model)?;
         let mut model_block = format!(
             "              - id: {model_json}\n                name: {model_json}\n                contextWindow: 475000\n                maxTokens: 131000\n                input:\n                  - text\n                  - image\n"
@@ -329,6 +304,11 @@ impl DshHarness {
             ));
             default_model_block.push_str(&format!("    reasoningEffort: {effort_json}\n"));
         }
+        let acp_block = if include_acp {
+            format!("- id: acp\n  config:\n    provider: runtime\n    model: {model_json}\n")
+        } else {
+            String::new()
+        };
         Ok(format!(
             concat!(
                 "- id: llm-deepseek\n",
@@ -349,19 +329,250 @@ impl DshHarness {
                 "            baseURL: !!js process.env.DSH_RUNTIME_BASE_URL\n",
                 "            models:\n",
                 "{model_block}",
-                "{default_model_block}"
+                "{default_model_block}",
+                "{acp_block}"
             ),
             model_block = model_block,
-            default_model_block = default_model_block
+            default_model_block = default_model_block,
+            acp_block = acp_block
         ))
     }
 
-    pub async fn run(
+    fn build_tier_patch_yaml(&self, tier: CapabilityTier) -> Result<String> {
+        let mut yaml = self.build_provider_patch_section(tier != CapabilityTier::WorkspaceExec)?;
+        match tier {
+            CapabilityTier::NoTools => {
+                yaml.push_str(concat!(
+                    "- id: tool-fs\n  disabled: true\n",
+                    "- id: tool-fs-search\n  disabled: true\n",
+                    "- id: tool-pwsh\n  disabled: true\n",
+                    "- id: tool-bash\n  disabled: true\n",
+                    "- id: tool-jobs\n  disabled: true\n",
+                ));
+            }
+            CapabilityTier::ReadOnlyInspect => {
+                yaml.push_str(concat!(
+                    "- id: tool-pwsh\n  disabled: true\n",
+                    "- id: tool-bash\n  disabled: true\n",
+                    "- id: tool-jobs\n  disabled: true\n",
+                    "- id: tool-fs\n",
+                    "  config:\n",
+                    "    read: true\n",
+                    "    readImage: true\n",
+                    "    write: false\n",
+                    "    edit: false\n",
+                    "    applyPatch: false\n",
+                    "- id: sandbox-policy\n",
+                    "  config:\n",
+                    "    mode: read-only\n",
+                    "- id: approval\n",
+                    "  config:\n",
+                    "    policy: never\n",
+                    "- id: permission\n",
+                    "  config:\n",
+                    "    defaultPreset: read-only-auto\n",
+                    "    presets:\n",
+                    "      read-only-auto:\n",
+                    "        sandbox: read-only\n",
+                    "        approval: never\n",
+                    "        name: read-only-auto\n",
+                    "        description: Read-only inspection without prompts\n",
+                ));
+            }
+            CapabilityTier::WorkspaceExec => {}
+        }
+        Ok(yaml)
+    }
+
+    async fn acp_tier_pool(&self, tier: CapabilityTier) -> Result<&AcpTierPool> {
+        let (cell, slug, perm_mode) = match tier {
+            CapabilityTier::NoTools => (&self.no_tools_acp, "acp-notools", "danger-full-access"),
+            CapabilityTier::ReadOnlyInspect => (&self.read_only_acp, "acp-readonly", "read-only"),
+            CapabilityTier::WorkspaceExec => bail!("WorkspaceExec uses headless runner"),
+        };
+        cell.get_or_try_init(|| async {
+            let base = self.config.workspace_root.join(slug);
+            let home_dir = base.join("h");
+            let default_cwd = base.join("empty");
+            fs::create_dir_all(&home_dir).context("create DSH ACP home directory")?;
+            fs::create_dir_all(&default_cwd).context("create DSH ACP default cwd")?;
+            let patch_path = base.join("acp.patch.yml");
+            fs::write(&patch_path, self.build_tier_patch_yaml(tier)?)
+                .context("write DSH ACP patch")?;
+
+            let argv = vec![
+                "node".to_owned(),
+                "dsh".to_owned(),
+                "--profile".to_owned(),
+                "acp".to_owned(),
+                "--patch".to_owned(),
+                patch_path.to_string_lossy().into_owned(),
+            ];
+            let bootstrap = format!(
+                "process.argv = {}; const {{ runCli }} = await import({}); await runCli();",
+                serde_json::to_string(&argv)?,
+                serde_json::to_string(&self.config.bin_js_url)?
+            );
+            let spec = AcpLaunchSpec {
+                program: self.config.exe.clone(),
+                args: vec!["--input-type=module".into(), "-e".into(), bootstrap],
+                cwd: default_cwd.clone(),
+                env: vec![
+                    ("ELECTRON_RUN_AS_NODE".into(), "1".into()),
+                    ("DSH_HOME".into(), home_dir.to_string_lossy().into_owned()),
+                    ("DSH_PERMISSION_MODE".into(), perm_mode.into()),
+                    ("DSH_RUNTIME_BASE_URL".into(), self.config.base_url.clone()),
+                    (
+                        "DSH_RUNTIME_API_KEY".into(),
+                        self.config
+                            .api_key
+                            .clone()
+                            .unwrap_or_else(|| "unused".into()),
+                    ),
+                ],
+                env_remove: vec![
+                    "HHH_API_KEY".into(),
+                    "DEEPSEEK_API_KEY".into(),
+                    "DEEPSEEK_BASE_URL".into(),
+                    "DATABASE_URL".into(),
+                ],
+                allow_permissions: false,
+                reasoning_effort: self.config.effort.clone(),
+                step_timeout: self.config.step_timeout,
+            };
+            Ok(AcpTierPool {
+                home_dir,
+                default_cwd,
+                pool: AcpPool::new(spec, self.config.acp_pool_size),
+            })
+        })
+        .await
+    }
+
+    async fn run_acp(
         &self,
-        session: &mut DshSession,
-        req: DshRunRequest<'_>,
-        mut on_event: impl FnMut(DshEvent),
-    ) -> Result<DshRunOutput> {
+        session: &mut RuntimeSession,
+        req: RuntimeRequest<'_>,
+        on_event: EventCallback<'_>,
+    ) -> Result<RuntimeOutcome> {
+        let tier_pool = self.acp_tier_pool(req.tier).await?;
+        let cwd = req
+            .workspace_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| tier_pool.default_cwd.clone());
+        fs::create_dir_all(&cwd).context("create ACP session cwd")?;
+
+        session.backend = "dsh".into();
+        session.workspace_dir = Some(cwd.to_string_lossy().into_owned());
+        session.home_dir = Some(tier_pool.home_dir.to_string_lossy().into_owned());
+
+        let mut conn = tier_pool.pool.checkout().await?;
+        let effort = tier_pool.pool.reasoning_effort();
+        let (sid, resumed) = if let Some(existing) = session.external_session_id.as_deref() {
+            match conn.resume_session(existing, &cwd, effort).await {
+                Ok(id) => (id, true),
+                Err(_) => {
+                    session.usage_offset = 0;
+                    (conn.new_session(&cwd, effort).await?, false)
+                }
+            }
+        } else {
+            session.usage_offset = 0;
+            (conn.new_session(&cwd, effort).await?, false)
+        };
+        session.external_session_id = Some(sid.clone());
+
+        let prompt = if let (true, Some(follow)) = (resumed, req.followup_prompt) {
+            follow.to_owned()
+        } else {
+            let mut full = String::new();
+            if !req.system_prompt.trim().is_empty() {
+                full.push_str(req.system_prompt.trim());
+                full.push_str("\n\n");
+            }
+            full.push_str(req.user_prompt.trim());
+            if req.expect_json_object {
+                full.push_str(
+                    "\n\n注意：请仅输出严格合法的 JSON 对象，不要包含额外说明或 Markdown 代码块。",
+                );
+            }
+            full
+        };
+
+        let mut step_counter = 1u64;
+        let started = Instant::now();
+        let mut res = conn
+            .prompt(&sid, &prompt, req.images, |tool| {
+                on_event(RuntimeEvent::ToolCall {
+                    step: step_counter,
+                    tool,
+                });
+            })
+            .await?;
+
+        let (mut total_in, mut total_out) = emit_session_jsonl_usage(
+            &tier_pool.home_dir,
+            &sid,
+            &mut session.usage_offset,
+            &mut step_counter,
+            started.elapsed(),
+            res.context_used,
+            on_event,
+        );
+
+        // One lightweight in-session repair if structured JSON was required and malformed.
+        if req.expect_json_object && res.completed && unwrap_json_response(&res.text).is_none() {
+            let repair_started = Instant::now();
+            let repaired = conn
+                .prompt(
+                    &sid,
+                    "你的上一条回复不是合法 JSON 对象。请严格按上述格式要求，仅输出单个合法 JSON 对象，不要附加任何说明或代码围栏。",
+                    &[],
+                    |tool| {
+                        on_event(RuntimeEvent::ToolCall {
+                            step: step_counter,
+                            tool,
+                        });
+                    },
+                )
+                .await?;
+            let (rin, rout) = emit_session_jsonl_usage(
+                &tier_pool.home_dir,
+                &sid,
+                &mut session.usage_offset,
+                &mut step_counter,
+                repair_started.elapsed(),
+                repaired.context_used,
+                on_event,
+            );
+            total_in += rin;
+            total_out += rout;
+            if repaired.completed && !repaired.text.trim().is_empty() {
+                res = repaired;
+            }
+        }
+
+        if req.close_session_on_finish {
+            conn.close_session(&sid).await;
+            session.external_session_id = None;
+            session.usage_offset = 0;
+        }
+        tier_pool.pool.checkin(conn).await;
+
+        Ok(RuntimeOutcome {
+            text: res.text,
+            completed: res.completed,
+            input_tokens: total_in,
+            output_tokens: total_out,
+        })
+    }
+
+    async fn run_headless_exec(
+        &self,
+        session: &mut RuntimeSession,
+        req: RuntimeRequest<'_>,
+        on_event: EventCallback<'_>,
+    ) -> Result<RuntimeOutcome> {
         let short_id: String = req
             .job_id
             .chars()
@@ -373,13 +584,13 @@ impl DshHarness {
         } else {
             &short_id
         });
-        let ws_dir = session
+        let ws_dir = req
             .workspace_dir
-            .as_ref()
-            .map(PathBuf::from)
+            .map(Path::to_path_buf)
+            .or_else(|| session.workspace_dir.as_ref().map(PathBuf::from))
             .unwrap_or_else(|| base_dir.join("w"));
         let dsh_home_dir = session
-            .dsh_home_dir
+            .home_dir
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| base_dir.join("h"));
@@ -387,12 +598,12 @@ impl DshHarness {
         fs::create_dir_all(&ws_dir).context("create DSH workspace directory")?;
         fs::create_dir_all(&tmp_dir).context("create DSH workspace temp directory")?;
         fs::create_dir_all(&dsh_home_dir).context("create DSH home directory")?;
-        session.backend = default_backend();
+        session.backend = "dsh".into();
         session.workspace_dir = Some(ws_dir.to_string_lossy().into_owned());
-        session.dsh_home_dir = Some(dsh_home_dir.to_string_lossy().into_owned());
+        session.home_dir = Some(dsh_home_dir.to_string_lossy().into_owned());
 
-        // Restore any previously stored workspace files if the directory is empty.
-        if session.dsh_session_id.is_none() && !session.files.is_empty() {
+        // Restore any previously stored workspace files if starting fresh.
+        if session.external_session_id.is_none() && !session.files.is_empty() {
             for (rel, content) in &session.files {
                 if let Some(target) = safe_join(&ws_dir, rel) {
                     if let Some(parent) = target.parent() {
@@ -420,9 +631,13 @@ impl DshHarness {
         }
 
         let patch_path = base_dir.join("runtime.patch.yml");
-        fs::write(&patch_path, self.build_patch_yaml()?).context("write DSH runtime patch")?;
+        fs::write(
+            &patch_path,
+            self.build_tier_patch_yaml(CapabilityTier::WorkspaceExec)?,
+        )
+        .context("write DSH runtime patch")?;
 
-        let resuming = session.dsh_session_id.is_some();
+        let resuming = session.external_session_id.is_some();
         let prompt = if let (true, Some(follow)) = (resuming, req.followup_prompt) {
             follow.to_owned()
         } else {
@@ -458,7 +673,7 @@ impl DshHarness {
             "--approval-policy".to_owned(),
             "never".to_owned(),
         ];
-        if let Some(sid) = &session.dsh_session_id {
+        if let Some(sid) = &session.external_session_id {
             argv.push("--session-id".to_owned());
             argv.push(sid.clone());
         }
@@ -548,7 +763,7 @@ impl DshHarness {
             match ev["type"].as_str() {
                 Some("session") => {
                     if let Some(sid) = ev["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                        session.dsh_session_id = Some(sid.to_owned());
+                        session.external_session_id = Some(sid.to_owned());
                     }
                 }
                 Some("status") => match ev["phase"].as_str() {
@@ -566,7 +781,7 @@ impl DshHarness {
                             let reasoning = usage["reasoningTokens"].as_u64();
                             total_input += input as i64;
                             total_output += output as i64;
-                            on_event(DshEvent::StepUsage(DshStepUsage {
+                            on_event(RuntimeEvent::StepUsage(RuntimeStepUsage {
                                 step: step_num,
                                 elapsed_ms: step_started.elapsed().as_millis(),
                                 input_tokens: input,
@@ -580,7 +795,7 @@ impl DshHarness {
                 },
                 Some("tool_call") => {
                     if let Some(name) = ev["tool"].as_str() {
-                        on_event(DshEvent::ToolCall {
+                        on_event(RuntimeEvent::ToolCall {
                             step: current_step,
                             tool: name.to_owned(),
                         });
@@ -588,7 +803,7 @@ impl DshHarness {
                 }
                 Some("final") => {
                     if let Some(sid) = ev["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                        session.dsh_session_id = Some(sid.to_owned());
+                        session.external_session_id = Some(sid.to_owned());
                     }
                     if let Some(text) = ev["text"].as_str() {
                         final_text = text.to_owned();
@@ -622,13 +837,130 @@ impl DshHarness {
         }
 
         session.files = collect_workspace_files(&ws_dir)?;
-        Ok(DshRunOutput {
+        Ok(RuntimeOutcome {
             text: final_text,
             completed,
             input_tokens: total_input,
             output_tokens: total_output,
         })
     }
+}
+
+#[async_trait]
+impl AgentRuntime for DshHarness {
+    fn backend_id(&self) -> &'static str {
+        "dsh"
+    }
+
+    fn timeout_for(&self, tier: CapabilityTier) -> Duration {
+        match tier {
+            CapabilityTier::WorkspaceExec => self.config.total_timeout,
+            CapabilityTier::NoTools | CapabilityTier::ReadOnlyInspect => self.config.step_timeout,
+        }
+    }
+
+    async fn run(
+        &self,
+        session: &mut RuntimeSession,
+        req: RuntimeRequest<'_>,
+        on_event: EventCallback<'_>,
+    ) -> Result<RuntimeOutcome> {
+        match req.tier {
+            CapabilityTier::WorkspaceExec => self.run_headless_exec(session, req, on_event).await,
+            CapabilityTier::NoTools | CapabilityTier::ReadOnlyInspect => {
+                self.run_acp(session, req, on_event).await
+            }
+        }
+    }
+}
+
+fn find_session_jsonl(dsh_home: &Path, session_id: &str) -> Option<PathBuf> {
+    let sessions_dir = dsh_home.join("sessions");
+    let target_name = format!("{session_id}.jsonl");
+    let mut stack = vec![sessions_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && entry.file_name().to_string_lossy() == target_name {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn emit_session_jsonl_usage(
+    dsh_home: &Path,
+    session_id: &str,
+    offset: &mut u64,
+    step_counter: &mut u64,
+    elapsed: Duration,
+    fallback_used: Option<u64>,
+    on_event: EventCallback<'_>,
+) -> (i64, i64) {
+    let mut total_in = 0i64;
+    let mut total_out = 0i64;
+    let mut found_any = false;
+    if let Some(path) = find_session_jsonl(dsh_home, session_id) {
+        if let Ok(mut file) = fs::File::open(&path) {
+            if file.seek(SeekFrom::Start(*offset)).is_ok() {
+                let mut buf = String::new();
+                if let Ok(n) = file.read_to_string(&mut buf) {
+                    *offset += n as u64;
+                    for line in buf.lines() {
+                        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
+                        if ev["type"].as_str() != Some("assistant/message") {
+                            continue;
+                        }
+                        let usage = &ev["data"]["usage"];
+                        if !usage.is_object() {
+                            continue;
+                        }
+                        let input = usage["inputTokens"].as_u64().unwrap_or(0);
+                        let output = usage["outputTokens"].as_u64().unwrap_or(0);
+                        let cache_read = usage["cacheReadTokens"].as_u64();
+                        let reasoning = usage["reasoningTokens"].as_u64();
+                        total_in += input as i64;
+                        total_out += output as i64;
+                        found_any = true;
+                        on_event(RuntimeEvent::StepUsage(RuntimeStepUsage {
+                            step: *step_counter,
+                            elapsed_ms: elapsed.as_millis(),
+                            input_tokens: input,
+                            output_tokens: output,
+                            reasoning_tokens: reasoning,
+                            cache_read_tokens: cache_read,
+                        }));
+                        *step_counter += 1;
+                    }
+                }
+            }
+        }
+    }
+    if !found_any {
+        let used = fallback_used.unwrap_or(0);
+        on_event(RuntimeEvent::StepUsage(RuntimeStepUsage {
+            step: *step_counter,
+            elapsed_ms: elapsed.as_millis(),
+            input_tokens: used,
+            output_tokens: 0,
+            reasoning_tokens: None,
+            cache_read_tokens: None,
+        }));
+        *step_counter += 1;
+        total_in = used as i64;
+    }
+    (total_in, total_out)
 }
 
 fn sanitize_shared_name(name: &str, idx: usize) -> String {
@@ -731,7 +1063,6 @@ pub fn unwrap_json_response(raw: &str) -> Option<String> {
     {
         return Some(trimmed.to_owned());
     }
-    // Try fenced blocks from last to first (agents often summarize before the final JSON block).
     let mut best = None;
     let mut rest = trimmed;
     while let Some(start) = rest.find("```") {
@@ -753,10 +1084,89 @@ pub fn unwrap_json_response(raw: &str) -> Option<String> {
     best
 }
 
-pub fn session_is_dsh(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .is_some_and(|v| v["backend"] == "dsh")
+pub fn render_svg_to_png_file(svg_source: &str, out_png: &Path) -> Result<()> {
+    if let Some(parent) = out_png.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if render_svg_with_browser(svg_source, out_png).is_ok() && out_png.is_file() {
+        return Ok(());
+    }
+    let rendered = crate::vision::preview(svg_source, &serde_json::json!({}))
+        .map_err(|e| anyhow!("SVG preview fallback failed: {e}"))?;
+    let url = rendered["url"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing preview data url"))?;
+    let b64 = url
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(|| anyhow!("invalid preview data url"))?;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let bytes = STANDARD.decode(b64)?;
+    fs::write(out_png, bytes)?;
+    Ok(())
+}
+
+pub fn read_png_as_runtime_image(path: &Path) -> Result<crate::runtime::RuntimeImage> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let bytes = fs::read(path)?;
+    ensure!(bytes.len() <= 8 * 1024 * 1024, "preview image too large");
+    Ok(crate::runtime::RuntimeImage {
+        mime_type: "image/png".into(),
+        base64_data: STANDARD.encode(bytes),
+    })
+}
+
+fn find_headless_browser() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    ];
+    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+fn render_svg_with_browser(svg_source: &str, out_png: &Path) -> Result<()> {
+    let browser = find_headless_browser().ok_or_else(|| anyhow!("no local browser"))?;
+    let dir = out_png
+        .parent()
+        .ok_or_else(|| anyhow!("invalid preview path"))?;
+    let svg_tmp = dir.join("_preview_src.svg");
+    let html_tmp = dir.join("_preview_src.html");
+    let user_data = dir.join("_chrome_profile");
+    fs::write(&svg_tmp, svg_source)?;
+    let html = concat!(
+        "<!doctype html><html><body style=\"margin:0;padding:0;overflow:hidden;background:#fff\">",
+        "<img src=\"_preview_src.svg\" style=\"width:1280px;height:800px;display:block;object-fit:contain\">",
+        "</body></html>"
+    );
+    fs::write(&html_tmp, html)?;
+
+    let mut cmd = std::process::Command::new(browser);
+    cmd.args([
+        "--headless=new",
+        "--disable-gpu",
+        "--hide-scrollbars",
+        &format!("--user-data-dir={}", user_data.display()),
+        &format!("--screenshot={}", out_png.display()),
+        "--window-size=1280,800",
+        &path_to_file_url(&html_tmp),
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd.status()?;
+    let _ = fs::remove_file(&svg_tmp);
+    let _ = fs::remove_file(&html_tmp);
+    let _ = fs::remove_dir_all(&user_data);
+    ensure!(
+        status.success() && out_png.is_file(),
+        "browser screenshot failed"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -835,6 +1245,40 @@ mod tests {
             fake.display()
         );
         assert_eq!(parse_node_cmd_exe(&cmd).as_deref(), Some(fake.as_path()));
+        let _ = fs::remove_file(&fake);
+    }
+
+    #[test]
+    fn tier_patches_disable_write_and_shell_tools_for_non_exec_tiers() {
+        let fake = env::temp_dir().join(format!("dsh-cfg-{}.exe", uuid::Uuid::new_v4().simple()));
+        fs::write(&fake, b"").unwrap();
+        let h = DshHarness::new(DshConfig {
+            exe: fake.clone(),
+            bin_js_url: "file:///fake/bin.js".into(),
+            workspace_root: env::temp_dir().join("dsh-cfg-ws"),
+            base_url: "http://127.0.0.1:18000/v1".into(),
+            model: "deepseek-v4.1-flash".into(),
+            api_key: None,
+            effort: Some("high".into()),
+            permission_mode: "workspace-write".into(),
+            step_timeout: Duration::from_secs(60),
+            total_timeout: Duration::from_secs(300),
+            acp_pool_size: 2,
+        })
+        .unwrap();
+        let no_tools = h.build_tier_patch_yaml(CapabilityTier::NoTools).unwrap();
+        assert!(no_tools.contains("- id: tool-fs\n  disabled: true"));
+        assert!(no_tools.contains("- id: tool-pwsh\n  disabled: true"));
+        assert!(no_tools.contains("- id: acp\n"));
+
+        let ro = h
+            .build_tier_patch_yaml(CapabilityTier::ReadOnlyInspect)
+            .unwrap();
+        assert!(ro.contains("readImage: true"));
+        assert!(ro.contains("write: false"));
+        assert!(ro.contains("applyPatch: false"));
+        assert!(ro.contains("- id: tool-pwsh\n  disabled: true"));
+        assert!(ro.contains("defaultPreset: read-only-auto"));
         let _ = fs::remove_file(&fake);
     }
 }

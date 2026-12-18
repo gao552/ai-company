@@ -436,14 +436,14 @@ impl RuntimeStore for Database {
 
     async fn tool_session(&self, job: &Job) -> StoreResult<Option<Vec<u8>>> {
         sqlx::query_scalar("SELECT j.tool_session FROM runtime_jobs j JOIN scoped_runtime_jobs s ON s.id=j.id
-            WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' AND j.purpose='execute'")
-            .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps)
+            WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' AND j.purpose=$4")
+            .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps).bind(&job.purpose)
             .fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)
     }
 
     async fn check_execution(&self, job: &Job) -> StoreResult<()> {
-        sqlx::query("SELECT 1 FROM scoped_runtime_jobs WHERE id=$1 AND employment_id=$2 AND steps=$3 AND state='ready' AND purpose='execute'")
-            .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps)
+        sqlx::query("SELECT 1 FROM scoped_runtime_jobs WHERE id=$1 AND employment_id=$2 AND steps=$3 AND state='ready' AND purpose=$4")
+            .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps).bind(&job.purpose)
             .fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
         Ok(())
     }

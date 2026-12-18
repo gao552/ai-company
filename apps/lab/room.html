@@ -108,7 +108,7 @@ function draw(){
  const done=root?.state==='completed',review=root?.state==='submitted';
  if(state.harness&&!harnessSynced){$('harness').value=state.harness;harnessSynced=true}
  if(state.dsh_available===false){const opt=$('harness').querySelector('option[value="dsh"]');if(opt){opt.disabled=true;opt.textContent='DeepSeek Harness（未检测到本地 DSH Desktop）'}}
- txt('modelBadge','DeepSeek V4.1 Flash · 高思考 · '+(($('harness').value||state.harness)==='dsh'?'DSH Desktop':'Rust files'));
+ txt('modelBadge','DeepSeek V4.1 Flash · 高思考 · '+(($('harness').value||state.harness)==='dsh'?'DSH Desktop（全阶段）':'Rust files'));
  txt('heading',running?(done?'交付完成':review?'验收交付':'观察执行'):'主持启动会');
  txt('subtitle',running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
  txt('live',idle?'未启动':done?'已完成':review?'待你验收':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');

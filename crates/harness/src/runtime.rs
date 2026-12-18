@@ -1,0 +1,173 @@
+//! Vendor-neutral local Agent Harness runtime contract.
+//!
+//! Designed so DSH Desktop, Antigravity (`agy`), Codex (`codex`), and offline
+//! mock backends share the exact same scheduling and capability-isolation
+//! interface without leaking vendor details into `apps/server`.
+use crate::Files;
+use anyhow::Result;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+
+/// Capability boundary enforced at the harness/tool layer per job stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityTier {
+    /// Pure text / structured JSON decision (meeting, kickoff, plan, unblock, reflect).
+    /// No filesystem write or shell execution tools are exposed.
+    NoTools,
+    /// Read-only inspection over a materialized delivery snapshot (review).
+    /// Read and image inspection only; write/edit/exec are physically disabled.
+    ReadOnlyInspect,
+    /// Full isolated workspace execution (execute, file-heavy integrate).
+    WorkspaceExec,
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedFile {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeImage {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RuntimeSession {
+    #[serde(default)]
+    pub backend: String,
+    #[serde(
+        default,
+        alias = "dsh_session_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub external_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<String>,
+    #[serde(
+        default,
+        alias = "dsh_home_dir",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub home_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_hash: Option<String>,
+    #[serde(default)]
+    pub usage_offset: u64,
+    #[serde(default)]
+    pub files: Files,
+}
+
+impl RuntimeSession {
+    pub fn from_bytes(bytes: &[u8], expected_backend: &str) -> Self {
+        if let Ok(parsed) = serde_json::from_slice::<Self>(bytes) {
+            if parsed.backend == expected_backend {
+                return parsed;
+            }
+        }
+        // Carry over workspace files if migrating from another backend snapshot.
+        let mut s = Self {
+            backend: expected_backend.to_owned(),
+            ..Self::default()
+        };
+        if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+            if let Ok(files) = serde_json::from_value(val["files"].clone()) {
+                s.files = files;
+            }
+        }
+        s
+    }
+}
+
+pub fn prompt_digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeRequest<'a> {
+    pub job_id: &'a str,
+    pub tier: CapabilityTier,
+    pub system_prompt: &'a str,
+    pub user_prompt: &'a str,
+    pub followup_prompt: Option<&'a str>,
+    pub workspace_dir: Option<&'a Path>,
+    pub shared_files: &'a [SharedFile],
+    pub images: &'a [RuntimeImage],
+    pub json_schema: Option<&'a Value>,
+    pub expect_json_object: bool,
+    pub close_session_on_finish: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeStepUsage {
+    pub step: u64,
+    pub elapsed_ms: u128,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum RuntimeEvent {
+    ToolCall { step: u64, tool: String },
+    StepUsage(RuntimeStepUsage),
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeOutcome {
+    pub text: String,
+    pub completed: bool,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+pub type EventCallback<'a> = &'a (dyn Fn(RuntimeEvent) + Send + Sync);
+
+#[async_trait]
+pub trait AgentRuntime: Send + Sync {
+    fn backend_id(&self) -> &'static str;
+
+    fn timeout_for(&self, tier: CapabilityTier) -> Duration;
+
+    async fn run(
+        &self,
+        session: &mut RuntimeSession,
+        req: RuntimeRequest<'_>,
+        on_event: EventCallback<'_>,
+    ) -> Result<RuntimeOutcome>;
+}
+
+/// Routes jobs to the appropriate local `AgentRuntime`.
+/// Today defaults to one configured runtime (e.g. DSH); structured so
+/// per-employee / per-position / per-department bindings (Codex, Antigravity,
+/// DSH) can be added without changing the server scheduler.
+pub struct RuntimeRouter {
+    default: Arc<dyn AgentRuntime>,
+    overrides: HashMap<String, Arc<dyn AgentRuntime>>,
+}
+
+impl RuntimeRouter {
+    pub fn new(default: Arc<dyn AgentRuntime>) -> Self {
+        Self {
+            default,
+            overrides: HashMap::new(),
+        }
+    }
+
+    pub fn with_override(mut self, key: impl Into<String>, runtime: Arc<dyn AgentRuntime>) -> Self {
+        self.overrides.insert(key.into(), runtime);
+        self
+    }
+
+    pub fn resolve(&self, profile_key: Option<&str>) -> &dyn AgentRuntime {
+        profile_key
+            .and_then(|k| self.overrides.get(k))
+            .map(Arc::as_ref)
+            .unwrap_or(self.default.as_ref())
+    }
+}

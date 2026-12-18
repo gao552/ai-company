@@ -410,7 +410,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 |---|---|
 | `RUNTIME_HARNESS=files` | 默认。列目录、读取、写入、精确编辑、文本搜索、按授权读取共享文件、查看图片 |
 | `RUNTIME_HARNESS=docker` | 增加 Python 和 Shell。服务进程需要可用的 Docker CLI 及引擎 |
-| `RUNTIME_HARNESS=dsh` | 接入本机已安装的 DeepSeek Harness（DSH Desktop）headless 模式，隔离工作区与 `DSH_HOME`，支持工具调用、会话续跑与交付提取 |
+| `RUNTIME_HARNESS=dsh` | 全阶段接入本机 DeepSeek Harness（DSH Desktop）：会议/规划走常驻无工具 ACP 池，验收走只读快照 ACP 池，一线执行走隔离工作区 headless 模式（含 `_tmp/` 重定向与会话续跑） |
 | `RUNTIME_HARNESS=off` | 关闭工具，使用原有纯文本执行 |
 | `RUNTIME_DSH_EXE` | 可选，dsh 模式下显式指定 `DSH Desktop.exe` 路径；留空时自动从 `%APPDATA%\dsh-desktop` 探测 |
 | `RUNTIME_DSH_PERMISSION_MODE` | 可选，dsh 沙箱权限预设，默认 `workspace-write`，支持 `read-only` / `workspace-write` / `danger-full-access` |

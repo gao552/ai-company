@@ -1,7 +1,9 @@
 //! One model turn per scheduling step. Only the isolated workspace crosses
 //! the sandbox boundary. Never put the private transcript in public progress.
+pub mod acp;
 pub mod dsh;
 mod history;
+pub mod runtime;
 mod sandbox;
 mod tools;
 mod vision;
