@@ -31,7 +31,8 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <aside>
 <div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">确认最终需求，交给项目负责人自主派单。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
 <div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
-<div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>输入 Token</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div>
+<div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>未命中输入</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div>
+<div class="stats"><div><small>缓存读取</small><strong id="tcache">—</strong></div><div><small>缓存命中率</small><strong id="chit">—</strong></div></div>
 <div class="stats"><div><small>其中推理 Token</small><strong id="reason">—</strong></div><div><small>非推理输出 Token</small><strong id="other">—</strong></div></div>
 <details id="usage"><summary id="coverage">逐次请求明细</summary><small>* 仅统计已上报的请求。非推理输出含工具参数。请求耗时含生成和网络时间。</small><div id="calls"></div></details></div>
 <div id="results" class="card" hidden></div>
@@ -96,7 +97,7 @@ function drawUsage(jobs){
  txt('coverage',rows.length?'逐次请求明细 · '+known.length+'/'+rows.length+' 次上报推理量':'逐次请求明细');
  render('calls',rows.map(({j,c})=>'<article><b>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'</b>'+
   '<small>'+stamp(c.time)+' · 第 '+c.step+' 轮 · 请求 '+seconds(c.model_ms)+'</small>'+
-  '<div>输入 '+countTokens(c.input_tokens)+' · 输出 '+countTokens(c.output_tokens)+'</div>'+
+  '<div>输入 '+countTokens(c.input_tokens)+' · 缓存 '+countTokens(c.cache_read_tokens)+' · 输出 '+countTokens(c.output_tokens)+'</div>'+
   '<div>推理 '+countTokens(c.reasoning_tokens)+' · 非推理 '+countTokens(c.non_reasoning_tokens)+'</div>'+
   (c.tool_ms==null?'':'<small>工具批次耗时 '+seconds(c.tool_ms)+'</small>')+
   (c.first_write?'<b>首次写入前累计推理 '+countTokens(j.first_write_reasoning_tokens)+'</b>':'')+'</article>').join(''));
@@ -121,7 +122,18 @@ function draw(){
  txt('hint',idle?'发送后将启动独立测试环境，并调用真实模型。':'仅在你发送后继续本轮讨论。');
  $('text').style.minHeight=meeting?'108px':'';if(meeting)$('text').placeholder='输入追问、补充要求或会议决定…';
  people();
- for(const [k,key] of [['steps','steps'],['tin','input_tokens'],['tout','output_tokens']])txt(k,jobs.reduce((a,b)=>a+b[key],0).toLocaleString());
+ let liveSteps=0,liveIn=0,liveOut=0,liveCache=0;
+ for(const j of jobs){
+  const calls=j.calls||[];
+  const runningJob=j.state==='ready'&&calls.length>0;
+  liveSteps+=runningJob?Math.max(j.steps,calls.length):Math.max(j.steps,calls.length);
+  liveIn+=runningJob?calls.reduce((a,c)=>a+(c.input_tokens||0),0):j.input_tokens;
+  liveOut+=runningJob?calls.reduce((a,c)=>a+(c.output_tokens||0),0):j.output_tokens;
+  liveCache+=calls.reduce((a,c)=>a+(c.cache_read_tokens||0),0);
+ }
+ txt('steps',liveSteps.toLocaleString());txt('tin',liveIn.toLocaleString());txt('tout',liveOut.toLocaleString());
+ txt('tcache',liveCache?liveCache.toLocaleString():'—');
+ txt('chit',liveCache&&liveIn+liveCache?((liveCache/(liveIn+liveCache))*100).toFixed(1)+'%':'—');
  drawUsage(jobs);
  if(idle)return;
  txt('foot','本地记录　'+state.folder+'　·　结束实验后保留记录和已提交的成果');

@@ -874,9 +874,31 @@ impl AgentRuntime for DshHarness {
     }
 }
 
+fn latest_canonical_session_jsonl(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best: Option<(u32, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        let gen = if s == "session.jsonl" {
+            Some(0u32)
+        } else {
+            s.strip_prefix("session.v")
+                .and_then(|r| r.strip_suffix(".jsonl"))
+                .and_then(|n| n.parse::<u32>().ok())
+        };
+        if let Some(g) = gen {
+            if best.as_ref().is_none_or(|(bg, _)| g >= *bg) {
+                best = Some((g, entry.path()));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn find_session_jsonl(dsh_home: &Path, session_id: &str) -> Option<PathBuf> {
     let sessions_dir = dsh_home.join("sessions");
-    let target_name = format!("{session_id}.jsonl");
+    let target_file = format!("{session_id}.jsonl");
     let mut stack = vec![sessions_dir];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -887,9 +909,16 @@ fn find_session_jsonl(dsh_home: &Path, session_id: &str) -> Option<PathBuf> {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
             if ft.is_dir() {
+                if name_str == session_id {
+                    if let Some(found) = latest_canonical_session_jsonl(&path) {
+                        return Some(found);
+                    }
+                }
                 stack.push(path);
-            } else if ft.is_file() && entry.file_name().to_string_lossy() == target_name {
+            } else if ft.is_file() && name_str == target_file {
                 return Some(path);
             }
         }
@@ -1280,5 +1309,18 @@ mod tests {
         assert!(ro.contains("- id: tool-pwsh\n  disabled: true"));
         assert!(ro.contains("defaultPreset: read-only-auto"));
         let _ = fs::remove_file(&fake);
+    }
+
+    #[test]
+    fn find_session_jsonl_matches_canonical_subdir_layout() {
+        let home = env::temp_dir().join(format!("dsh-sid-{}", uuid::Uuid::new_v4().simple()));
+        let sid = "85a23d5a-ee00-4489-98a3-0013821554e0";
+        let sdir = home.join("sessions").join("--cwd--").join(sid);
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(sdir.join("session.jsonl"), "{}\n").unwrap();
+        fs::write(sdir.join("session.v2.jsonl"), "{}\n").unwrap();
+        let found = find_session_jsonl(&home, sid).unwrap();
+        assert_eq!(found.file_name().unwrap(), "session.v2.jsonl");
+        let _ = fs::remove_dir_all(&home);
     }
 }

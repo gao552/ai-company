@@ -705,6 +705,13 @@ fn delivery_keys(job: &Job) -> Option<Vec<String>> {
     serde_json::from_value(data.get("delivery_keys")?.clone()).ok()
 }
 
+fn output_kinds(job: &Job) -> std::collections::BTreeMap<String, String> {
+    serde_json::from_str::<Value>(&job.prompt)
+        .ok()
+        .and_then(|data| serde_json::from_value(data.get("output_kinds")?.clone()).ok())
+        .unwrap_or_default()
+}
+
 fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files) {
     let Some(keys) = delivery_keys(job) else {
         return;
@@ -722,9 +729,11 @@ fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files
         step.progress = json!({"action":"block","progress":summary}).to_string();
         return;
     }
+    let kinds = output_kinds(job);
     let mut outputs = json!({});
     for key in keys {
         let supplied = &answer["outputs"][&key];
+        let expected_kind = kinds.get(&key).map(String::as_str);
         // An explicit file reference may use a field alias (e.g. result_svg).
         // Never collect other workspace files or follow host filesystem paths.
         let svg_ref = supplied.as_str().map(str::trim).filter(|path| {
@@ -740,6 +749,12 @@ fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files
         let svg = key.to_ascii_lowercase().ends_with(".svg") || svg_ref.is_some();
         let valid = if svg {
             value.as_str().is_some_and(ai_company_harness::is_svg)
+        } else if expected_kind == Some("integer") {
+            value.is_i64()
+        } else if expected_kind == Some("text") {
+            value
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
         } else {
             value.is_i64()
                 || value
@@ -755,6 +770,8 @@ fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files
             };
             step.progress = if svg {
                 format!("{CORRECTION}{key}。缺少有效 SVG 源码，请检查工作区文件或在 outputs 中提交完整 SVG，不能只交文件名。")
+            } else if expected_kind == Some("integer") {
+                format!("{CORRECTION}{key}。该交付项的契约类型为 JSON 整数（例如 21，不能加引号写成字符串），请修正类型后重新提交完整 JSON。")
             } else {
                 format!("{CORRECTION}{key}。请重新提交完整 JSON，所有非文件交付项都要在 outputs 中用原名逐项给出，不能只写在 progress 中。")
             };
@@ -1081,6 +1098,46 @@ mod context_tests {
             submit(&job, json!({"number":21,"答案说明":"简要说明"})).outcome,
             Outcome::Done
         );
+    }
+
+    #[test]
+    fn integer_contract_string_value_requests_employee_self_correction() {
+        let employee = EmploymentId::generate();
+        let mut job = Job {
+            id: employee.into_uuid(),
+            employment: employee,
+            name: String::new(),
+            position: String::new(),
+            purpose: "execute".into(),
+            prompt: json!({
+                "work_prompt": "求解",
+                "delivery_keys": ["结果数值", "答案说明"],
+                "output_kinds": {"结果数值": "integer"}
+            })
+            .to_string(),
+            progress: String::new(),
+            steps: 0,
+        };
+        let submit = |job: &Job, outputs: Value| {
+            let mut step = Step {
+                outcome: Outcome::Done,
+                progress: json!({"progress":"完成","outputs":outputs}).to_string(),
+                input_tokens: 0,
+                output_tokens: 0,
+            };
+            finish_delivery(job, &mut step, &Default::default());
+            step
+        };
+        let wrong_type = submit(&job, json!({"结果数值":"21","答案说明":"证明"}));
+        assert_eq!(wrong_type.outcome, Outcome::Continue);
+        assert!(wrong_type.progress.contains("JSON 整数"));
+        job.progress = wrong_type.progress;
+        assert!(ContextBuilder::model_input(&job)
+            .unwrap()
+            .user
+            .contains("结果数值"));
+        let fixed = submit(&job, json!({"结果数值":21,"答案说明":"证明"}));
+        assert_eq!(fixed.outcome, Outcome::Done);
     }
 
     #[tokio::test]

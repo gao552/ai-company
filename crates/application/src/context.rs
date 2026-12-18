@@ -209,6 +209,9 @@ impl ContextBuilder {
 struct ExecutionSnapshot {
     work_prompt: String,
     delivery_keys: Option<Vec<String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    output_kinds: Option<std::collections::BTreeMap<String, String>>,
 }
 
 pub struct ModelInput {

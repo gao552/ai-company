@@ -236,8 +236,10 @@ impl RuntimeStore for Database {
                         "SELECT direction,name,kind,phase FROM delivery_contracts WHERE task_id=$1 ORDER BY direction,name")
                         .bind(id).fetch_all(&mut *tx).await.map_err(db_error)?;
                     let mut interface = Vec::new();
+                    let mut output_kinds = serde_json::Map::new();
                     for (direction, name, kind, phase) in contracts {
                         if direction == "output" {
+                            output_kinds.insert(name.clone(), serde_json::json!(kind));
                             interface.push(format!(
                                 "交付字段 {name} 的 JSON 类型为 {kind}。单独要求的说明也须作为交付项写入 outputs。"
                             ));
@@ -248,6 +250,9 @@ impl RuntimeStore for Database {
                                 "输入字段 {name} 的类型为 {kind}，在 {phase} 阶段提供。"
                             ));
                         }
+                    }
+                    if !output_kinds.is_empty() {
+                        data["output_kinds"] = serde_json::Value::Object(output_kinds);
                     }
                     if !interface.is_empty() {
                         if let Some(serde_json::Value::String(text)) = data.get_mut("work_prompt") {

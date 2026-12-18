@@ -39,15 +39,35 @@ impl Database {
                 Ok(()) | Err(TaskError::Store(StoreError::StaleVersion)) => {}
                 Err(TaskError::Store(e)) => return Err(e),
                 Err(e) => {
-                    // Keep an invalid delivery available for inspection without resubmitting on every tick.
+                    // Allow one automatic employee self-correction when a submission fails
+                    // contract validation; keep it failed if retry still fails.
                     if let Some(job) = row.get::<Option<Uuid>, _>("job") {
-                        sqlx::query(
-                            "UPDATE runtime_jobs SET state='failed' WHERE id=$1 AND state='done'",
-                        )
-                        .bind(job)
-                        .execute(self.pool())
-                        .await
-                        .map_err(db_error)?;
+                        const RETRY_NOTE: &str = "交付校验未通过：提交内容不符合交付契约（请检查交付项原名、JSON 整数/文本类型及完整性），请修正后重新提交完整 JSON。";
+                        let retried = if matches!(e, TaskError::Invalid)
+                            && matches!(purpose, "execute" | "integrate")
+                        {
+                            sqlx::query_scalar::<_, Uuid>(
+                                "UPDATE runtime_jobs SET state='ready',progress=$2,updated_at=now(),queue_position=DEFAULT
+                                 WHERE id=$1 AND state='done' AND steps <= 1 RETURNING id",
+                            )
+                            .bind(job)
+                            .bind(RETRY_NOTE)
+                            .fetch_optional(self.pool())
+                            .await
+                            .map_err(db_error)?
+                            .is_some()
+                        } else {
+                            false
+                        };
+                        if !retried {
+                            sqlx::query(
+                                "UPDATE runtime_jobs SET state='failed' WHERE id=$1 AND state='done'",
+                            )
+                            .bind(job)
+                            .execute(self.pool())
+                            .await
+                            .map_err(db_error)?;
+                        }
                     }
                     tracing::warn!(%id,version,purpose,error=%e,"autonomous task transition refused");
                 }

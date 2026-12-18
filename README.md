@@ -25,6 +25,17 @@ AI Company 是用 Rust 和 PostgreSQL 实现的多智能体协作框架。每个
 | --- | --- | --- |
 | H10 · 多任务调度 | 协调任务优先级和模型资源 | 员工在多个任务之间切换时保留进度 |
 
+### 待定演进方向（员工感知式 MCP 与多本地 Harness）
+
+- **Per-Job Scoped HTTP MCP（员工感知式领域工具，待定）**：
+  - 由服务端暴露按任务作用域绑定一次性 `job_token`（锁死 `job_id`、`employment_id`、`task_id`、`task_version`、`purpose`）的本地 HTTP MCP 接口（`/mcp/<job_token>`），按阶段动态注入到支持 MCP 的本地 Harness（DSH ACP 原生支持 `mcpCapabilities.http`，Antigravity 与 Codex 均支持 MCP）：
+    - `execute`：`submit_delivery(progress, outputs)`、`report_blocker(reason)`、`read_shared_file(id)`；
+    - `plan`：`submit_plan(packages)`（实时运行 `Delegation::validate`、`resolve_briefs` 与 `validate_scope`）；
+    - `review`：`approve_delivery(reason)`、`return_delivery(reason)`。
+  - 目标：以领域层校验作为唯一真相源，让员工在当前会话内实时感知契约类型错误（如整数/文本不匹配、SVG 无效、缺失交付项或分工范围违规）并原地修正，保持 KV Cache 连续，逐步替代事后外层 JSON 解析与重试补丁。
+- **多本地 Harness 异构接入（待定）**：
+  - 基于现有的 `AgentRuntime`、`RuntimeRouter` 与通用 `AcpPool`，后续扩展接入本机 **Antigravity（`agy acp --stdio`）** 与 **Codex（`codex exec` / `codex app-server`）**，并支持按员工或部门独立配置执行后端。
+
 ### 双部门 SVG 验收
 
 自主交付测试使用 Rust 调度器和 `autonomous: true`。旧 DSH 运行器已移除，`dsh-poc/test_item_runs` 中的旧结果只用于历史对照。
