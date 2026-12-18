@@ -22,9 +22,9 @@ impl Database {
                SELECT 1 FROM hiring_requests h JOIN role_training r ON r.request_id=h.id
                WHERE h.related_task_id=a.id AND h.status='pending')",
         )
-            .fetch_all(self.pool())
-            .await
-            .map_err(db_error)?;
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_error)?;
         for row in rows {
             let id = row.get::<Uuid, _>("id");
             let version = row.get("version");

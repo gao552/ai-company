@@ -1,0 +1,1150 @@
+//! Godot 4 engine discovery, version locking, and objective headless
+//! verification (direct or confined inside the DSH Windows ACL sandbox).
+use crate::{
+    process_guard::ProcessTreeGuard,
+    toolchain::{
+        probe_command_version, search_dirs_from_env, version_matches_lock, SemVer, ToolSource,
+        ToolSpec,
+    },
+    win_acl,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    env, fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+
+const MAX_CAPTURE_BYTES: usize = 128 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GodotInstallation {
+    pub console_exe: PathBuf,
+    pub version_raw: String,
+    pub semver: SemVer,
+    pub source: ToolSource,
+}
+
+impl GodotInstallation {
+    pub fn to_tool_spec(&self) -> ToolSpec {
+        ToolSpec {
+            id: "godot".into(),
+            executable: self.console_exe.clone(),
+            version: self.version_raw.clone(),
+            source: self.source.clone(),
+            extra_env: BTreeMap::new(),
+            usage_hint: Some(
+                "在 Windows 沙箱中调用 Godot 时请先设置 `$env:APPDATA=$env:TEMP; $env:LOCALAPPDATA=$env:TEMP` 并附带 `--headless --path . --log-file \"$env:TEMP\\godot.log\"`".into(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum GodotExecutionMode {
+    /// Run Godot directly under `ProcessTreeGuard` with an isolated temp dir
+    /// (`APPDATA`/`LOCALAPPDATA` redirected to a private temp folder).
+    Direct,
+    /// Run Godot confined as a frontline employee through DSH's `windows-acl`
+    /// restricted-token runner (`workspace-write` mode).
+    #[cfg(windows)]
+    WindowsAclSandbox {
+        dsh_exe: PathBuf,
+        runner_js: PathBuf,
+        temp_root: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GodotStepReport {
+    pub step: String,
+    pub args: Vec<String>,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u128,
+    pub passed: bool,
+    pub fatal_errors: Vec<String>,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub log_tail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GodotVerificationReport {
+    pub project_dir: String,
+    pub godot_exe: String,
+    pub godot_version: String,
+    pub version_lock: Option<String>,
+    pub confined: bool,
+    pub passed: bool,
+    pub summary: String,
+    pub steps: Vec<GodotStepReport>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GodotVerifyOptions {
+    pub version_lock: Option<String>,
+    pub check_all_gd_scripts: bool,
+    pub logic_scripts: Vec<String>,
+    pub run_main_scene: bool,
+    pub main_scene_quit_after: u32,
+    pub step_timeout: Duration,
+}
+
+impl Default for GodotVerifyOptions {
+    fn default() -> Self {
+        Self {
+            version_lock: None,
+            check_all_gd_scripts: true,
+            logic_scripts: Vec::new(),
+            run_main_scene: true,
+            main_scene_quit_after: 10,
+            step_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Prefer the `_console.exe` twin on Windows when a GUI `Godot_*.exe` path is
+/// supplied so stdout/stderr pipes work cleanly.
+pub fn prefer_console_binary(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let lower = stem.to_ascii_lowercase();
+            if !lower.ends_with("_console") {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    let sibling = path.with_file_name(format!("{stem}_console.{ext}"));
+                    if sibling.is_file() {
+                        return sibling;
+                    }
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn is_godot_executable_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.contains("godot") {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        lower.ends_with(".exe")
+    }
+    #[cfg(not(windows))]
+    {
+        !lower.ends_with(".txt")
+            && !lower.ends_with(".md")
+            && !lower.ends_with(".zip")
+            && !lower.ends_with(".pck")
+            && !lower.ends_with(".cfg")
+    }
+}
+
+fn default_godot_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        for drive in ["E:\\", "D:\\", "C:\\"] {
+            dirs.push(PathBuf::from(drive).join("software").join("godot"));
+            dirs.push(PathBuf::from(drive).join("Godot"));
+        }
+        if let Ok(pf) = env::var("ProgramFiles") {
+            dirs.push(PathBuf::from(pf).join("Godot"));
+        }
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(&local).join("Programs").join("Godot"));
+            dirs.push(PathBuf::from(local).join("Godot"));
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            dirs.push(PathBuf::from(profile).join("scoop").join("shims"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        if let Ok(home) = env::var("HOME") {
+            dirs.push(PathBuf::from(home).join(".local").join("bin"));
+        }
+    }
+    dirs
+}
+
+fn collect_godot_candidates(
+    explicit: Option<&Path>,
+    extra_search_dirs: &[PathBuf],
+) -> Vec<(PathBuf, ToolSource)> {
+    let mut raw = Vec::new();
+    if let Some(p) = explicit {
+        raw.push((prefer_console_binary(p), ToolSource::Explicit));
+    }
+    for env_key in ["RUNTIME_GODOT_EXE", "RUNTIME_TOOL_GODOT_PATH"] {
+        if let Ok(val) = env::var(env_key) {
+            let trimmed = val.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                raw.push((prefer_console_binary(Path::new(trimmed)), ToolSource::Env));
+            }
+        }
+    }
+
+    let mut scan_dirs = extra_search_dirs.to_vec();
+    scan_dirs.extend(search_dirs_from_env());
+    scan_dirs.extend(default_godot_search_dirs());
+
+    for dir in scan_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_godot_executable_name)
+            })
+            .map(|p| prefer_console_binary(&p))
+            .collect();
+        // Prefer console binaries and higher lexicographical versions first.
+        found.sort_by(|a, b| {
+            let ac = a.to_string_lossy().to_ascii_lowercase().contains("console");
+            let bc = b.to_string_lossy().to_ascii_lowercase().contains("console");
+            bc.cmp(&ac).then_with(|| b.cmp(a))
+        });
+        for path in found {
+            raw.push((path, ToolSource::SearchDir));
+        }
+    }
+
+    if let Ok(path_env) = env::var("PATH") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for dir in path_env.split(sep) {
+            let dir = dir.trim().trim_matches('"');
+            if dir.is_empty() {
+                continue;
+            }
+            for name in [
+                "godot4_console.exe",
+                "godot_console.exe",
+                "godot4.exe",
+                "godot.exe",
+                "godot4",
+                "godot",
+            ] {
+                let candidate = Path::new(dir).join(name);
+                if candidate.is_file() {
+                    raw.push((prefer_console_binary(&candidate), ToolSource::Path));
+                }
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for (path, source) in raw {
+        if !path.is_file() {
+            continue;
+        }
+        let key = fs::canonicalize(&path)
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            deduped.push((path, source));
+        }
+    }
+    deduped
+}
+
+/// Discover all working Godot binaries on the host without relying on PATH.
+pub async fn discover_all_godot(
+    explicit: Option<&Path>,
+    extra_search_dirs: &[PathBuf],
+) -> Vec<GodotInstallation> {
+    let candidates = collect_godot_candidates(explicit, extra_search_dirs);
+    let mut installs = Vec::new();
+    for (exe, source) in candidates {
+        if let Ok(version_raw) = probe_command_version(&exe, &["--version"], PROBE_TIMEOUT).await {
+            if let Some(semver) = SemVer::parse_prefix(&version_raw) {
+                installs.push(GodotInstallation {
+                    console_exe: exe,
+                    version_raw,
+                    semver,
+                    source,
+                });
+            }
+        }
+    }
+    installs
+}
+
+/// Resolve a single Godot installation honoring explicit path / env config and
+/// an optional version lock (e.g. `"4.8"` or `">=4.8,<5.0"`).
+pub async fn discover_godot(
+    explicit: Option<&Path>,
+    extra_search_dirs: &[PathBuf],
+    version_lock: Option<&str>,
+) -> Result<GodotInstallation> {
+    let env_lock = env::var("RUNTIME_GODOT_VERSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let effective_lock = version_lock.or(env_lock.as_deref());
+
+    if let Some(p) = explicit {
+        ensure!(
+            p.is_file(),
+            "显式指定的 Godot 可执行文件不存在：{}",
+            p.display()
+        );
+    }
+
+    let installs = discover_all_godot(explicit, extra_search_dirs).await;
+    if installs.is_empty() {
+        bail!(
+            "未探测到可用的 Godot 控制台程序。请设置 RUNTIME_GODOT_EXE（指向 Godot_*_console.exe）或 RUNTIME_TOOL_SEARCH_DIRS"
+        );
+    }
+
+    if let Some(lock) = effective_lock {
+        let mut matching: Vec<GodotInstallation> = Vec::new();
+        for inst in &installs {
+            if version_matches_lock(&inst.version_raw, lock)? {
+                matching.push(inst.clone());
+            }
+        }
+        if matching.is_empty() {
+            let found: Vec<String> = installs
+                .iter()
+                .map(|i| format!("{} ({})", i.version_raw, i.console_exe.display()))
+                .collect();
+            bail!(
+                "未找到满足版本锁 `{lock}` 的 Godot 引擎；已探测版本：{}",
+                found.join("、")
+            );
+        }
+        // Keep explicit/env priority first; among search-dir matches pick highest version.
+        matching.sort_by(|a, b| {
+            source_rank(&a.source)
+                .cmp(&source_rank(&b.source))
+                .then_with(|| b.semver.cmp(&a.semver))
+        });
+        return Ok(matching.into_iter().next().unwrap());
+    }
+
+    let mut ranked = installs;
+    ranked.sort_by(|a, b| {
+        source_rank(&a.source)
+            .cmp(&source_rank(&b.source))
+            .then_with(|| b.semver.cmp(&a.semver))
+    });
+    Ok(ranked.into_iter().next().unwrap())
+}
+
+fn source_rank(source: &ToolSource) -> u8 {
+    match source {
+        ToolSource::Explicit => 0,
+        ToolSource::Env => 1,
+        ToolSource::SearchDir => 2,
+        ToolSource::Path => 3,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectGodotMeta {
+    pub name: Option<String>,
+    pub main_scene: Option<String>,
+    pub version_lock: Option<String>,
+}
+
+/// Parse key metadata from `project.godot` (`config/name`, `run/main_scene`,
+/// and engine version lock from `[ai_company] godot_version` or `config/features`).
+pub fn parse_project_godot_meta(project_dir: &Path) -> Result<ProjectGodotMeta> {
+    let file = project_dir.join("project.godot");
+    ensure!(
+        file.is_file(),
+        "目录中缺少 project.godot：{}",
+        project_dir.display()
+    );
+    let content =
+        fs::read_to_string(&file).with_context(|| format!("读取 {} 失败", file.display()))?;
+    let mut meta = ProjectGodotMeta::default();
+    let mut section = String::new();
+    let mut features_version: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match (section.as_str(), key) {
+            ("application", "config/name") => {
+                meta.name = unquote(val);
+            }
+            ("application", "run/main_scene") => {
+                meta.main_scene = unquote(val);
+            }
+            ("application", "config/features") => {
+                features_version = extract_feature_version(val);
+            }
+            ("ai_company", "godot_version") => {
+                meta.version_lock = unquote(val);
+            }
+            _ => {}
+        }
+    }
+    if meta.version_lock.is_none() {
+        meta.version_lock = features_version;
+    }
+    Ok(meta)
+}
+
+fn unquote(val: &str) -> Option<String> {
+    let s = val.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        Some(s[1..s.len() - 1].to_owned())
+    } else if !s.is_empty() {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_feature_version(val: &str) -> Option<String> {
+    // PackedStringArray("4.8", "Forward Plus")
+    let mut rest = val;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let token = after[..end].trim();
+        if token
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            && token.contains('.')
+        {
+            return Some(token.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+/// Extract objective script/resource/parse errors from Godot stdout/stderr/log.
+/// Filters out benign Windows restricted-token CA-store / profiler warnings.
+pub fn extract_fatal_godot_errors(stdout: &str, stderr: &str, log: &str) -> Vec<String> {
+    const IGNORED_SUBSTRINGS: &[&str] = &[
+        "Failed to read the root certificate store",
+        "get_system_ca_certificates",
+        "objectdb_profiler_panel",
+        "_get_and_create_snapshot_storage_dir",
+        "Could not open 'user://' directory",
+        "Condition \"p_image.is_null()\" is true",
+        "Could not create directory: 'user://logs'",
+        "Failed to open log file for writing: user://logs/godot.log",
+    ];
+    const FATAL_PATTERNS: &[&str] = &[
+        "SCRIPT ERROR:",
+        "Parse Error:",
+        "ERROR: Failed to load script",
+        "ERROR: Failed loading resource",
+        "ERROR: Cannot open file 'res://",
+        "ERROR: Can't open file from path 'res://",
+        "ERROR: No loader found for resource:",
+        "ERROR: Error parsing",
+        "ERROR: Invalid ",
+        "ERROR: Unrecognized UID",
+        "ERROR: Scene file",
+        "ERROR: Failed to instantiate",
+        "ERROR: Parameter \"",
+        "ERROR: Condition \"!is_inside_tree()",
+        "Parse error",
+    ];
+
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+    for source in [stderr, log, stdout] {
+        for raw_line in source.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if IGNORED_SUBSTRINGS.iter().any(|ign| line.contains(ign)) {
+                continue;
+            }
+            if FATAL_PATTERNS.iter().any(|pat| line.contains(pat)) {
+                let compact: String = line.chars().take(300).collect();
+                if seen.insert(compact.clone()) {
+                    errors.push(compact);
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn collect_gd_scripts(project_dir: &Path) -> Result<Vec<String>> {
+    let mut scripts = Vec::new();
+    let mut stack = vec![project_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&dir)?.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if matches!(
+                    name_str.as_ref(),
+                    ".godot" | ".git" | "_shared" | "_tmp" | "node_modules" | "__pycache__"
+                ) || name_str.starts_with('.')
+                {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gd"))
+            {
+                if let Ok(rel) = path.strip_prefix(project_dir) {
+                    scripts.push(format!(
+                        "res://{}",
+                        rel.to_string_lossy().replace('\\', "/")
+                    ));
+                }
+            }
+        }
+    }
+    scripts.sort();
+    Ok(scripts)
+}
+
+fn tail_string(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let total = trimmed.chars().count();
+    if total <= max_chars {
+        return trimmed.to_owned();
+    }
+    trimmed.chars().skip(total - max_chars).collect()
+}
+
+fn ps_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
+/// Run a single Godot command either directly or confined inside DSH's Windows
+/// ACL sandbox, capturing stdout, stderr, and Godot's `--log-file` output.
+pub async fn run_godot_step(
+    godot: &GodotInstallation,
+    project_dir: &Path,
+    mode: &GodotExecutionMode,
+    step_name: &str,
+    godot_args: &[String],
+    step_timeout: Duration,
+) -> Result<GodotStepReport> {
+    let project_dir = win_acl::normalize_dir_path(project_dir)?;
+    let started = Instant::now();
+
+    let (exit_code, stdout, stderr, log_text) = match mode {
+        GodotExecutionMode::Direct => {
+            let isolated_tmp = env::temp_dir().join(format!(
+                "ai-company-godot-step-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&isolated_tmp).context("创建 Godot 独立临时目录失败")?;
+            struct DirCleanup(PathBuf);
+            impl Drop for DirCleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = DirCleanup(isolated_tmp.clone());
+            let log_file = isolated_tmp.join("godot.log");
+
+            let mut cmd = Command::new(&godot.console_exe);
+            cmd.args(godot_args)
+                .arg("--log-file")
+                .arg(&log_file)
+                .current_dir(&project_dir)
+                .env("TEMP", &isolated_tmp)
+                .env("TMP", &isolated_tmp)
+                .env("TMPDIR", &isolated_tmp)
+                .env("APPDATA", &isolated_tmp)
+                .env("LOCALAPPDATA", &isolated_tmp)
+                .env("XDG_DATA_HOME", &isolated_tmp)
+                .env("XDG_CONFIG_HOME", &isolated_tmp)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let (code, out, err) = spawn_and_capture(cmd, step_timeout, step_name).await?;
+            let log = fs::read_to_string(&log_file).unwrap_or_default();
+            (code, out, err, log)
+        }
+        #[cfg(windows)]
+        GodotExecutionMode::WindowsAclSandbox {
+            dsh_exe,
+            runner_js,
+            temp_root,
+        } => {
+            let ws_dir = win_acl::prepare_sandbox_dir(&project_dir, "Godot 工程目录")?;
+            let tmp_dir = win_acl::prepare_sandbox_dir(temp_root, "Godot 沙箱临时目录")?;
+            win_acl::ensure_disjoint_dirs(&ws_dir, &tmp_dir)?;
+
+            // Inside the confined child, runner.js points $env:TEMP to a newly
+            // created private child directory that carries the temp capability
+            // SID. Redirect APPDATA/LOCALAPPDATA and --log-file there so Godot
+            // never attempts to write the user's real %APPDATA%\Godot.
+            let quoted_args: Vec<String> = godot_args.iter().map(|a| ps_single_quote(a)).collect();
+            let log_marker = "__AI_COMPANY_GODOT_LOG_BEGIN__";
+            let ps_script = format!(
+                "$env:APPDATA = $env:TEMP; $env:LOCALAPPDATA = $env:TEMP; \
+                 $logFile = Join-Path $env:TEMP 'godot.log'; \
+                 $godotArgs = @({}); \
+                 $godotArgs += @('--log-file', $logFile); \
+                 & {} @godotArgs; \
+                 $code = $LASTEXITCODE; \
+                 if (Test-Path $logFile) {{ \
+                   Write-Output '{log_marker}'; \
+                   Get-Content -Path $logFile -Raw -ErrorAction SilentlyContinue | Write-Output; \
+                 }}; \
+                 exit $code",
+                quoted_args.join(", "),
+                ps_single_quote(&godot.console_exe.to_string_lossy())
+            );
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = Command::new(dsh_exe);
+            cmd.arg(runner_js)
+                .args([
+                    "--workspace",
+                    &ws_dir.to_string_lossy(),
+                    "--temp",
+                    &tmp_dir.to_string_lossy(),
+                    "--mode",
+                    "workspace-write",
+                    "--",
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    &ps_script,
+                ])
+                .current_dir(&ws_dir)
+                .env("ELECTRON_RUN_AS_NODE", "1")
+                .env("TEMP", &tmp_dir)
+                .env("TMP", &tmp_dir)
+                .env("TMPDIR", &tmp_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .creation_flags(CREATE_NO_WINDOW);
+
+            let (code, combined_out, err) = spawn_and_capture(cmd, step_timeout, step_name).await?;
+            let (out, log) = match combined_out.split_once(log_marker) {
+                Some((before, after)) => (before.to_owned(), after.trim().to_owned()),
+                None => (combined_out, String::new()),
+            };
+            (code, out, err, log)
+        }
+    };
+
+    let fatal_errors = extract_fatal_godot_errors(&stdout, &stderr, &log_text);
+    let passed = exit_code == Some(0) && fatal_errors.is_empty();
+    Ok(GodotStepReport {
+        step: step_name.to_owned(),
+        args: godot_args.to_vec(),
+        exit_code,
+        duration_ms: started.elapsed().as_millis(),
+        passed,
+        fatal_errors,
+        stdout_tail: tail_string(&stdout, 2000),
+        stderr_tail: tail_string(&stderr, 2000),
+        log_tail: tail_string(&log_text, 2000),
+    })
+}
+
+async fn spawn_and_capture(
+    mut cmd: Command,
+    step_timeout: Duration,
+    step_name: &str,
+) -> Result<(Option<i32>, String, String)> {
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动 Godot 校验步骤 `{step_name}` 失败"))?;
+    let mut guard = ProcessTreeGuard::attach(child.id());
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing Godot stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("missing Godot stderr"))?;
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(MAX_CAPTURE_BYTES as u64)
+            .read_to_end(&mut buf)
+            .await;
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr
+            .take(MAX_CAPTURE_BYTES as u64)
+            .read_to_end(&mut buf)
+            .await;
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let status = timeout(step_timeout, child.wait())
+        .await
+        .map_err(|_| anyhow!("Godot 步骤 `{step_name}` 超时（{step_timeout:?}）"))??;
+    guard.defuse();
+    let out = out_task.await.unwrap_or_default();
+    let err = err_task.await.unwrap_or_default();
+    Ok((status.code(), out, err))
+}
+
+/// Run the full objective headless verification pipeline for a Godot project:
+/// 1. Check `project.godot` version lock against the selected Godot binary.
+/// 2. Headless import (`--headless --path <dir> --import --quit`).
+/// 3. Optional `--check-only` parse/type check across all `.gd` scripts.
+/// 4. Optional GDScript logic test execution (`--headless --script ...`).
+/// 5. Optional main scene boot-and-quit smoke test (`--headless --quit-after N`).
+pub async fn verify_godot_project(
+    godot: &GodotInstallation,
+    project_dir: &Path,
+    mode: &GodotExecutionMode,
+    options: &GodotVerifyOptions,
+) -> Result<GodotVerificationReport> {
+    let project_dir = win_acl::normalize_dir_path(project_dir)?;
+    let meta = parse_project_godot_meta(&project_dir)?;
+    let effective_lock = options
+        .version_lock
+        .clone()
+        .or_else(|| meta.version_lock.clone());
+
+    if let Some(lock) = &effective_lock {
+        ensure!(
+            version_matches_lock(&godot.version_raw, lock)?,
+            "Godot 版本不满足项目锁定要求：项目锁定 `{lock}`，当前引擎为 `{}`（{}）",
+            godot.version_raw,
+            godot.console_exe.display()
+        );
+    }
+
+    let path_str = project_dir.to_string_lossy().into_owned();
+    let confined = !matches!(mode, GodotExecutionMode::Direct);
+    let mut steps = Vec::new();
+
+    // Step 1: Headless import
+    let import_args = vec![
+        "--headless".into(),
+        "--path".into(),
+        path_str.clone(),
+        "--import".into(),
+        "--quit".into(),
+    ];
+    let mut import_res = run_godot_step(
+        godot,
+        &project_dir,
+        mode,
+        "import",
+        &import_args,
+        options.step_timeout,
+    )
+    .await?;
+    if import_res.passed && !project_dir.join(".godot").is_dir() {
+        import_res.passed = false;
+        import_res
+            .fatal_errors
+            .push("无头导入结束后未生成 .godot 缓存目录".into());
+    }
+    steps.push(import_res);
+
+    // Step 2: Static GDScript syntax/type check for every .gd file
+    if options.check_all_gd_scripts {
+        for script in collect_gd_scripts(&project_dir)? {
+            let check_args = vec![
+                "--headless".into(),
+                "--path".into(),
+                path_str.clone(),
+                "--check-only".into(),
+                "--script".into(),
+                script.clone(),
+            ];
+            let res = run_godot_step(
+                godot,
+                &project_dir,
+                mode,
+                &format!("check:{script}"),
+                &check_args,
+                options.step_timeout,
+            )
+            .await?;
+            steps.push(res);
+        }
+    }
+
+    // Step 3: Execute requested GDScript logic test scripts
+    for script in &options.logic_scripts {
+        let run_args = vec![
+            "--headless".into(),
+            "--path".into(),
+            path_str.clone(),
+            "--script".into(),
+            script.clone(),
+        ];
+        let res = run_godot_step(
+            godot,
+            &project_dir,
+            mode,
+            &format!("script:{script}"),
+            &run_args,
+            options.step_timeout,
+        )
+        .await?;
+        steps.push(res);
+    }
+
+    // Step 4: Boot main scene headless and quit cleanly
+    if options.run_main_scene {
+        if let Some(main_scene) = &meta.main_scene {
+            let boot_args = vec![
+                "--headless".into(),
+                "--path".into(),
+                path_str.clone(),
+                "--quit-after".into(),
+                options.main_scene_quit_after.max(1).to_string(),
+            ];
+            let res = run_godot_step(
+                godot,
+                &project_dir,
+                mode,
+                &format!("main_scene:{main_scene}"),
+                &boot_args,
+                options.step_timeout,
+            )
+            .await?;
+            steps.push(res);
+        } else {
+            steps.push(GodotStepReport {
+                step: "main_scene".into(),
+                args: Vec::new(),
+                exit_code: None,
+                duration_ms: 0,
+                passed: false,
+                fatal_errors: vec!["project.godot 未声明 run/main_scene".into()],
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                log_tail: String::new(),
+            });
+        }
+    }
+
+    let failed_steps: Vec<String> = steps
+        .iter()
+        .filter(|s| !s.passed)
+        .map(|s| s.step.clone())
+        .collect();
+    let passed = failed_steps.is_empty();
+    let summary = if passed {
+        format!(
+            "Godot {} 无头校验通过（共 {} 步，confined={confined}）",
+            godot.version_raw,
+            steps.len()
+        )
+    } else {
+        format!(
+            "Godot {} 无头校验失败：{} 步未通过（{}）",
+            godot.version_raw,
+            failed_steps.len(),
+            failed_steps.join("、")
+        )
+    };
+
+    Ok(GodotVerificationReport {
+        project_dir: path_str,
+        godot_exe: godot.console_exe.to_string_lossy().into_owned(),
+        godot_version: godot.version_raw.clone(),
+        version_lock: effective_lock,
+        confined,
+        passed,
+        summary,
+        steps,
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GodotSandboxPreflightReport {
+    pub godot_exe: String,
+    pub godot_version: String,
+    pub confined: bool,
+    pub positive_verification: GodotVerificationReport,
+    pub negative_syntax_error_detected: bool,
+    pub negative_error_sample: String,
+}
+
+/// Write a minimal Godot 4 project and verify both:
+/// 1. Positive path: import + GDScript check-only + logic test + main scene boot/quit pass.
+/// 2. Negative path: injecting a GDScript type/syntax error is objectively caught as failed.
+pub async fn run_minimal_godot_preflight(
+    godot: &GodotInstallation,
+    workspace_root: &Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] dsh_sandbox: Option<(&Path, &Path)>,
+) -> Result<GodotSandboxPreflightReport> {
+    let probe_root = workspace_root.join(format!(
+        "_godot_preflight_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fs::create_dir_all(&probe_root).context("创建 Godot 预检根目录失败")?;
+    let _cleanup = Cleanup(probe_root.clone());
+
+    let proj_dir = win_acl::prepare_sandbox_dir(&probe_root.join("project"), "Godot 预检工程")?;
+    let tmp_dir = win_acl::prepare_sandbox_dir(&probe_root.join("temp"), "Godot 预检临时目录")?;
+    win_acl::ensure_disjoint_dirs(&proj_dir, &tmp_dir)?;
+
+    let feature_ver = format!("{}.{}", godot.semver.major, godot.semver.minor);
+    fs::write(
+        proj_dir.join("project.godot"),
+        format!(
+            "config_version=5\n\n[application]\nconfig/name=\"PreflightMinimal\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"{feature_ver}\")\n"
+        ),
+    )?;
+    fs::write(
+        proj_dir.join("main.gd"),
+        "extends Node\n\nfunc _ready() -> void:\n\tprint(\"MAIN_SCENE_READY=1\")\n\tget_tree().quit(0)\n",
+    )?;
+    fs::write(
+        proj_dir.join("main.tscn"),
+        "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://main.gd\" id=\"1\"]\n\n[node name=\"Main\" type=\"Node\"]\nscript = ExtResource(\"1\")\n",
+    )?;
+    fs::write(
+        proj_dir.join("test_logic.gd"),
+        "extends SceneTree\n\nfunc _init() -> void:\n\tvar total := 20 + 22\n\tif total != 42:\n\t\tpush_error(\"unexpected math result\")\n\t\tquit(1)\n\tprint(\"LOGIC_TEST_OK=42\")\n\tquit(0)\n",
+    )?;
+
+    #[cfg(windows)]
+    let mode = match dsh_sandbox {
+        Some((dsh_exe, runner_js)) => GodotExecutionMode::WindowsAclSandbox {
+            dsh_exe: dsh_exe.to_path_buf(),
+            runner_js: runner_js.to_path_buf(),
+            temp_root: tmp_dir.clone(),
+        },
+        None => GodotExecutionMode::Direct,
+    };
+    #[cfg(not(windows))]
+    let mode = GodotExecutionMode::Direct;
+
+    let positive = verify_godot_project(
+        godot,
+        &proj_dir,
+        &mode,
+        &GodotVerifyOptions {
+            version_lock: Some(feature_ver.clone()),
+            check_all_gd_scripts: true,
+            logic_scripts: vec!["res://test_logic.gd".into()],
+            run_main_scene: true,
+            main_scene_quit_after: 10,
+            step_timeout: Duration::from_secs(45),
+        },
+    )
+    .await?;
+
+    ensure!(
+        positive.passed,
+        "最小 Godot 工程正向预检未通过：{}",
+        positive.summary
+    );
+    let logic_ok = positive
+        .steps
+        .iter()
+        .find(|s| s.step == "script:res://test_logic.gd")
+        .is_some_and(|s| s.stdout_tail.contains("LOGIC_TEST_OK=42"));
+    let scene_ok = positive
+        .steps
+        .iter()
+        .find(|s| s.step == "main_scene:res://main.tscn")
+        .is_some_and(|s| s.stdout_tail.contains("MAIN_SCENE_READY=1"));
+    ensure!(logic_ok, "GDScript 逻辑测试未输出预期结果 LOGIC_TEST_OK=42");
+    ensure!(scene_ok, "主场景未输出预期就绪标记 MAIN_SCENE_READY=1");
+
+    // Negative test: inject an intentional GDScript type/syntax error into main.gd
+    // and verify that even if Godot's --quit-after exits 0, verification fails objectively!
+    fs::write(
+        proj_dir.join("main.gd"),
+        "extends Node\n\nfunc _ready() -> void:\n\tvar broken: int = \"not_an_integer\"\n\tprint(broken)\n\tget_tree().quit(0)\n",
+    )?;
+    let negative = verify_godot_project(
+        godot,
+        &proj_dir,
+        &mode,
+        &GodotVerifyOptions {
+            version_lock: Some(feature_ver),
+            check_all_gd_scripts: true,
+            logic_scripts: Vec::new(),
+            run_main_scene: true,
+            main_scene_quit_after: 5,
+            step_timeout: Duration::from_secs(45),
+        },
+    )
+    .await?;
+
+    let main_scene_caught = negative
+        .steps
+        .iter()
+        .find(|s| s.step == "main_scene:res://main.tscn")
+        .is_some_and(|s| !s.passed && !s.fatal_errors.is_empty());
+    let check_caught = negative
+        .steps
+        .iter()
+        .find(|s| s.step == "check:res://main.gd")
+        .is_some_and(|s| !s.passed && !s.fatal_errors.is_empty());
+    ensure!(
+        !negative.passed && check_caught && main_scene_caught,
+        "故意注入的 GDScript 错误未被客观拦截（check_caught={check_caught}, main_scene_caught={main_scene_caught}）"
+    );
+
+    let sample = negative
+        .steps
+        .iter()
+        .flat_map(|s| s.fatal_errors.iter())
+        .next()
+        .cloned()
+        .unwrap_or_default();
+
+    Ok(GodotSandboxPreflightReport {
+        godot_exe: godot.console_exe.to_string_lossy().into_owned(),
+        godot_version: godot.version_raw.clone(),
+        confined: !matches!(mode, GodotExecutionMode::Direct),
+        positive_verification: positive,
+        negative_syntax_error_detected: true,
+        negative_error_sample: sample,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_project_godot_reads_main_scene_and_version_lock() {
+        let dir = env::temp_dir().join(format!(
+            "ai-company-pg-meta-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("project.godot"),
+            r#"config_version=5
+
+[application]
+config/name="DemoGame"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.8", "GL Compatibility")
+"#,
+        )
+        .unwrap();
+        let meta = parse_project_godot_meta(&dir).unwrap();
+        assert_eq!(meta.name.as_deref(), Some("DemoGame"));
+        assert_eq!(meta.main_scene.as_deref(), Some("res://scenes/main.tscn"));
+        assert_eq!(meta.version_lock.as_deref(), Some("4.8"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fatal_error_classifier_ignores_ca_store_noise_and_catches_script_errors() {
+        let benign = "ERROR: Failed to read the root certificate store.\n   at: get_system_ca_certificates (platform/windows/os_windows.cpp:2647)\n";
+        assert!(extract_fatal_godot_errors("", benign, "").is_empty());
+
+        let broken = "SCRIPT ERROR: Parse Error: Cannot assign a value of type \"String\" as \"int\".\nERROR: Failed to load script \"res://main.gd\" with error \"Parse error\".\n";
+        let errs = extract_fatal_godot_errors("", broken, "");
+        assert_eq!(errs.len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn real_godot_preflight_in_windows_acl_sandbox_passes_when_installed() {
+        let Ok(godot) = discover_godot(None, &[], Some("4.8")).await else {
+            return;
+        };
+        let dsh_exe = crate::dsh::discover_dsh_executable().or_else(|| {
+            let p = PathBuf::from(r"E:\software\dsh\DeepSeek Harness.exe");
+            p.is_file().then_some(p)
+        });
+        let runner_pair = dsh_exe.and_then(|exe| {
+            let url = crate::dsh::resolve_bin_js_url_for(&exe).ok()?;
+            let runner = crate::dsh::resolve_windows_acl_runner_for(&url).ok()?;
+            Some((exe, runner))
+        });
+
+        let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("tmp")
+            .join(format!(
+                "godot-sandbox-test-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+        let report = run_minimal_godot_preflight(
+            &godot,
+            &ws_root,
+            runner_pair
+                .as_ref()
+                .map(|(e, r)| (e.as_path(), r.as_path())),
+        )
+        .await
+        .expect("Godot 4.8 minimal preflight should pass positive and catch negative error");
+
+        assert!(report.positive_verification.passed);
+        assert!(report.negative_syntax_error_detected);
+        assert!(!report.negative_error_sample.is_empty());
+        if runner_pair.is_some() {
+            assert!(report.confined);
+        }
+        let _ = fs::remove_dir_all(&ws_root);
+    }
+}

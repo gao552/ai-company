@@ -31,7 +31,8 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 </section>
 <aside>
 <div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">听完总结后，确认最终需求和交付要求，再由项目负责人安排任务。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
-<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
+<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="projectId">持久化项目 ID · 留空自动生成</label><input id="projectId" placeholder="例如：godot_demo_01（仅字母、数字、下划线或连字符）"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
+<div class="card" id="projectsCard" hidden><div class="between panelTitle"><h2>持久化项目</h2><small id="projectsCount"></small></div><div id="projectsList"></div></div>
 <div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>未命中输入</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div>
 <div class="stats"><div><small>缓存读取</small><strong id="tcache">—</strong></div><div><small>缓存命中率</small><strong id="chit">—</strong></div></div>
 <div class="stats"><div><small>其中推理 Token</small><strong id="reason">—</strong></div><div><small>非推理输出 Token</small><strong id="other">—</strong></div></div>
@@ -166,8 +167,15 @@ function draw(){
  txt('tcache',liveCache?liveCache.toLocaleString():'—');
  txt('chit',liveCache&&liveIn+liveCache?((liveCache/(liveIn+liveCache))*100).toFixed(1)+'%':'—');
  drawUsage(jobs);
- if(idle)return;
- txt('foot','本地记录　'+state.folder+'　·　结束实验后保留记录和已提交的成果');
+ if(idle){
+  const list=state.projects||[];
+  show('projectsCard',list.length>0);
+  txt('projectsCount',list.length+' 个');
+  render('projectsList',list.map(p=>'<div class="task"><div class="between"><h3>'+esc(p.id)+'</h3><span class="label">'+esc(p.phase==='running'?'执行中':'会议中')+'</span></div><small>'+esc(p.updated_at||'')+' · '+esc(p.harness||'')+'</small>'+(p.requirement?'<p class="muted">'+esc(p.requirement)+'</p>':'')+'<div class="actions" style="margin-top:8px"><button class="primary" data-open="'+esc(p.id)+'">打开并恢复</button></div></div>').join(''));
+  return;
+ }
+ show('projectsCard',false);
+ txt('foot','持久化项目　'+(state.project_root||state.folder)+'　·　结束实验仅清理可重建缓存，源码、制品与状态库均保留');
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
  const messages=state.rounds.map(r=>'<div class="bubble mine"><h3>你 · 主持人</h3>'+info(r.text)+'</div>'+Object.entries(r.jobs).map(([id,j])=>{
   const m=byId[j];return '<div class="bubble"><h3>'+name(id)+(id===state.director?' · 总结':'')+'</h3>'+info(m?.state==='failed'?'本轮发言失败，请检查本地服务日志。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
@@ -206,14 +214,15 @@ function draw(){
 $('departments').oninput=people;
 $('harness').onchange=draw;
 $('sample').onclick=async()=>{try{const d=await api('sample');$('text').value=d.text;$('goal').value='制作 SVG 插画并交付答案说明';$('outputs').value='result.svg，答案说明'}catch(e){error(e)}};
-$('send').onclick=()=>act('speak',{text:$('text').value,departments:$('departments').value,speaker:$('speaker').value,harness:$('harness').value});
+$('send').onclick=()=>act('speak',{text:$('text').value,departments:$('departments').value,speaker:$('speaker').value,harness:$('harness').value,project_id:$('projectId').value});
 $('release').onclick=()=>{if(!$('req').value)$('req').value=state.requirement;if(!$('goal').value)$('goal').value='完成启动会确认的项目';$('form').showModal()};
 $('confirm').onclick=()=>act('release',{goal:$('goal').value,requirement:$('req').value,outputs:$('outputs').value,criteria:$('criteria').value});
-$('stop').onclick=()=>{if(confirm('结束当前实验？运行中的任务将停止，保留活动记录和已提交的快照，临时数据库会关闭并清理。'))act('stop')};
+$('stop').onclick=()=>{if(confirm('停止当前实验？将关闭服务与持久化数据库、仅清理可重建缓存；项目源码、工作副本、制品和数据库状态均保留，可随时重新打开恢复。'))act('stop')};
 let urls=[];
 $('viewer').onclose=()=>{urls.forEach(u=>URL.revokeObjectURL(u));urls=[]};
 document.addEventListener('click',async e=>{
  const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.open)act('open',{project_id:b.dataset.open,harness:$('harness').value});
  if(b.dataset.hire)act('hire',{id:b.dataset.hire,action:b.dataset.a});
  if(b.id=='pass'||b.id=='back'){
    const r=state.tasks.find(t=>!t.parent);

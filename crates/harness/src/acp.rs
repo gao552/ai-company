@@ -9,7 +9,7 @@
 //! ~0 ms startup latency (ideal for strictly serial meeting turns), while
 //! concurrent jobs spawn additional isolated workers up to `max_idle` and
 //! dropped/cancelled futures cleanly kill only their own worker process tree.
-use crate::runtime::RuntimeImage;
+use crate::{process_guard::ProcessTreeGuard, runtime::RuntimeImage};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -42,41 +42,6 @@ pub struct AcpPromptResult {
     pub completed: bool,
     pub stop_reason: String,
     pub context_used: Option<u64>,
-}
-
-struct ProcessTreeGuard {
-    pid: Option<u32>,
-}
-
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            kill_process_tree(pid);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn kill_process_tree(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::thread::Builder::new().spawn(move || {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    });
-}
-
-#[cfg(not(windows))]
-fn kill_process_tree(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 pub struct AcpConn {
@@ -113,7 +78,7 @@ impl AcpConn {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn ACP server {}", spec.program.display()))?;
-        let guard = ProcessTreeGuard { pid: child.id() };
+        let guard = ProcessTreeGuard::attach(child.id());
         let stdin = child
             .stdin
             .take()

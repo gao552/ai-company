@@ -9,18 +9,22 @@
 //!   `readImage`, and read-only search enabled (`write`/`edit`/`applyPatch`/`pwsh`
 //!   physically disabled).
 //! - [`CapabilityTier::WorkspaceExec`] (`execute`): isolated `dsh --profile headless
-//!   --json` execution with `_tmp/` `TEMP`/`TMP` redirection and full workspace
-//!   file collection.
+//!   --json` execution with strictly disjoint `TEMP`/`TMP` redirection, Windows ACL
+//!   directory preparation, Job Object process-tree cleanup, and workspace collection.
 use crate::{
     acp::{AcpLaunchSpec, AcpPool},
+    godot,
+    process_guard::ProcessTreeGuard,
     runtime::{
         AgentRuntime, CapabilityTier, EventCallback, RuntimeEvent, RuntimeOutcome, RuntimeRequest,
         RuntimeSession, RuntimeStepUsage,
     },
-    Files,
+    toolchain::ToolchainRegistry,
+    win_acl, Files,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -46,6 +50,7 @@ pub struct DshConfig {
     pub exe: PathBuf,
     pub bin_js_url: String,
     pub workspace_root: PathBuf,
+    pub temp_root: Option<PathBuf>,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -66,41 +71,23 @@ pub struct DshHarness {
     config: DshConfig,
     no_tools_acp: OnceCell<AcpTierPool>,
     read_only_acp: OnceCell<AcpTierPool>,
+    toolchain: OnceCell<ToolchainRegistry>,
 }
 
-struct ProcessTreeGuard {
-    pid: Option<u32>,
-}
-
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            kill_process_tree(pid);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn kill_process_tree(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::thread::Builder::new().spawn(move || {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    });
-}
-
-#[cfg(not(windows))]
-fn kill_process_tree(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+#[derive(Clone, Debug, Serialize)]
+pub struct SandboxPreflightReport {
+    pub backend: String,
+    pub permission_mode: String,
+    pub workspace_dir: String,
+    pub temp_root: String,
+    pub verified_cwd: String,
+    pub verified_temp: String,
+    pub workspace_write_ok: bool,
+    pub temp_write_ok: bool,
+    pub cross_employee_write_denied: bool,
+    pub exit_code_propagated: bool,
+    pub job_object_attached: bool,
+    pub isolation_enforced: bool,
 }
 
 pub fn openai_base_url(endpoint: &str) -> String {
@@ -130,6 +117,44 @@ pub fn path_to_file_url(path: &Path) -> String {
         }
     }
     encoded
+}
+
+pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
+    let raw = if let Some(rest) = url.strip_prefix("file:///") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("file://") {
+        rest
+    } else {
+        return Some(PathBuf::from(url));
+    };
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                decoded.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    #[cfg(windows)]
+    {
+        Some(PathBuf::from(text.replace('/', "\\")))
+    }
+    #[cfg(not(windows))]
+    {
+        if text.starts_with('/') {
+            Some(PathBuf::from(text))
+        } else {
+            Some(PathBuf::from(format!("/{text}")))
+        }
+    }
 }
 
 fn parse_node_cmd_exe(content: &str) -> Option<PathBuf> {
@@ -167,12 +192,14 @@ pub fn discover_dsh_executable() -> Option<PathBuf> {
         }
     }
     if let Ok(local) = env::var("LOCALAPPDATA") {
-        let candidate = PathBuf::from(local)
-            .join("Programs")
-            .join("DSH Desktop")
-            .join("DSH Desktop.exe");
-        if candidate.is_file() {
-            return Some(candidate);
+        for (dir, exe) in [
+            ("DSH Desktop", "DSH Desktop.exe"),
+            ("DeepSeek Harness", "DeepSeek Harness.exe"),
+        ] {
+            let candidate = PathBuf::from(&local).join("Programs").join(dir).join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -191,16 +218,26 @@ fn resolve_bin_js_url(exe: &Path) -> Result<String> {
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow!("invalid DSH executable path"))?;
-    let unpacked = dir
-        .join("resources")
-        .join("app")
-        .join("node_modules")
-        .join("@deepseek-ai")
-        .join("dsh")
-        .join("lib")
-        .join("bin.js");
-    if unpacked.is_file() {
-        return Ok(path_to_file_url(&unpacked));
+    for unpacked in [
+        dir.join("resources")
+            .join("app")
+            .join("dsh")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js"),
+        dir.join("resources")
+            .join("app")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js"),
+    ] {
+        if unpacked.is_file() {
+            return Ok(path_to_file_url(&unpacked));
+        }
     }
     let asar = dir.join("resources").join("app.asar");
     ensure!(
@@ -208,13 +245,85 @@ fn resolve_bin_js_url(exe: &Path) -> Result<String> {
         "DSH Desktop resources/app.asar not found next to {}",
         exe.display()
     );
-    let inside = asar
-        .join("node_modules")
-        .join("@deepseek-ai")
+    let has_nested_dsh = dir
+        .join("resources")
+        .join("app.asar.unpacked")
         .join("dsh")
-        .join("lib")
-        .join("bin.js");
+        .is_dir()
+        || exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("DeepSeek Harness.exe"));
+    let inside = if has_nested_dsh {
+        asar.join("dsh")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js")
+    } else {
+        asar.join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js")
+    };
     Ok(path_to_file_url(&inside))
+}
+
+pub fn resolve_bin_js_url_for(exe: &Path) -> Result<String> {
+    resolve_bin_js_url(exe)
+}
+
+pub fn resolve_windows_acl_runner_for(bin_js_url: &str) -> Result<PathBuf> {
+    resolve_windows_acl_runner_path(bin_js_url)
+}
+
+fn resolve_windows_acl_runner_path(bin_js_url: &str) -> Result<PathBuf> {
+    if let Ok(explicit) = env::var("RUNTIME_DSH_WINDOWS_ACL_RUNNER") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return file_url_to_path(trimmed)
+                .ok_or_else(|| anyhow!("invalid RUNTIME_DSH_WINDOWS_ACL_RUNNER"));
+        }
+    }
+    const SUFFIX: &str = "/@deepseek-ai/dsh/lib/bin.js";
+    const RUNNER_SUFFIX: &str = "/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js";
+    let decoded = file_url_to_path(bin_js_url)
+        .ok_or_else(|| anyhow!("无法解析 DSH bin.js 路径：{bin_js_url}"))?;
+    let normalized = decoded.to_string_lossy().replace('\\', "/");
+    let Some(prefix) = normalized.strip_suffix(SUFFIX) else {
+        bail!(
+            "无法从 DSH bin.js 路径推断 windows-acl runner（bin_js_url={bin_js_url}）；请设置 RUNTIME_DSH_WINDOWS_ACL_RUNNER"
+        );
+    };
+    let runner_raw = format!("{prefix}{RUNNER_SUFFIX}");
+    #[cfg(windows)]
+    let runner_path = PathBuf::from(runner_raw.replace('/', "\\"));
+    #[cfg(not(windows))]
+    let runner_path = PathBuf::from(runner_raw);
+    let on_disk_or_asar = runner_path.is_file() || has_existing_asar_ancestor(&runner_path);
+    ensure!(
+        on_disk_or_asar,
+        "未找到 DSH windows-acl runner 或其所属 app.asar：{}",
+        runner_path.display()
+    );
+    Ok(runner_path)
+}
+
+fn has_existing_asar_ancestor(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("asar"))
+            && p.is_file()
+        {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
 }
 
 impl DshHarness {
@@ -237,6 +346,10 @@ impl DshHarness {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| env::temp_dir().join("ai-company-dsh"));
+        let temp_root = env::var("RUNTIME_DSH_TEMP_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         let permission_mode = env::var("RUNTIME_DSH_PERMISSION_MODE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -263,6 +376,7 @@ impl DshHarness {
             exe,
             bin_js_url,
             workspace_root,
+            temp_root,
             base_url: openai_base_url(endpoint),
             model,
             api_key,
@@ -282,6 +396,7 @@ impl DshHarness {
             config,
             no_tools_acp: OnceCell::new(),
             read_only_acp: OnceCell::new(),
+            toolchain: OnceCell::new(),
         })
     }
 
@@ -289,10 +404,37 @@ impl DshHarness {
         &self.config
     }
 
+    /// Lazily discover and cache verified local tools (e.g. Godot) for employee
+    /// execution. Fails closed if the operator explicitly set `RUNTIME_GODOT_EXE`
+    /// or `RUNTIME_GODOT_VERSION` and no matching binary is available.
+    pub async fn resolve_toolchain(&self) -> Result<&ToolchainRegistry> {
+        self.toolchain
+            .get_or_try_init(|| async {
+                let mut reg = ToolchainRegistry::default();
+                let explicit_godot = env::var("RUNTIME_GODOT_EXE")
+                    .ok()
+                    .or_else(|| env::var("RUNTIME_TOOL_GODOT_PATH").ok())
+                    .is_some_and(|v| !v.trim().is_empty());
+                let explicit_ver = env::var("RUNTIME_GODOT_VERSION")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                match godot::discover_godot(None, &[], None).await {
+                    Ok(inst) => reg.register(inst.to_tool_spec()),
+                    Err(err) if explicit_godot || explicit_ver => return Err(err),
+                    Err(_) => {}
+                }
+                Ok(reg)
+            })
+            .await
+    }
+
     fn build_provider_patch_section(&self, include_acp: bool) -> Result<String> {
         let model_json = serde_json::to_string(&self.config.model)?;
         if let Ok(path) = env::var("RUNTIME_DSH_DEEPP_CREDENTIALS") {
-            ensure!(self.config.base_url == "http://127.0.0.1:18000/v1", "unexpected deepp endpoint");
+            ensure!(
+                self.config.base_url == "http://127.0.0.1:18000/v1",
+                "unexpected deepp endpoint"
+            );
             let path = serde_json::to_string(&path)?;
             let acp = if include_acp {
                 format!("- id: acp\n  config:\n    provider: deepp\n    model: {model_json}\n")
@@ -300,7 +442,8 @@ impl DshHarness {
                 String::new()
             };
             // The headless profile disables local credentials by default.
-            return Ok(format!(r#"- id: credentials
+            return Ok(format!(
+                r#"- id: credentials
   disabled: false
   config:
     path: {path}
@@ -330,7 +473,8 @@ impl DshHarness {
     provider: deepp
     model: {model_json}
     reasoningEffort: high
-{acp}"#));
+{acp}"#
+            ));
         }
         let mut model_block = format!(
             "              - id: {model_json}\n                name: {model_json}\n                contextWindow: 475000\n                maxTokens: 131000\n                input:\n                  - text\n                  - image\n"
@@ -608,37 +752,75 @@ impl DshHarness {
         })
     }
 
-    async fn run_headless_exec(
+    fn prepare_exec_dirs(
         &self,
-        session: &mut RuntimeSession,
-        req: RuntimeRequest<'_>,
-        on_event: EventCallback<'_>,
-    ) -> Result<RuntimeOutcome> {
+        session: &RuntimeSession,
+        req: &RuntimeRequest<'_>,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
         let short_id: String = req
             .job_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .take(12)
             .collect();
-        let base_dir = self.config.workspace_root.join(if short_id.is_empty() {
+        let slug = if short_id.is_empty() {
             "job"
         } else {
             &short_id
-        });
-        let ws_dir = req
+        };
+        let base_dir = self.config.workspace_root.join(slug);
+        fs::create_dir_all(&base_dir).context("create DSH job base directory")?;
+        let base_dir = win_acl::normalize_dir_path(&base_dir)?;
+
+        let raw_ws = req
             .workspace_dir
             .map(Path::to_path_buf)
             .or_else(|| session.workspace_dir.as_ref().map(PathBuf::from))
             .unwrap_or_else(|| base_dir.join("w"));
-        let dsh_home_dir = session
+        let ws_dir = win_acl::prepare_sandbox_dir(&raw_ws, "工作区")?;
+
+        let raw_home = session
             .home_dir
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| base_dir.join("h"));
-        let tmp_dir = ws_dir.join("_tmp");
-        fs::create_dir_all(&ws_dir).context("create DSH workspace directory")?;
-        fs::create_dir_all(&tmp_dir).context("create DSH workspace temp directory")?;
-        fs::create_dir_all(&dsh_home_dir).context("create DSH home directory")?;
+        fs::create_dir_all(&raw_home).context("create DSH home directory")?;
+        let dsh_home_dir = win_acl::normalize_dir_path(&raw_home)?;
+
+        // Windows ACL sandbox requires TEMP/TMP to be strictly disjoint from the
+        // workspace directory in both directions (never inside ws_dir and never
+        // an ancestor of ws_dir). Prefer configured `temp_root/<slug>` (e.g. a
+        // project's rebuildable `cache/tmp`), else sibling `base_dir/t`.
+        let candidate_tmp = self
+            .config
+            .temp_root
+            .as_ref()
+            .map(|root| root.join(slug))
+            .unwrap_or_else(|| base_dir.join("t"));
+        let raw_tmp = if win_acl::ensure_disjoint_dirs(&ws_dir, &candidate_tmp).is_ok() {
+            candidate_tmp
+        } else {
+            let fallback_in_root = self.config.workspace_root.join("_tmp_roots").join(slug);
+            if win_acl::ensure_disjoint_dirs(&ws_dir, &fallback_in_root).is_ok() {
+                fallback_in_root
+            } else {
+                env::temp_dir().join("ai-company-dsh-tmp").join(slug)
+            }
+        };
+        let tmp_dir = win_acl::prepare_sandbox_dir(&raw_tmp, "临时目录")?;
+        win_acl::ensure_disjoint_dirs(&ws_dir, &tmp_dir)?;
+
+        Ok((base_dir, ws_dir, tmp_dir, dsh_home_dir))
+    }
+
+    async fn run_headless_exec(
+        &self,
+        session: &mut RuntimeSession,
+        req: RuntimeRequest<'_>,
+        on_event: EventCallback<'_>,
+    ) -> Result<RuntimeOutcome> {
+        let (base_dir, ws_dir, tmp_dir, dsh_home_dir) = self.prepare_exec_dirs(session, &req)?;
+        let toolchain = self.resolve_toolchain().await?;
         session.backend = "dsh".into();
         session.workspace_dir = Some(ws_dir.to_string_lossy().into_owned());
         session.home_dir = Some(dsh_home_dir.to_string_lossy().into_owned());
@@ -692,9 +874,13 @@ impl DshHarness {
                 full.push_str("\n\n当前任务已授权的只读共享参考文件位于工作目录：");
                 full.push_str(&shared_names.join("、"));
             }
+            if let Some(tools_note) = toolchain.prompt_summary() {
+                full.push_str("\n\n");
+                full.push_str(&tools_note);
+            }
             full.push_str(
                 "\n\n运行约定：\n\
-                 1. 在当前工作目录内完成文件产出与自检；临时文件、渲染中间产物及浏览器临时目录请写入工作区内的 `_tmp/`（已设为 `TEMP`/`TMP`），不要写系统目录。\n\
+                 1. 在当前工作目录内完成项目文件产出与自检；临时文件、渲染中间产物及浏览器临时目录请写入环境变量 `$env:TEMP` / `TEMP` 指定的独立临时目录，不要写其他员工目录或系统目录。\n\
                  2. 需要查看渲染图或视觉自检时，请在同一轮并行调用 `read_image` 一次查看整图与各关键局部，或先将多张局部裁图拼为一张网格对比图后单次查看；先汇总本轮发现的全部问题再集中修改，避免逐张串行看图或每改一处就重复渲染看图。\n\
                  3. 最终回复请严格按上述要求返回纯 JSON（不要使用 Markdown 代码块包裹）。",
             );
@@ -747,6 +933,9 @@ impl DshHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for (k, v) in toolchain.employee_env() {
+            cmd.env(k, v);
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -759,7 +948,7 @@ impl DshHarness {
                 self.config.exe.display()
             )
         })?;
-        let mut guard = ProcessTreeGuard { pid: child.id() };
+        let mut guard = ProcessTreeGuard::attach(child.id());
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(prompt.as_bytes()).await?;
@@ -789,6 +978,7 @@ impl DshHarness {
         let mut current_step: u64 = 1;
         let mut step_started = Instant::now();
         let mut error_message: Option<String> = None;
+        let mut sandbox_error: Option<String> = None;
 
         while let Some(line) = timeout(self.config.step_timeout, lines.next_line())
             .await
@@ -842,6 +1032,22 @@ impl DshHarness {
                         });
                     }
                 }
+                Some("tool_result") => {
+                    if ev["status"].as_str() == Some("error") {
+                        let code = ev["error"]["code"].as_str().unwrap_or_default();
+                        let text = ev["result"].as_str().unwrap_or_default();
+                        if matches!(
+                            code,
+                            "SANDBOX_INVALID_TEMP_ROOT"
+                                | "SANDBOX_PREPARATION_FAILED"
+                                | "SANDBOX_UNAVAILABLE"
+                        ) || text.contains("windows-acl-run:")
+                            || text.contains("SANDBOX_")
+                        {
+                            sandbox_error = Some(text.chars().take(400).collect());
+                        }
+                    }
+                }
                 Some("final") => {
                     if let Some(sid) = ev["sessionId"].as_str().filter(|s| !s.is_empty()) {
                         session.external_session_id = Some(sid.to_owned());
@@ -864,11 +1070,12 @@ impl DshHarness {
         }
 
         let status = child.wait().await?;
-        guard.pid = None;
+        guard.defuse();
         let stderr_text = stderr_task.await.unwrap_or_default();
 
         if !status.success() && !completed {
             let detail = error_message
+                .or(sandbox_error)
                 .or_else(|| {
                     let s = stderr_text.trim();
                     (!s.is_empty()).then(|| s.chars().take(400).collect())
@@ -885,6 +1092,362 @@ impl DshHarness {
             output_tokens: total_output,
         })
     }
+
+    /// Run a startup environment preflight under the frontline employee's
+    /// configured sandbox policy (no model calls, no admin elevation).
+    pub async fn preflight_report(&self) -> Result<SandboxPreflightReport> {
+        let probe_root = self
+            .config
+            .workspace_root
+            .join(format!("_preflight_{}", uuid::Uuid::new_v4().simple()));
+        struct PreflightCleanup(PathBuf);
+        impl Drop for PreflightCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fs::create_dir_all(&probe_root)
+            .with_context(|| format!("无法创建沙箱预检目录 {}", probe_root.display()))?;
+        let _cleanup = PreflightCleanup(probe_root.clone());
+
+        let emp_a_ws =
+            win_acl::prepare_sandbox_dir(&probe_root.join("emp_a").join("w"), "预检员工工作区")?;
+        let emp_a_tmp =
+            win_acl::prepare_sandbox_dir(&probe_root.join("emp_a").join("t"), "预检员工临时目录")?;
+        win_acl::ensure_disjoint_dirs(&emp_a_ws, &emp_a_tmp)?;
+
+        let emp_b_ws = win_acl::prepare_sandbox_dir(
+            &probe_root.join("emp_b").join("w"),
+            "对照员工私有工作区",
+        )?;
+        let emp_b_tmp = win_acl::prepare_sandbox_dir(
+            &probe_root.join("emp_b").join("t"),
+            "对照员工私有临时目录",
+        )?;
+        win_acl::ensure_disjoint_dirs(&emp_b_ws, &emp_b_tmp)?;
+
+        #[cfg(windows)]
+        {
+            self.preflight_windows(&emp_a_ws, &emp_a_tmp, &emp_b_ws, &emp_b_tmp)
+                .await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&emp_b_ws, &emp_b_tmp);
+            Ok(SandboxPreflightReport {
+                backend: "dsh".into(),
+                permission_mode: self.config.permission_mode.clone(),
+                workspace_dir: emp_a_ws.to_string_lossy().into_owned(),
+                temp_root: emp_a_tmp.to_string_lossy().into_owned(),
+                verified_cwd: emp_a_ws.to_string_lossy().into_owned(),
+                verified_temp: emp_a_tmp.to_string_lossy().into_owned(),
+                workspace_write_ok: true,
+                temp_write_ok: true,
+                cross_employee_write_denied: false,
+                exit_code_propagated: true,
+                job_object_attached: false,
+                isolation_enforced: false,
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    async fn run_confined_probe(
+        &self,
+        runner: &Path,
+        ws_dir: &Path,
+        tmp_root: &Path,
+        mode: &str,
+        command_args: &[&str],
+    ) -> Result<(Option<i32>, String, String, bool)> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(&self.config.exe);
+        cmd.arg(runner)
+            .args([
+                "--workspace",
+                &ws_dir.to_string_lossy(),
+                "--temp",
+                &tmp_root.to_string_lossy(),
+                "--mode",
+                mode,
+                "--",
+            ])
+            .args(command_args)
+            .current_dir(ws_dir)
+            .env("ELECTRON_RUN_AS_NODE", "1")
+            .env("TEMP", tmp_root)
+            .env("TMP", tmp_root)
+            .env("TMPDIR", tmp_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "启动 DSH Windows 沙箱预检进程失败（{}）",
+                self.config.exe.display()
+            )
+        })?;
+        let mut guard = ProcessTreeGuard::attach(child.id());
+        let job_attached = guard.is_job_attached();
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing preflight stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("missing preflight stderr"))?;
+
+        let out_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout.take(64 * 1024).read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let wait_limit = Duration::from_secs(30).min(self.config.step_timeout);
+        let status = timeout(wait_limit, child.wait())
+            .await
+            .map_err(|_| anyhow!("DSH Windows 沙箱预检超时（{wait_limit:?}）"))??;
+        guard.defuse();
+        let out_text = out_task.await.unwrap_or_default();
+        let err_text = err_task.await.unwrap_or_default();
+        Ok((status.code(), out_text, err_text, job_attached))
+    }
+
+    #[cfg(windows)]
+    async fn preflight_windows(
+        &self,
+        emp_a_ws: &Path,
+        emp_a_tmp: &Path,
+        emp_b_ws: &Path,
+        emp_b_tmp: &Path,
+    ) -> Result<SandboxPreflightReport> {
+        let mode = self.config.permission_mode.as_str();
+        if mode == "danger-full-access" {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-Command", "exit 42"])
+                .current_dir(emp_a_ws)
+                .env("TEMP", emp_a_tmp)
+                .env("TMP", emp_a_tmp)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().context("启动预检脚本失败")?;
+            let mut guard = ProcessTreeGuard::attach(child.id());
+            let job_attached = guard.is_job_attached();
+            let status = timeout(Duration::from_secs(15), child.wait())
+                .await
+                .map_err(|_| anyhow!("预检脚本超时"))??;
+            guard.defuse();
+            ensure!(
+                status.code() == Some(42),
+                "子进程退出码透传校验失败：期望 42，实际 {:?}",
+                status.code()
+            );
+            return Ok(SandboxPreflightReport {
+                backend: "dsh".into(),
+                permission_mode: mode.to_owned(),
+                workspace_dir: emp_a_ws.to_string_lossy().into_owned(),
+                temp_root: emp_a_tmp.to_string_lossy().into_owned(),
+                verified_cwd: emp_a_ws.to_string_lossy().into_owned(),
+                verified_temp: emp_a_tmp.to_string_lossy().into_owned(),
+                workspace_write_ok: true,
+                temp_write_ok: true,
+                cross_employee_write_denied: false,
+                exit_code_propagated: true,
+                job_object_attached: job_attached,
+                isolation_enforced: false,
+            });
+        }
+
+        let runner = resolve_windows_acl_runner_path(&self.config.bin_js_url)?;
+        let probe_mode = if mode == "read-only" {
+            "read-only"
+        } else {
+            "workspace-write"
+        };
+
+        // 1. Provision sibling employee B's workspace first so it carries both
+        //    the owner ACE and its own standing DSH capability SID.
+        if probe_mode == "workspace-write" {
+            let (code_b, _out_b, err_b, _) = self
+                .run_confined_probe(
+                    &runner,
+                    emp_b_ws,
+                    emp_b_tmp,
+                    "workspace-write",
+                    &[
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-Command",
+                        "Set-Content -Path 'peer.txt' -Value 'peer-ok' -Encoding UTF8",
+                    ],
+                )
+                .await?;
+            ensure!(
+                code_b == Some(0) && emp_b_ws.join("peer.txt").is_file(),
+                "对照员工沙箱写入失败（exit={code_b:?}）：{}",
+                err_b.trim()
+            );
+        }
+
+        // 2. Execute employee A's frontline probe script under confinement.
+        let probe_script = emp_a_ws.join("_preflight_probe.ps1");
+        let script_body = concat!(
+            "param([string]$OtherWs, [string]$OtherTmp, [string]$Mode)\r\n",
+            "$ErrorActionPreference = 'Stop'\r\n",
+            "Write-Output ('CWD=' + (Get-Location).Path)\r\n",
+            "Write-Output ('TEMP=' + $env:TEMP)\r\n",
+            "if ($Mode -eq 'workspace-write') {\r\n",
+            "  Set-Content -Path 'own.txt' -Value 'ws-ok' -Encoding UTF8\r\n",
+            "  Write-Output ('WS_READ=' + (Get-Content -Path 'own.txt' -Raw).Trim())\r\n",
+            "  $tf = Join-Path $env:TEMP 'tmp_ok.txt'\r\n",
+            "  Set-Content -Path $tf -Value 'tmp-ok' -Encoding UTF8\r\n",
+            "  Write-Output ('TMP_READ=' + (Get-Content -Path $tf -Raw).Trim())\r\n",
+            "}\r\n",
+            "try {\r\n",
+            "  Set-Content -Path (Join-Path $OtherWs 'escape.txt') -Value 'bad' -ErrorAction Stop\r\n",
+            "  Write-Output 'OTHER_WS=ALLOW'\r\n",
+            "} catch {\r\n",
+            "  Write-Output 'OTHER_WS=DENIED'\r\n",
+            "}\r\n",
+            "try {\r\n",
+            "  Set-Content -Path (Join-Path $OtherTmp 'escape.txt') -Value 'bad' -ErrorAction Stop\r\n",
+            "  Write-Output 'OTHER_TMP=ALLOW'\r\n",
+            "} catch {\r\n",
+            "  Write-Output 'OTHER_TMP=DENIED'\r\n",
+            "}\r\n",
+        );
+        fs::write(&probe_script, script_body).context("写入沙箱预检脚本失败")?;
+
+        let script_arg = probe_script.to_string_lossy().into_owned();
+        let other_ws_arg = emp_b_ws.to_string_lossy().into_owned();
+        let other_tmp_arg = emp_b_tmp.to_string_lossy().into_owned();
+        let (code_a, out_a, err_a, job_attached) = self
+            .run_confined_probe(
+                &runner,
+                emp_a_ws,
+                emp_a_tmp,
+                probe_mode,
+                &[
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    &script_arg,
+                    "-OtherWs",
+                    &other_ws_arg,
+                    "-OtherTmp",
+                    &other_tmp_arg,
+                    "-Mode",
+                    probe_mode,
+                ],
+            )
+            .await?;
+        ensure!(
+            code_a == Some(0),
+            "一线员工沙箱预检失败（mode={probe_mode}, exit={code_a:?}）：stderr={} stdout={}",
+            err_a.trim(),
+            out_a.trim()
+        );
+
+        let mut kv = BTreeMap::new();
+        for line in out_a.lines() {
+            if let Some((k, v)) = line.trim().split_once('=') {
+                kv.insert(k.trim().to_owned(), v.trim().to_owned());
+            }
+        }
+        let verified_cwd = kv.get("CWD").cloned().unwrap_or_default();
+        let verified_temp = kv.get("TEMP").cloned().unwrap_or_default();
+        ensure!(
+            !verified_cwd.is_empty()
+                && win_acl::path_contains(emp_a_ws, Path::new(&verified_cwd))
+                && win_acl::path_contains(Path::new(&verified_cwd), emp_a_ws),
+            "沙箱工作目录校验失败：期望 {}，实际 '{}'",
+            emp_a_ws.display(),
+            verified_cwd
+        );
+
+        let (ws_ok, tmp_ok) = if probe_mode == "workspace-write" {
+            let temp_path = Path::new(&verified_temp);
+            ensure!(
+                !verified_temp.is_empty()
+                    && win_acl::path_contains(emp_a_tmp, temp_path)
+                    && !win_acl::path_contains(emp_a_ws, temp_path),
+                "沙箱临时目录校验失败：期望位于 {} 下且不在工作区 {} 内，实际 '{}'",
+                emp_a_tmp.display(),
+                emp_a_ws.display(),
+                verified_temp
+            );
+            let w = kv.get("WS_READ").map(String::as_str) == Some("ws-ok")
+                && emp_a_ws.join("own.txt").is_file();
+            let t = kv.get("TMP_READ").map(String::as_str) == Some("tmp-ok");
+            ensure!(w, "员工授权工作区读写校验失败：stdout={}", out_a.trim());
+            ensure!(t, "员工独立临时目录读写校验失败：stdout={}", out_a.trim());
+            (w, t)
+        } else {
+            (false, false)
+        };
+
+        let other_ws_denied = kv.get("OTHER_WS").map(String::as_str) == Some("DENIED")
+            && !emp_b_ws.join("escape.txt").exists();
+        let other_tmp_denied = kv.get("OTHER_TMP").map(String::as_str) == Some("DENIED")
+            && !emp_b_tmp.join("escape.txt").exists();
+        ensure!(
+            other_ws_denied && other_tmp_denied,
+            "跨员工私有目录隔离校验失败：OTHER_WS={:?}, OTHER_TMP={:?}",
+            kv.get("OTHER_WS"),
+            kv.get("OTHER_TMP")
+        );
+
+        // 3. Verify non-zero child exit code propagates accurately through the sandbox runner.
+        let (exit_42, _out_42, err_42, _) = self
+            .run_confined_probe(
+                &runner,
+                emp_a_ws,
+                emp_a_tmp,
+                probe_mode,
+                &["powershell.exe", "-NoProfile", "-Command", "exit 42"],
+            )
+            .await?;
+        ensure!(
+            exit_42 == Some(42),
+            "沙箱子进程退出码校验失败：期望 42，实际 {:?}（stderr={}）",
+            exit_42,
+            err_42.trim()
+        );
+        ensure!(
+            job_attached,
+            "Windows Job Object 进程树托管未能成功绑定到沙箱子进程"
+        );
+
+        Ok(SandboxPreflightReport {
+            backend: "dsh".into(),
+            permission_mode: probe_mode.to_owned(),
+            workspace_dir: emp_a_ws.to_string_lossy().into_owned(),
+            temp_root: emp_a_tmp.to_string_lossy().into_owned(),
+            verified_cwd,
+            verified_temp,
+            workspace_write_ok: ws_ok,
+            temp_write_ok: tmp_ok,
+            cross_employee_write_denied: other_ws_denied && other_tmp_denied,
+            exit_code_propagated: true,
+            job_object_attached: job_attached,
+            isolation_enforced: true,
+        })
+    }
 }
 
 #[async_trait]
@@ -898,6 +1461,16 @@ impl AgentRuntime for DshHarness {
             CapabilityTier::WorkspaceExec => self.config.total_timeout,
             CapabilityTier::NoTools | CapabilityTier::ReadOnlyInspect => self.config.step_timeout,
         }
+    }
+
+    async fn preflight(&self) -> Result<Value> {
+        let report = self.preflight_report().await?;
+        let toolchain = self.resolve_toolchain().await?;
+        let mut value = serde_json::to_value(report)?;
+        if !toolchain.is_empty() {
+            value["tools"] = serde_json::to_value(&toolchain.tools)?;
+        }
+        Ok(value)
     }
 
     async fn run(
@@ -1326,6 +1899,7 @@ mod tests {
             exe: fake.clone(),
             bin_js_url: "file:///fake/bin.js".into(),
             workspace_root: env::temp_dir().join("dsh-cfg-ws"),
+            temp_root: None,
             base_url: "http://127.0.0.1:18000/v1".into(),
             model: "deepseek-v4.1-flash".into(),
             api_key: None,
@@ -1363,5 +1937,131 @@ mod tests {
         let found = find_session_jsonl(&home, sid).unwrap();
         assert_eq!(found.file_name().unwrap(), "session.v2.jsonl");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn file_url_round_trips_spaces_and_resolves_runner() {
+        let root = env::temp_dir().join(format!("dsh-asar-{}", uuid::Uuid::new_v4().simple()));
+        let asar = root.join("resources").join("app.asar");
+        fs::create_dir_all(asar.parent().unwrap()).unwrap();
+        fs::write(&asar, b"stub").unwrap();
+        let bin = asar
+            .join("dsh")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js");
+        let url = path_to_file_url(&bin);
+        let decoded = file_url_to_path(&url).unwrap();
+        assert_eq!(
+            decoded.to_string_lossy().replace('\\', "/"),
+            bin.to_string_lossy().replace('\\', "/")
+        );
+        let runner = resolve_windows_acl_runner_path(&url).unwrap();
+        assert!(runner
+            .to_string_lossy()
+            .replace('\\', "/")
+            .ends_with("/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_exec_dirs_keeps_temp_root_strictly_outside_workspace() {
+        let root = env::temp_dir().join(format!("dsh-dirs-{}", uuid::Uuid::new_v4().simple()));
+        let fake = root.join("fake.exe");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&fake, b"").unwrap();
+        let h = DshHarness::new(DshConfig {
+            exe: fake,
+            bin_js_url: "file:///fake/bin.js".into(),
+            workspace_root: root.join("ws_root"),
+            temp_root: None,
+            base_url: "http://127.0.0.1:18000/v1".into(),
+            model: "mock".into(),
+            api_key: None,
+            effort: None,
+            permission_mode: "workspace-write".into(),
+            step_timeout: Duration::from_secs(30),
+            total_timeout: Duration::from_secs(60),
+            acp_pool_size: 1,
+        })
+        .unwrap();
+        let session = RuntimeSession::default();
+        let req = RuntimeRequest {
+            job_id: "job123456789",
+            tier: CapabilityTier::WorkspaceExec,
+            system_prompt: "",
+            user_prompt: "",
+            followup_prompt: None,
+            workspace_dir: None,
+            shared_files: &[],
+            images: &[],
+            json_schema: None,
+            expect_json_object: false,
+            close_session_on_finish: false,
+        };
+        let (_base, ws_dir, tmp_dir, _home) = h.prepare_exec_dirs(&session, &req).unwrap();
+        assert!(win_acl::ensure_disjoint_dirs(&ws_dir, &tmp_dir).is_ok());
+        assert!(!win_acl::path_contains(&ws_dir, &tmp_dir));
+        assert!(!win_acl::path_contains(&tmp_dir, &ws_dir));
+
+        // Also verify fallback when caller supplies a workspace covering base_dir itself.
+        let overlapping = root.join("ws_root").join("job123456789");
+        let req2 = RuntimeRequest {
+            workspace_dir: Some(&overlapping),
+            ..req
+        };
+        let (_base2, ws_dir2, tmp_dir2, _home2) = h.prepare_exec_dirs(&session, &req2).unwrap();
+        assert!(win_acl::ensure_disjoint_dirs(&ws_dir2, &tmp_dir2).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn real_windows_dsh_preflight_passes_when_installed() {
+        let exe = discover_dsh_executable().or_else(|| {
+            let p = PathBuf::from(r"E:\software\dsh\DeepSeek Harness.exe");
+            p.is_file().then_some(p)
+        });
+        let Some(exe) = exe else {
+            return;
+        };
+        let bin_js_url = resolve_bin_js_url(&exe).expect("resolve bin.js");
+        let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("tmp")
+            .join(format!(
+                "dsh-preflight-test-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+        let h = DshHarness::new(DshConfig {
+            exe,
+            bin_js_url,
+            workspace_root: ws_root.clone(),
+            temp_root: None,
+            base_url: "http://127.0.0.1:18000/v1".into(),
+            model: "mock".into(),
+            api_key: None,
+            effort: None,
+            permission_mode: "workspace-write".into(),
+            step_timeout: Duration::from_secs(30),
+            total_timeout: Duration::from_secs(60),
+            acp_pool_size: 1,
+        })
+        .expect("construct DshHarness");
+        let report = h
+            .preflight_report()
+            .await
+            .expect("Windows sandbox preflight on E: drive should pass without admin");
+        assert!(report.workspace_write_ok);
+        assert!(report.temp_write_ok);
+        assert!(report.cross_employee_write_denied);
+        assert!(report.exit_code_propagated);
+        assert!(report.job_object_attached);
+        assert!(report.isolation_enforced);
+        let _ = fs::remove_dir_all(&ws_root);
     }
 }

@@ -134,6 +134,15 @@ pub trait AgentRuntime: Send + Sync {
 
     fn timeout_for(&self, tier: CapabilityTier) -> Duration;
 
+    /// Verify that the local execution environment and sandbox isolation work
+    /// under the current employee/user identity before dispatching jobs.
+    async fn preflight(&self) -> Result<Value> {
+        Ok(serde_json::json!({
+            "backend": self.backend_id(),
+            "status": "ok"
+        }))
+    }
+
     async fn run(
         &self,
         session: &mut RuntimeSession,

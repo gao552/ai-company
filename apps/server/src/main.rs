@@ -30,12 +30,234 @@ async fn main() -> Result<()> {
         let model = runtime::Settings::load()?.context("training model unavailable")?;
         let answer = model
             .assess(
-                input["instruction"].as_str().context("missing instruction")?,
+                input["instruction"]
+                    .as_str()
+                    .context("missing instruction")?,
                 &input["material"].to_string(),
                 &[],
             )
             .await?;
         println!("{answer}");
+        return Ok(());
+    }
+    if args == ["preflight-sandbox"] {
+        let settings = runtime::Settings::load()?.context("runtime model settings unavailable")?;
+        let report = settings
+            .preflight(true)
+            .await
+            .context("employee sandbox preflight failed")?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("project") {
+        let store = ai_company_harness::project_store::ProjectStore::from_env()?;
+        match args.get(1).map(String::as_str) {
+            Some("init") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let mut name: Option<String> = None;
+                let mut engine_lock: Option<String> = None;
+                let mut i = 3;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--name" => {
+                            name = Some(
+                                args.get(i + 1)
+                                    .context("--name requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--engine-lock" => {
+                            engine_lock = Some(
+                                args.get(i + 1)
+                                    .context("--engine-lock requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        other => anyhow::bail!("unknown project init option: {other}"),
+                    }
+                }
+                let (layout, meta, created) =
+                    store.init_or_open(&id, name.as_deref(), engine_lock.as_deref())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "created": created,
+                        "layout": layout,
+                        "metadata": meta,
+                    }))?
+                );
+            }
+            Some("list") => {
+                let projects = store.list_projects()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "projects_root": store.projects_root(),
+                        "projects": projects,
+                    }))?
+                );
+            }
+            Some("status") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let (layout, meta) = store.load_metadata(&id)?;
+                let usage = store.disk_usage(&id)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "layout": layout,
+                        "metadata": meta,
+                        "usage": usage,
+                    }))?
+                );
+            }
+            Some("clean-cache") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let include_engine = args[3..].iter().any(|a| a == "--include-engine-caches");
+                let report = store.clean_rebuildable_cache(&id, include_engine)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            _ => anyhow::bail!(
+                "usage: project <init <id> [--name ...] [--engine-lock ...] | list | status <id> | clean-cache <id> [--include-engine-caches]>"
+            ),
+        }
+        return Ok(());
+    }
+    if args == ["probe-tools"] {
+        let all_godot = ai_company_harness::godot::discover_all_godot(None, &[]).await;
+        let selected = ai_company_harness::godot::discover_godot(None, &[], None).await;
+        let payload = serde_json::json!({
+            "godot_installations": all_godot,
+            "selected_godot": selected.as_ref().ok(),
+            "selection_error": selected.as_ref().err().map(|e| format!("{e:#}")),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        if selected.is_err() {
+            anyhow::bail!("no matching Godot installation found");
+        }
+        return Ok(());
+    }
+    if args == ["preflight-godot"] {
+        let godot = ai_company_harness::godot::discover_godot(None, &[], None).await?;
+        let ws_root = std::env::var("RUNTIME_DSH_WORKSPACE_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ai-company-godot-preflight"));
+        let dsh_pair = ai_company_harness::dsh::discover_dsh_executable().and_then(|exe| {
+            let url = ai_company_harness::dsh::resolve_bin_js_url_for(&exe).ok()?;
+            let runner = ai_company_harness::dsh::resolve_windows_acl_runner_for(&url).ok()?;
+            Some((exe, runner))
+        });
+        let report = ai_company_harness::godot::run_minimal_godot_preflight(
+            &godot,
+            &ws_root,
+            dsh_pair.as_ref().map(|(e, r)| (e.as_path(), r.as_path())),
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("verify-godot") {
+        let project_dir = args
+            .get(1)
+            .map(std::path::PathBuf::from)
+            .context("usage: verify-godot <project_dir> [--script res://...] [--version-lock 4.8] [--confined] [--no-main-scene]")?;
+        let mut options = ai_company_harness::godot::GodotVerifyOptions::default();
+        let mut confined = false;
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--script" => {
+                    let s = args
+                        .get(i + 1)
+                        .context("--script requires a res://... argument")?;
+                    options.logic_scripts.push(s.clone());
+                    i += 2;
+                }
+                "--version-lock" => {
+                    let v = args
+                        .get(i + 1)
+                        .context("--version-lock requires a version constraint")?;
+                    options.version_lock = Some(v.clone());
+                    i += 2;
+                }
+                "--confined" => {
+                    confined = true;
+                    i += 1;
+                }
+                "--no-main-scene" => {
+                    options.run_main_scene = false;
+                    i += 1;
+                }
+                "--no-check-scripts" => {
+                    options.check_all_gd_scripts = false;
+                    i += 1;
+                }
+                other => anyhow::bail!("unknown verify-godot option: {other}"),
+            }
+        }
+        let meta_lock = ai_company_harness::godot::parse_project_godot_meta(&project_dir)
+            .ok()
+            .and_then(|m| m.version_lock);
+        let lock_for_discovery = options.version_lock.as_deref().or(meta_lock.as_deref());
+        let godot =
+            ai_company_harness::godot::discover_godot(None, &[], lock_for_discovery).await?;
+        #[cfg(windows)]
+        struct TempRootCleanup(Option<std::path::PathBuf>);
+        #[cfg(windows)]
+        impl Drop for TempRootCleanup {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        #[cfg(windows)]
+        let (_verify_tmp_guard, mode) = if confined {
+            let exe = ai_company_harness::dsh::discover_dsh_executable()
+                .context("--confined requires local DSH Desktop / DeepSeek Harness")?;
+            let url = ai_company_harness::dsh::resolve_bin_js_url_for(&exe)?;
+            let runner = ai_company_harness::dsh::resolve_windows_acl_runner_for(&url)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let temp_root = std::env::temp_dir().join(format!(
+                "ai-company-godot-verify-tmp-{}-{stamp}",
+                std::process::id()
+            ));
+            (
+                TempRootCleanup(Some(temp_root.clone())),
+                ai_company_harness::godot::GodotExecutionMode::WindowsAclSandbox {
+                    dsh_exe: exe,
+                    runner_js: runner,
+                    temp_root,
+                },
+            )
+        } else {
+            (
+                TempRootCleanup(None),
+                ai_company_harness::godot::GodotExecutionMode::Direct,
+            )
+        };
+        #[cfg(not(windows))]
+        let mode = {
+            let _ = confined;
+            ai_company_harness::godot::GodotExecutionMode::Direct
+        };
+        let report =
+            ai_company_harness::godot::verify_godot_project(&godot, &project_dir, &mode, &options)
+                .await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        anyhow::ensure!(report.passed, "{}", report.summary);
         return Ok(());
     }
     let config = config::Config::from_env()?;
@@ -108,14 +330,23 @@ async fn main() -> Result<()> {
         .merge(ai_company_api::owner_tasks(database.clone()))
         .merge(console::routes());
 
+    let runtime_settings = runtime::Settings::load()?;
+    if let Some(settings) = &runtime_settings {
+        let report = settings
+            .preflight(false)
+            .await
+            .context("employee sandbox preflight failed")?;
+        tracing::info!(%report, "employee sandbox preflight passed");
+    }
+
     let addr = SocketAddr::new(config.host, config.port);
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
     tracing::info!(%addr, "ai-company-server is listening");
 
-    let scheduler = runtime::Settings::load()?
-        .map(|settings| tokio::spawn(runtime::run(database.clone(), settings)));
+    let scheduler =
+        runtime_settings.map(|settings| tokio::spawn(runtime::run(database.clone(), settings)));
     let calendar = tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

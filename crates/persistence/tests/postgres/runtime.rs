@@ -684,7 +684,9 @@ async fn staffing_and_delivery_events() {
         .await
         .unwrap();
         assert!(released);
-        assert!(plan.prompt.find("建议先画插画").unwrap() < plan.prompt.find("总结：先画插画").unwrap());
+        assert!(
+            plan.prompt.find("建议先画插画").unwrap() < plan.prompt.find("总结：先画插画").unwrap()
+        );
         assert!(plan.prompt.contains(&emp.to_string()));
         db.checkpoint(&plan,&done(json!({"packages":[{"owner":{"report":emp.into_uuid()},"objective":"禁止改构图","criteria":"固定图元数量"}]}))).await.unwrap();
         tick().await;

@@ -2,11 +2,16 @@
 //! the sandbox boundary. Never put the private transcript in public progress.
 pub mod acp;
 pub mod dsh;
+pub mod godot;
 mod history;
+pub mod process_guard;
+pub mod project_store;
 pub mod runtime;
 mod sandbox;
+pub mod toolchain;
 mod tools;
 mod vision;
+pub mod win_acl;
 
 pub use vision::{is_svg, preview};
 

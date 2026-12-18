@@ -123,6 +123,26 @@ impl Settings {
         }))
     }
 
+    #[allow(dead_code)]
+    pub async fn preflight(&self, force: bool) -> Result<Value> {
+        if !force {
+            let enabled = env::var("RUNTIME_SANDBOX_PREFLIGHT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.parse::<bool>())
+                .transpose()
+                .context("invalid RUNTIME_SANDBOX_PREFLIGHT")?
+                .unwrap_or(true);
+            if !enabled {
+                return Ok(json!({"status": "skipped"}));
+            }
+        }
+        if let Some(ExecutionHarness::Runtime(router)) = &self.harness {
+            return router.resolve(None).preflight().await;
+        }
+        Ok(json!({"status": "ok", "backend": "builtin"}))
+    }
+
     fn prompts(&self, job: &Job) -> Result<(String, String)> {
         let meeting = matches!(job.purpose.as_str(), "meeting" | "kickoff")
             .then(|| serde_json::from_str::<Value>(&job.prompt).unwrap_or_default());
@@ -942,12 +962,39 @@ async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<(
         let result = timeout(config.dispatch_timeout(&job), config.dispatch(db, &job)).await;
         let (step, session) = match result {
             Ok(Ok(step)) => step,
-            error => {
-                tracing::warn!(job=%job.id,timed_out=error.is_err(),"model request failed, pausing job");
+            Ok(Err(error)) => {
+                tracing::warn!(job=%job.id, error=%error, "model request failed, pausing job");
+                let detail: String = format!("{error:#}").chars().take(1000).collect();
+                let progress = if job.progress.trim().is_empty() {
+                    format!("执行失败：{detail}")
+                } else {
+                    let prev: String = job.progress.chars().take(1000).collect();
+                    format!("{prev}\n[执行失败] {detail}")
+                };
                 (
                     Step {
                         outcome: Outcome::Failed,
-                        progress: job.progress.clone(),
+                        progress,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                    },
+                    None,
+                )
+            }
+            Err(_) => {
+                let limit = config.dispatch_timeout(&job);
+                tracing::warn!(job=%job.id, timeout_secs=limit.as_secs(), "model request timed out, pausing job");
+                let note = format!("执行超时（>{} 秒），已暂停等待处理。", limit.as_secs());
+                let progress = if job.progress.trim().is_empty() {
+                    note
+                } else {
+                    let prev: String = job.progress.chars().take(1000).collect();
+                    format!("{prev}\n[执行超时] {note}")
+                };
+                (
+                    Step {
+                        outcome: Outcome::Failed,
+                        progress,
                         input_tokens: 0,
                         output_tokens: 0,
                     },
@@ -1524,7 +1571,11 @@ mod context_tests {
                         .unwrap_or_default();
                     assert_eq!(data["summarize"], prior.len() == 2);
                     let system = body["messages"][0]["content"].as_str().unwrap();
-                    assert!(system.contains(if prior.len() == 2 { "最后发言" } else { "独立发表看法" }));
+                    assert!(system.contains(if prior.len() == 2 {
+                        "最后发言"
+                    } else {
+                        "独立发表看法"
+                    }));
                     for (i, speech) in prior.iter().enumerate() {
                         assert_eq!(speech["speech"], format!("确认交接{i}"));
                     }
