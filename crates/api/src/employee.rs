@@ -1241,6 +1241,8 @@ async fn task_brief<S: TaskStore>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpeningTurn {
+    #[serde(default)]
+    prior_jobs: Vec<Uuid>,
     source: Uuid,
     speaker: Uuid,
     topic: String,
@@ -1262,6 +1264,7 @@ async fn opening_turn<S: RuntimeStore>(
                 source: turn.source,
                 topic: &turn.topic,
                 discussion: &turn.discussion,
+                prior_jobs: &turn.prior_jobs,
             },
         )
         .await

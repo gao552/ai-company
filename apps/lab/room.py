@@ -23,7 +23,10 @@ SESSION = secrets.token_urlsafe(32)
 SNAPSHOT = """
 SELECT json_build_object(
  'jobs',(SELECT coalesce(json_agg(j ORDER BY j.queue_position),'[]') FROM
- (SELECT r.id,r.employment_id,r.task_id,r.purpose,r.state,r.steps,r.updated_at,r.queue_position,
+ (SELECT r.id,r.employment_id,r.task_id,r.purpose,
+ CASE WHEN r.state='ready' AND r.purpose IN ('meeting','kickoff')
+      AND NOT EXISTS (SELECT 1 FROM ready_runtime_jobs q WHERE q.id=r.id)
+      THEN 'queued' ELSE r.state END AS state,r.steps,r.updated_at,r.queue_position,
  r.input_tokens,r.output_tokens, CASE WHEN r.purpose='meeting' THEN r.progress
  WHEN r.purpose IN ('execute','integrate') AND r.state='done' THEN ''
  ELSE left(r.progress,4000) END AS progress,
@@ -56,6 +59,7 @@ class Lab:
         self.source = uid()
         self.trace_offset = 0
         self.tools = []
+        self.usage = {}
 
     def api(self, path, data=None, method="POST", version=None, key=None):
         headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json",
@@ -104,9 +108,9 @@ class Lab:
         env = dict(os.environ, HOST="127.0.0.1", PORT=port, RUN_MIGRATIONS="true",
                    DATABASE_URL=f"postgres://tester:{dbpass}@127.0.0.1:{pgport}/room",
                    MIGRATIONS_DIR=str(ROOT / "migrations"), RUNTIME_MODEL_URL=GATEWAY, RUNTIME_MODEL=MODEL,
-                   RUNTIME_MODEL_KEY=load_hhh_key(), RUNTIME_REASONING_EFFORT="high",
+                   RUNTIME_MODEL_KEY=load_hhh_key(), RUNTIME_REASONING_EFFORT="high", RUNTIME_THINKING="true",
                    RUST_LOG="warn,company_lab=debug", NO_COLOR="1",
-                   RUNTIME_HARNESS="files", RUNTIME_TIMEOUT_SECONDS="600", RUNTIME_CONCURRENCY="2")
+                   RUNTIME_HARNESS="files", RUNTIME_TOOL_ROUNDS="0", RUNTIME_TIMEOUT_SECONDS="600", RUNTIME_CONCURRENCY="2")
         exe = build_server()
         log = (self.folder / "server.log").open("wb")
         with log:
@@ -153,10 +157,33 @@ class Lab:
                 if not line.endswith(b"\n"):
                     break
                 self.trace_offset += len(line)
-                match = re.search(r"^(\S+) .*tool-call ([0-9a-f-]+) (\d+) (\w+)", line.decode(errors="replace"))
+                text = line.decode(errors="replace").rstrip()
+                usage = re.search(r"^(\S+) .*model-usage ([0-9a-f-]+) (\d+) (\{.*\})$", text)
+                if usage:
+                    when, job, step, counters = usage.groups()
+                    self.usage.setdefault(job, {})[int(step)] = dict(time=when, step=int(step), **json.loads(counters))
+                    continue
+                batch = re.search(r"tool-batch ([0-9a-f-]+) (\d+) (\d+) (true|false)", text)
+                if batch:
+                    job, step, ms, first = batch.groups()
+                    call = self.usage.get(job, {}).get(int(step))
+                    if call is not None:
+                        call.update(tool_ms=int(ms), first_write=first == "true")
+                    continue
+                match = re.search(r"^(\S+) .*tool-call ([0-9a-f-]+) (\d+) (\w+)", text)
                 if match:
                     when, job, step, tool = match.groups()
                     self.tools.append(dict(time=when, job=job, step=step, tool=tool))
+        for job in state["jobs"]:
+            calls = list(self.usage.get(job["id"], {}).values())
+            job["calls"] = calls
+            total = 0
+            for call in calls:
+                tokens = call["reasoning_tokens"]
+                total = total + tokens if total is not None and tokens is not None else None
+                if call.get("first_write"):
+                    job["first_write_reasoning_tokens"] = total
+            job["reasoning_tokens"] = total if calls else None
         state["tools"] = self.tools
         state.update(phase=self.phase, people=self.people, rounds=self.rounds, folder=str(self.folder),
                      requirement=self.requirement, director=self.director)
@@ -189,10 +216,14 @@ class Lab:
                     history.append(self.people[emp]["name"] + "：" + jobs[jid]["progress"])
         turn = {"text": text, "jobs": {}}
         self.rounds.append(turn)
-        for emp in self.people:
-            if body.get("speaker") and emp != body["speaker"]:
-                continue
-            r = self.api("/owner/v1/meetings/turn", {"speaker": emp, "source": self.source, "topic": text, "discussion": "\n".join(history)})
+        speakers = [self.director, *(e for e in self.people if e != self.director)]
+        if body.get("speaker"):
+            speakers = [e for e in speakers if e == body["speaker"]]
+        for emp in speakers:
+            r = self.api("/owner/v1/meetings/turn", {
+                "speaker": emp, "source": self.source, "topic": text, "discussion": "\n".join(history),
+                "prior_jobs": list(turn["jobs"].values()),
+            })
             turn["jobs"][emp] = r["job_id"]
 
     def release(self, b):
@@ -216,7 +247,7 @@ class Lab:
 
     def command(self, path, body):
         if path == "/sample":
-            return {"text": (ROOT / "dsh-poc/problem.txt").read_text(encoding="utf-8").strip()}
+            return {"text": (HERE / "sample.txt").read_text(encoding="utf-8").strip()}
         if path == "/files":
             task = str(uuid.UUID(body["task"]))
             version = int(body["version"])

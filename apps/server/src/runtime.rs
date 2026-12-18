@@ -22,6 +22,7 @@ pub struct Settings {
     model: String,
     key: Option<String>,
     effort: Option<String>,
+    thinking: Option<bool>,
     harness: Option<Harness>,
     slots: usize,
     slice: Duration,
@@ -55,6 +56,12 @@ impl Settings {
         Ok(Some(Self {
             endpoint,
             model,
+            thinking: env::var("RUNTIME_THINKING")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse())
+                .transpose()
+                .context("invalid RUNTIME_THINKING")?,
             effort: env::var("RUNTIME_REASONING_EFFORT")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -72,7 +79,9 @@ impl Settings {
                     };
                     Some(Harness::new(
                         image,
-                        positive("RUNTIME_TOOL_ROUNDS", 32)?.try_into()?,
+                        env::var("RUNTIME_TOOL_ROUNDS")
+                            .map_or(Ok(0), |v| v.parse())
+                            .context("invalid RUNTIME_TOOL_ROUNDS")?,
                     )?)
                 }
                 _ => anyhow::bail!("invalid RUNTIME_HARNESS"),
@@ -84,12 +93,26 @@ impl Settings {
     }
 
     fn payload(&self, job: &Job) -> Result<Value> {
+        let meeting = matches!(job.purpose.as_str(), "meeting" | "kickoff")
+            .then(|| serde_json::from_str::<Value>(&job.prompt).unwrap_or_default());
         let role=match job.purpose.as_str(){
-            "meeting" | "kickoff"=>"只协商责任划分、资源、接口、依赖、验收和交接。不得解题、猜答案、制作交付物或组织相互复核。本次发言结束用 done。",
+            "meeting" | "kickoff" if job.purpose=="kickoff" || meeting.as_ref().is_some_and(|m| m.get("opening").is_some()) => {
+                let context = meeting.as_ref().unwrap();
+                if context["speeches"].is_array() {
+                    "你正在参加分工会。先阅读主持人的发言和 speeches 中按顺序记录的全部发言。结合负责人提出的分工和其他成员已经认领的工作，从本岗位判断自己能否独立交付分给你的成果，说明承接范围和真正需要别人提供的结果。若有遗漏、重复、责任冲突或依赖导致无法开工，指出影响并提出具体调整。分工清楚就直接认领。只讨论会改变分工的事项，解题、设计及技术选择留到执行。"
+                } else if context["direct_reports"].as_array().is_some_and(|a| !a.is_empty()) {
+                    "你主持本级分工讨论。结合主持人的需求、已有讨论和直属成员的职责，从最终要交付的成果倒推责任。提出分工让成员回应，说明每项成果由谁负责、哪些可以并行、谁需要谁的什么结果以及何时需要。能由一人完整交付的工作保持完整。项目层面划分部门职责，组内落实到执行人。只讨论会改变责任归属或交接的分歧，具体求解和制作由执行者自行决定。不要把建议当成已获同意的结论。"
+                } else {
+                    "你参加的是分工讨论。结合主持人的问题和已有发言，说明本岗位能承担的成果。只提出影响任务归属、遗漏或交接的问题和调整建议，具体求解与制作留到执行。"
+                }
+            },
+            "meeting"=>"只协商责任划分、资源、接口、依赖、验收和交接。不得解题、猜答案、制作交付物或组织相互复核。本次发言结束用 done。",
             "plan"=>r#"你是交付负责人，只分配工作、协调接口、验收和整合。你本人永远不是执行候选人，即使团队为空也不得认领建模、求解、绘制或其他制作工作。
-先判断一个执行者能否独立交付并自检。可以就只设一个工作包。仅在产物可独立验收时拆分，避免按思考步骤串联多人。验收由你负责，不额外安排同事互评、复算或专职复核。每包只写必要输入、产物与可验证条件，不能夹带你自己的答案或指定其他执行者。
+以原始需求为准，结合 minutes 中的分工提议和成员反馈做最终决定。检查每项成果是否有人负责，处理重复、遗漏和依赖冲突，保留可行的认领。发言不能增加用户需求。按能独立交付的成果拆分，同一成果的思考和制作步骤由执行者决定。验收由你负责，不额外安排同事互评、复算或专职复核。
 每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":"所需岗位和技能"}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
-有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序。若 assignment 中有 brief，每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标只写工作结果，criteria 只写必要验收要求，不转述会议、不预设创作方法或添加无关指标。无 brief 时不添加该字段。
+有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序，不传值，不妨碍提前规划和招聘。
+有 brief 且跨包需要传值时，在下游包写 "bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]。source 是前面包的索引，output 必须列在该包 brief.outputs 中，input 只用英文字母、数字、下划线。kind 为 integer 或 text。执行必须拿到值用 execute，整合才需要用 integrate（整数可先留 {{number}} 并行制作），仅传值无需另加 depends_on。若仅在成品中填入上游结果，选 integrate 并行制作。下游只引用自身工作所需的原文。
+若 assignment 中有 brief，文件交付项必须沿用需求中的完整文件名（含扩展名），不得把文件名改成字段别名。每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标只写工作结果，criteria 只写必要验收要求，不转述会议、不预设创作方法或添加无关指标。无 brief 时不添加该字段。
 返回示例（无 brief） {"packages":[{"owner":{"vacancy":"岗位和技能"},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
             "execute"=>"你独立执行本人任务。只按所给目标和验收条件完成并自检。缺少输入时用 wait 指明缺口，不向同事征集答案或参与平级互审。",
             "unblock"=>"你是直接负责人。仅处理下属正式提出的阻塞。能提供必要信息时给出具体答复，不替下属制作成果；无法解决时等待，不要猜测。",
@@ -104,13 +127,13 @@ impl Settings {
         } else if autonomous && job.purpose == "review" {
             r#"按原始需求和必要约束验收，有预览时核对最终画面。只因影响交付的具体缺陷退回，不得临时增加格式、实现方式或偏好要求。整合阶段的预留字段由系统填入。仅返回 {"action":"approve","progress":"验收依据"} 或 {"action":"return","progress":"具体整改要求"}。"#
         } else if autonomous && job.purpose == "integrate" {
-            r#"仅返回 {"action":"done","progress":"整合说明","outputs":{"交付项":"内容"}}，按 delivery_keys 完整给出文本或整数。无法整合时用 wait 说明缺口。"#
+            r#"文件必须交付完整内容，不能仅写文件名。仅返回 {"action":"done","progress":"整合说明","outputs":{"交付项":"内容"}}，按 delivery_keys 完整给出文本或整数。无法整合时用 wait 说明缺口。"#
         } else if autonomous && job.purpose == "plan" {
             r#"整项委派时只需返回 {"packages":[{"owner":{"report":"任职 UUID"}}]}，缺人时改为 vacancy。系统原样传递目标、原文、交付项和验收条件。不可增加精修、复核或复写任务。"#
         } else if job.purpose == "plan" {
             ""
         } else if matches!(job.purpose.as_str(), "meeting" | "kickoff") {
-            r#"仅返回 {"action":"done","progress":"本轮完整发言"}。待确认事项写入发言，由主持人决定是否安排下一轮。"#
+            r#"仅返回 {"action":"done","progress":"本轮发言"}。"#
         } else {
             "返回 JSON 对象，action 为 continue、wait 或 done，progress 为非空字符串，包含本次工作进度或结果。"
         };
@@ -124,12 +147,16 @@ impl Settings {
             ])
         };
         let mut data = json!({"model":self.model,"stream":false,"messages":messages});
+        if let Some(thinking) = self.thinking {
+            data["chat_template_kwargs"] = json!({"thinking":thinking});
+        }
         if let Some(effort) = &self.effort {
             data["reasoning_effort"] = json!(effort);
         }
         Ok(data)
     }
-    async fn send(&self, data: &Value) -> Result<Value> {
+    async fn send(&self, job: &Job, data: &Value) -> Result<Value> {
+        let started = Instant::now();
         let uri = &self.endpoint;
         let socket =
             TcpStream::connect((uri.host().unwrap(), uri.port_u16().unwrap_or(80))).await?;
@@ -159,6 +186,8 @@ impl Settings {
             result=&mut exchange=>result?,
             closed=conn=>{closed?;exchange.await?}
         };
+        tracing::debug!(target:"company_lab","model-usage {} {} {}",job.id,job.steps+1,
+            model_usage(&raw["usage"],started.elapsed()));
         Ok(raw)
     }
 
@@ -168,9 +197,9 @@ impl Settings {
             let assignment: Value = serde_json::from_str(&job.prompt)?;
             // Review the submitted snapshot only. The reviewer gets no workspace tools.
             if let Some((name, source)) = assignment["outputs"].as_object().and_then(|outputs| {
-                outputs.iter().find(|(key, value)| {
-                    key.to_ascii_lowercase().ends_with(".svg") && value.is_string()
-                })
+                outputs
+                    .iter()
+                    .find(|(_, value)| value.as_str().is_some_and(ai_company_harness::is_svg))
             }) {
                 let svg = source.as_str().unwrap().to_owned();
                 let rendered = tokio::task::spawn_blocking(move || {
@@ -187,7 +216,7 @@ impl Settings {
                 }
             }
         }
-        let mut step = parse_step(&self.send(&payload).await?, job);
+        let mut step = parse_step(&self.send(job, &payload).await?, job);
         if job.purpose == "execute" && step.outcome == Outcome::Done {
             finish_delivery(job, &mut step, &Default::default());
         }
@@ -252,7 +281,7 @@ impl Settings {
         harness.prepare(&session, &mut data)?;
         Self::resolve_shared(db, job, &mut data).await?;
         db.check_execution(job).await?;
-        let raw = match self.send(&data).await {
+        let raw = match self.send(job, &data).await {
             Err(e)
                 if matches!(
                     e.downcast_ref::<hyper::StatusCode>().map(|s| s.as_u16()),
@@ -280,12 +309,21 @@ impl Settings {
                 .unwrap_or(0)
                 .max(0),
         };
+        let empty_workspace = session.files().is_empty();
+        let tool_started = Instant::now();
         let result = harness
             .advance(&mut session, &raw, || async move {
                 db.check_execution(job).await?;
                 Ok(())
             })
             .await;
+        if raw["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            tracing::debug!(target:"company_lab","tool-batch {} {} {} {}",job.id,job.steps+1,
+                tool_started.elapsed().as_millis(),empty_workspace && !session.files().is_empty());
+        }
         match result {
             Ok(Turn::Continue) => step.outcome = Outcome::Continue,
             Ok(Turn::Paused) => step.outcome = Outcome::Wait,
@@ -328,6 +366,21 @@ impl Settings {
     }
 }
 
+// Only counters leave the model response. Missing usage is distinct from zero.
+fn model_usage(usage: &Value, elapsed: Duration) -> Value {
+    let output = usage["completion_tokens"].as_u64();
+    let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .or_else(|| usage["reasoning_tokens"].as_u64());
+    json!({
+        "model_ms": elapsed.as_millis(),
+        "input_tokens": usage["prompt_tokens"].as_u64(),
+        "output_tokens": output,
+        "reasoning_tokens": reasoning,
+        "non_reasoning_tokens": output.zip(reasoning).and_then(|(o,r)| o.checked_sub(r))
+    })
+}
+
 fn delivery_keys(job: &Job) -> Option<Vec<String>> {
     let data: Value = serde_json::from_str(&job.prompt).ok()?;
     serde_json::from_value(data.get("delivery_keys")?.clone()).ok()
@@ -352,17 +405,40 @@ fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files
     }
     let mut outputs = json!({});
     for key in keys {
+        let supplied = &answer["outputs"][&key];
+        // An explicit file reference may use a field alias (e.g. result_svg).
+        // Never collect other workspace files or follow host filesystem paths.
+        let svg_ref = supplied.as_str().map(str::trim).filter(|path| {
+            path.to_ascii_lowercase().ends_with(".svg")
+                && !path.contains(['\n', '\r', '<'])
+                && (key == *path || key == path.replace('.', "_"))
+        });
         let value = files
             .get(&key)
+            .or_else(|| svg_ref.and_then(|path| files.get(path)))
             .map(|text| json!(text))
-            .unwrap_or_else(|| answer["outputs"][&key].clone());
-        if !(value.is_i64()
-            || value
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0')))
-        {
-            step.outcome = Outcome::Failed;
-            step.progress = format!("缺少有效交付项：{key}");
+            .unwrap_or_else(|| supplied.clone());
+        let svg = key.to_ascii_lowercase().ends_with(".svg") || svg_ref.is_some();
+        let valid = if svg {
+            value.as_str().is_some_and(ai_company_harness::is_svg)
+        } else {
+            value.is_i64()
+                || value
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+        };
+        if !valid {
+            const CORRECTION: &str = "缺少有效交付项：";
+            step.outcome = if job.progress.starts_with(CORRECTION) {
+                Outcome::Failed
+            } else {
+                Outcome::Continue
+            };
+            step.progress = if svg {
+                format!("{CORRECTION}{key}。缺少有效 SVG 源码，请检查工作区文件或在 outputs 中提交完整 SVG，不能只交文件名。")
+            } else {
+                format!("{CORRECTION}{key}。请重新提交完整 JSON，所有非文件交付项都要在 outputs 中用原名逐项给出，不能只写在 progress 中。")
+            };
             return;
         }
         outputs[key] = value;
@@ -556,6 +632,101 @@ mod context_tests {
     use ai_company_domain::EmploymentId;
     use axum::{routing::post, Json, Router};
 
+    #[test]
+    fn reasoning_usage_counts_once_and_preserves_missing_values() {
+        let stats = |usage: Value| model_usage(&usage, Duration::from_millis(125));
+        let direct = stats(json!({"completion_tokens":27828,"reasoning_tokens":16271,
+            "completion_tokens_details":{"reasoning_tokens":16271}}));
+        assert_eq!(direct["reasoning_tokens"], 16271);
+        assert_eq!(direct["non_reasoning_tokens"], 11557);
+        assert_eq!(direct["model_ms"], 125);
+        assert_eq!(stats(json!({"reasoning_tokens":0}))["reasoning_tokens"], 0);
+        assert_eq!(
+            stats(json!({"completion_tokens_details":{"reasoning_tokens":3}}))["reasoning_tokens"],
+            3
+        );
+        let unknown = stats(json!({"completion_tokens":10}));
+        assert!(unknown["reasoning_tokens"].is_null() && unknown["non_reasoning_tokens"].is_null());
+    }
+
+    #[test]
+    fn svg_reference_submits_workspace_bytes_or_requests_correction() {
+        let employee = EmploymentId::generate();
+        let submit = |key: &str, files: &ai_company_harness::Files| {
+            let job = Job {
+                id: employee.into_uuid(),
+                employment: employee,
+                name: String::new(),
+                position: String::new(),
+                purpose: "execute".into(),
+                prompt: json!({"delivery_keys":[key]}).to_string(),
+                progress: String::new(),
+                steps: 0,
+            };
+            let mut step = Step {
+                outcome: Outcome::Done,
+                progress: json!({"progress":"完成","outputs":{(key):"result.svg"}}).to_string(),
+                input_tokens: 0,
+                output_tokens: 0,
+            };
+            finish_delivery(&job, &mut step, files);
+            step
+        };
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>{{answer_value}}</text></svg>"#;
+        let mut files = ai_company_harness::Files::from([("private.svg".into(), "<svg/>".into())]);
+        for key in ["result_svg", "result.svg"] {
+            assert_eq!(submit(key, &files).outcome, Outcome::Continue);
+        }
+        files.insert("result.svg".into(), svg.into());
+        for key in ["result_svg", "result.svg"] {
+            let step = submit(key, &files);
+            assert_eq!(step.outcome, Outcome::Done);
+            assert_eq!(
+                serde_json::from_str::<Value>(&step.progress).unwrap()["outputs"],
+                json!({(key):svg})
+            );
+        }
+        files.insert("result.svg".into(), "<svg>".into());
+        assert_eq!(submit("result_svg", &files).outcome, Outcome::Continue);
+    }
+
+    #[test]
+    fn missing_output_gets_one_correction() {
+        let employee = EmploymentId::generate();
+        let mut job = Job {
+            id: employee.into_uuid(),
+            employment: employee,
+            name: String::new(),
+            position: String::new(),
+            purpose: "execute".into(),
+            prompt: json!({"work_prompt":"求解","delivery_keys":["number","答案说明"]}).to_string(),
+            progress: String::new(),
+            steps: 0,
+        };
+        let submit = |job: &Job, outputs: Value| {
+            let mut step = Step {
+                outcome: Outcome::Done,
+                progress: json!({"progress":"完成","outputs":outputs}).to_string(),
+                input_tokens: 0,
+                output_tokens: 0,
+            };
+            finish_delivery(job, &mut step, &Default::default());
+            step
+        };
+        let first = submit(&job, json!({"number":21}));
+        assert_eq!(first.outcome, Outcome::Continue);
+        job.progress = first.progress;
+        assert!(ContextBuilder::model_input(&job)
+            .unwrap()
+            .user
+            .contains("缺少有效交付项：答案说明"));
+        assert_eq!(submit(&job, json!({"number":21})).outcome, Outcome::Failed);
+        assert_eq!(
+            submit(&job, json!({"number":21,"答案说明":"简要说明"})).outcome,
+            Outcome::Done
+        );
+    }
+
     #[tokio::test]
     async fn execute_gateway_sees_only_the_professional_prompt() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -574,6 +745,7 @@ mod context_tests {
             model: "local".into(),
             key: None,
             effort: None,
+            thinking: None,
             harness: None,
             slots: 1,
             slice: Duration::from_secs(1),
@@ -723,6 +895,7 @@ mod context_tests {
         let addr = listener.local_addr().unwrap();
         let app=Router::new().route("/reject",post(|| async {hyper::StatusCode::BAD_REQUEST})).route("/",post(|Json(body):Json<Value>|async move{
             assert_eq!(body["reasoning_effort"],"high");
+            assert_eq!(body["chat_template_kwargs"]["thinking"],true);
             assert_eq!(body["tools"].as_array().unwrap().len(),7);
             let m=body["messages"].as_array().unwrap();
             let choice=if m.len()==2 {
@@ -757,6 +930,7 @@ mod context_tests {
             model: "mock".into(),
             key: None,
             effort: Some("high".into()),
+            thinking: Some(true),
             harness: Some(Harness::new(None, 1).unwrap()),
             slots: 1,
             slice: Duration::from_secs(5),
@@ -815,6 +989,7 @@ mod context_tests {
             .env("RUNTIME_MODEL", "mock")
             .env("RUNTIME_MODEL_KEY", "")
             .env("RUNTIME_REASONING_EFFORT", "high")
+            .env("RUNTIME_THINKING", "true")
             .env("RUNTIME_HARNESS", "files")
             .env("RUNTIME_TOOL_ROUNDS", "1")
             .status()
@@ -915,7 +1090,16 @@ mod context_tests {
                 serde_json::from_str::<Value>(envelope["assignment"].as_str().unwrap_or("null"))
                     .unwrap();
             let answer = match envelope["purpose"].as_str() {
-                Some("kickoff") => json!({"action":"done","progress":"确认交接"}),
+                Some("kickoff") => {
+                    let prior = data["speeches"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    for (i, speech) in prior.iter().enumerate() {
+                        assert_eq!(speech["speech"], format!("确认交接{i}"));
+                    }
+                    json!({"action":"done","progress":format!("确认交接{}",prior.len())})
+                }
                 Some("plan") => {
                     assert_eq!(
                         data["minutes"]
@@ -925,6 +1109,9 @@ mod context_tests {
                             .count(),
                         3
                     );
+                    let minutes = data["minutes"].as_str().unwrap();
+                    assert!(minutes.find("确认交接0") < minutes.find("确认交接1"));
+                    assert!(minutes.find("确认交接1") < minutes.find("确认交接2"));
                     let owner = json!({"report":employee.into_uuid()});
                     let other = data["direct_reports"]
                         .as_array()
@@ -934,7 +1121,7 @@ mod context_tests {
                         .unwrap();
                     json!({"packages":[
                         {"owner":owner,"objective":"第一份","criteria":"完整","brief":{"refs":["a"],"outputs":["one"]}},
-                        {"owner":{"report":other["id"]},"objective":"第二份","criteria":"完整","depends_on":[0],"brief":{"refs":["a"],"outputs":["two"]}}
+                        {"owner":{"report":other["id"]},"objective":"第二份","criteria":"完整","depends_on":[0],"bindings":[{"source":0,"output":"one","input":"approved","kind":"text","required_at":"execute"}],"brief":{"refs":["a"],"outputs":["two"]}}
                     ]})
                 }
                 Some("review") => {
@@ -954,6 +1141,7 @@ mod context_tests {
                 }
                 None if body["messages"].as_array().unwrap().len() == 2 => {
                     let (path, value) = if text.contains("第二份") {
+                        assert!(text.contains(r#""approved":"定稿""#) && !text.contains("初稿"));
                         ("two", "第二项")
                     } else if text.contains("补齐末尾") {
                         assert!(text.contains("初稿"));
@@ -980,6 +1168,7 @@ mod context_tests {
             model: "mock".into(),
             key: None,
             effort: None,
+            thinking: None,
             harness: Some(Harness::new(None, 8).unwrap()),
             slots: 2,
             slice: Duration::from_secs(5),

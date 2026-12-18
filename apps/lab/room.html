@@ -6,9 +6,10 @@ header{background:#fff;border-bottom:1px solid var(--line)}.wrap{width:min(1140p
 main{padding:32px 0 50px}h1,h2,h3,p{margin:0}h1{font-size:29px;letter-spacing:.5px;line-height:1.45}h2{font-size:17px}h3{font-size:14px}.intro p{color:var(--muted);margin-top:5px}nav{gap:10px;font-size:13px;color:#7c8986}nav span{display:flex;align-items:center;gap:6px;white-space:nowrap}nav i{border-radius:50%;width:23px;height:23px;display:grid;place-items:center;font:600 12px Arial;background:#e6ebe9}nav b{height:1px;width:24px;background:#ced9d5}.active{color:var(--green);font-weight:600}.active i{background:var(--green);color:white}
 .grid{display:grid;grid-template-columns:minmax(0,1fr) 325px;gap:22px;margin-top:25px;align-items:start}section,aside{min-width:0;display:grid;gap:18px}.card,dialog{border:1px solid var(--line);background:#fff;border-radius:15px;padding:23px;box-shadow:0 3px 8px #12423004}button,select,input,textarea{font:inherit;border-radius:8px;outline-color:#3b9c83}button,select{cursor:pointer;border:1px solid #d7e0dd;background:white;color:#2d4640;padding:8px 15px;font-weight:500}button:hover{background:#edf6f2}button:disabled{opacity:.5;cursor:default}.primary{background:var(--green);color:#fff;border-color:var(--green);font-weight:600;padding:10px 19px}.primary:hover{background:#075644}.link{border:none;color:var(--green);font-size:13px;padding:6px 8px}.danger{color:#a14334}.icon{display:inline-block;vertical-align:-3px;margin-right:6px}
 textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #cedbd6;color:#172e29;padding:13px;resize:vertical}textarea{line-height:1.82;min-height:115px}input{padding:10px 12px}::placeholder{color:#81918e}label{display:block;margin:16px 0 6px;font-weight:600}.actions{justify-content:flex-end;flex-wrap:wrap;margin-top:18px}.actions small{margin-right:auto}.person{padding:12px 0;border-bottom:1px solid #eef1ef;gap:11px}.person:last-child{border:none;padding-bottom:0}.avatar{height:35px;width:35px;border-radius:11px;display:grid;place-items:center;background:#e5f3ed;color:#12654e;font-weight:650;flex:none}.tone1{background:#e9eefc;color:#435e93}.tone2{background:#fdf1d9;color:#9a6319}.tone3{background:#f2eafd;color:#785696}.person b{font-size:14px;overflow-wrap:anywhere}.end{margin-left:auto}.person small{font-size:12px}.panelTitle{padding-bottom:14px;border-bottom:1px solid var(--line)}.compose{padding:25px 26px}.compose textarea{margin-top:15px;min-height:245px}.compose .actions{border-top:1px solid #edf0ef;padding-top:18px}.empty{display:flex;gap:15px;align-items:center}.empty svg{width:44px;flex:none}.empty p{font-size:13px;color:var(--muted);margin-top:3px}
-.stats{display:flex;justify-content:space-between;gap:18px;padding-top:13px}.stats strong{display:block;font-size:21px;font-variant-numeric:tabular-nums}.stats small{font-size:12px}dialog{padding:26px;width:min(630px,94%);max-height:89vh;color:inherit}dialog::backdrop{background:#132e2955;backdrop-filter:blur(2px)}
+.stats{display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;padding-top:13px}.stats strong{display:block;font-size:21px;font-variant-numeric:tabular-nums}.stats small{font-size:12px}dialog{padding:26px;width:min(630px,94%);max-height:89vh;color:inherit}dialog::backdrop{background:#132e2955;backdrop-filter:blur(2px)}
 [hidden]{display:none!important}#error{background:#fff2e9;color:#923b22;padding:12px 16px;border-radius:10px;margin-top:15px;word-break:break-word}.bubble{padding:14px 16px;background:#f4f7f6;border-radius:10px;margin:12px 0;overflow-wrap:anywhere}.mine{background:#eaf6ef;margin-left:8%}.body,pre{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:5px;font:inherit;line-height:1.8}.scroll{max-height:53vh;overflow:auto}.feed{border-left:1px solid #cfddd8;margin:13px 0 0 6px;padding-left:19px}.event{position:relative;padding:0 0 16px;overflow-wrap:anywhere}.event:before{content:"";position:absolute;left:-24px;top:8px;width:9px;height:9px;background:#459b83;border-radius:50%;box-shadow:0 0 0 4px white}.event small{margin-right:9px;font-variant-numeric:tabular-nums}.event p{font-size:13px;color:var(--muted)}.task{border-bottom:1px solid var(--line);padding:14px 0;overflow-wrap:anywhere}.task:last-child{border:none}.task.child{margin-left:18px;padding-left:13px;border-left:2px solid #d8e8e0}.task .label{font-weight:400}.warn{color:#975512;background:#fff1da}.approval{border-color:#ecd6a9;background:#fffdf8}.approval p{margin-top:10px;overflow-wrap:anywhere}summary{cursor:pointer}details{margin:8px 0}details .body{font-size:13px;max-height:330px;overflow:auto}.file{border:1px solid var(--line);border-radius:9px;margin-top:12px;padding:13px;overflow-wrap:anywhere}.file img{display:block;width:100%;max-height:460px;object-fit:contain}footer{margin-top:20px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}#watch h2{margin-bottom:5px}.bare{background:none;border:none;font-size:13px;padding:4px}.brand small{font-weight:400;border-left:1px solid var(--line);padding-left:13px}
 @media(max-width:850px){.grid{grid-template-columns:1fr;gap:16px}.intro{align-items:flex-start;gap:15px;flex-direction:column}.bar{height:62px}.brand small,.model,.actions small{display:none}.card{padding:17px}.compose textarea{min-height:200px}h1{font-size:24px}main{padding-top:21px}nav{gap:7px}nav b{width:13px}.actions{gap:8px}button,select{padding:8px 11px}.row{gap:6px;flex-wrap:wrap}.brand{font-size:16px}.brand svg{width:28px}}
+#usage{margin-top:12px;font-size:13px}#usage summary{cursor:pointer;color:var(--green)}#calls{max-height:380px;overflow:auto;overflow-wrap:anywhere}#calls article{padding:10px 0;border-top:1px solid var(--line)}#calls small{display:block}
 </style>
 <header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>结束实验</button></div></div></header>
 <main class="wrap">
@@ -30,7 +31,9 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <aside>
 <div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">确认最终需求，交给项目负责人自主派单。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
 <div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"></div></div>
-<div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>输入 Token</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div></div>
+<div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>输入 Token</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div>
+<div class="stats"><div><small>其中推理 Token</small><strong id="reason">—</strong></div><div><small>非推理输出 Token</small><strong id="other">—</strong></div></div>
+<details id="usage"><summary id="coverage">逐次请求明细</summary><small>* 仅统计已上报的请求。非推理输出含工具参数。请求耗时含生成和网络时间。</small><div id="calls"></div></details></div>
 <div id="results" class="card" hidden></div>
 </aside></div>
 <footer id="foot">仅在本机运行 · 会议不会自动转入执行 · 招聘及最终验收由你确认</footer>
@@ -46,7 +49,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 const $=id=>document.getElementById(id), show=(id,b)=>$(id).hidden=!b, txt=(id,t)=>$(id).textContent=t;
 let state={phase:'idle'},busy=false,polling=false;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const names={kickoff:'部门启动会',meeting:'启动会发言',plan:'规划分工',execute:'执行任务',review:'验收',unblock:'处理阻塞',integrate:'整合',reflect:'总结',proposed:'待接单',working:'执行中',submitted:'待验收',blocked:'已阻塞',completed:'已通过',ready:'待调度或处理中',done:'已完成',failed:'失败',waiting:'等待中',propose:'派发任务',accept:'接单',approve:'通过验收',return:'退回整改',block:'报告阻塞',resolve:'解除阻塞',submit:'提交成果',kickoff_minutes:'会议纪要',staffed:'人员到岗',resume:'恢复任务',bind_input:'绑定输入'};
+const names={kickoff:'部门启动会',meeting:'启动会发言',plan:'规划分工',execute:'执行任务',review:'验收',unblock:'处理阻塞',integrate:'整合',reflect:'总结',proposed:'待接单',working:'执行中',submitted:'待验收',blocked:'已阻塞',completed:'已通过',queued:'等待前序发言',ready:'待调度或处理中',done:'已完成',failed:'失败',waiting:'等待中',propose:'派发任务',accept:'接单',approve:'通过验收',return:'退回整改',block:'报告阻塞',resolve:'解除阻塞',submit:'提交成果',kickoff_minutes:'会议纪要',staffed:'人员到岗',resume:'恢复任务',bind_input:'绑定输入'};
 const title=k=>names[k]||k, name=id=>esc(state.people?.[id]?.name||'主持人');
 const stamp=t=>new Date(t).toLocaleTimeString('zh-CN',{hour12:false});
 async function api(action,payload={}){
@@ -76,18 +79,36 @@ function people(){
  const list=[['me',{name:'你 · 主持人'}],...roster];
  txt('count',list.length+' 人');
  render('people',list.map(([id,p],i)=>{
-  const j=state.jobs?.find(j=>j.employment_id===id&&j.state=='ready'&&j.current);
-  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'待入会':j?esc(title(j.purpose)):'空闲')+'</small></div>'}).join(''));
+  const j=state.jobs?.find(j=>j.employment_id===id&&j.current&&['ready','queued','failed'].includes(j.state));
+  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'待入会':j?.state==='queued'?'等待发言':j?esc(title(j.purpose))+(j.state==='failed'?'失败':''):'空闲')+'</small></div>'}).join(''));
  if(!preview)render('speaker','<option value="">全体负责人</option>'+roster.filter(([id,p])=>p.head).map(([id,p])=>'<option value="'+id+'">'+esc(p.name)+'</option>').join(''));
 }
 function info(t){return '<div class="body">'+esc(t)+'</div>'}
+const countTokens=n=>n==null?'未上报':n.toLocaleString();
+const seconds=ms=>(ms/1000).toFixed(2)+' 秒';
+function drawUsage(jobs){
+ const rows=jobs.flatMap(j=>(j.calls||[]).map(c=>({j,c}))).sort((a,b)=>Date.parse(b.c.time)-Date.parse(a.c.time));
+ const known=rows.filter(({c})=>c.reasoning_tokens!=null);
+ for(const [id,k] of [['reason','reasoning_tokens'],['other','non_reasoning_tokens']]){
+  const values=rows.map(({c})=>c[k]).filter(n=>n!=null);
+  txt(id,!rows.length?'—':!values.length?'未上报':countTokens(values.reduce((a,b)=>a+b,0))+(values.length<rows.length?'*':''));
+ }
+ txt('coverage',rows.length?'逐次请求明细 · '+known.length+'/'+rows.length+' 次上报推理量':'逐次请求明细');
+ render('calls',rows.map(({j,c})=>'<article><b>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'</b>'+
+  '<small>'+stamp(c.time)+' · 第 '+c.step+' 轮 · 请求 '+seconds(c.model_ms)+'</small>'+
+  '<div>输入 '+countTokens(c.input_tokens)+' · 输出 '+countTokens(c.output_tokens)+'</div>'+
+  '<div>推理 '+countTokens(c.reasoning_tokens)+' · 非推理 '+countTokens(c.non_reasoning_tokens)+'</div>'+
+  (c.tool_ms==null?'':'<small>工具批次耗时 '+seconds(c.tool_ms)+'</small>')+
+  (c.first_write?'<b>首次写入前累计推理 '+countTokens(j.first_write_reasoning_tokens)+'</b>':'')+'</article>').join(''));
+}
 function draw(){
  const idle=state.phase=='idle', meeting=state.phase=='meeting', running=state.phase=='running';
  const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current);
+ const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id);
  const done=root?.state==='completed',review=root?.state==='submitted';
  txt('heading',running?(done?'交付完成':review?'验收交付':'观察执行'):'主持启动会');
  txt('subtitle',running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
- txt('live',idle?'未启动':done?'已完成':review?'待你验收':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
+ txt('live',idle?'未启动':done?'已完成':review?'待你验收':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
  ['n1','n2','n3'].forEach((id,i)=>$(id).classList.toggle('active',i===(running?(done||review?2:1):0)));
  show('org',idle);show('sample',idle);show('explain',idle);show('composer',!running);show('stop',!idle);show('speaker',meeting);show('decision',meeting);show('chat',!idle);
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
@@ -98,6 +119,7 @@ function draw(){
  $('text').style.minHeight=meeting?'108px':'';if(meeting)$('text').placeholder='输入追问、补充要求或会议决定…';
  people();
  for(const [k,key] of [['steps','steps'],['tin','input_tokens'],['tout','output_tokens']])txt(k,jobs.reduce((a,b)=>a+b[key],0).toLocaleString());
+ drawUsage(jobs);
  if(idle)return;
  txt('foot','本地记录　'+state.folder+'　·　结束实验后保留记录和已提交的成果');
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
@@ -111,8 +133,9 @@ function draw(){
  const open=f=>'<button class="link" data-file="'+f.task+'" data-v="'+f.version+'">查看 v'+f.version+' 交付 ↗</button>';
  const requests=state.requests.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' 提出申请</p>'+info(r.reason)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并入职</button></div></div>').join('');
  const finalFile=files.find(f=>f.task===root?.id&&f.version===root?.version);
- render('todo',requests+(review?'<div class="card approval"><h2>等待你验收</h2>'+info(root.delivery)+'<div class="actions">'+(finalFile?open(finalFile):'')+'<button id="back">退回</button><button id="pass" class="primary">验收通过</button></div></div>':''));
- show('todo',requests||review);
+ const failed=failures.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'失败</h2>'+info(lookup(j.task_id))+info(j.progress||'未返回有效结果，请检查服务日志。')+'</div>').join('');
+ render('todo',failed+requests+(review?'<div class="card approval"><h2>等待你验收</h2>'+info(root.delivery)+'<div class="actions">'+(finalFile?open(finalFile):'')+'<button id="back">退回</button><button id="pass" class="primary">验收通过</button></div></div>':''));
+ show('todo',failed||requests||review);
  const branch=(parent,depth=0)=>tasks.filter(t=>t.parent===parent).map(t=>'<div class="task '+(depth?'child':'')+'"><div class="between"><h3>'+esc(t.title)+'</h3><span class="label '+(t.state=='blocked'?'warn':'')+'">'+esc(title(t.state))+'</span></div><small>'+name(t.actor)+' · v'+t.version+'</small>'+branch(t.id,depth+1)+'</div>').join('');
  render('tasks','<h2>任务分配</h2>'+branch(null));
  render('results','<h2>交付记录</h2>'+files.map(f=>'<div class="task">'+esc(lookup(f.task))+'<br>'+open(f)+'</div>').join(''));
@@ -120,7 +143,8 @@ function draw(){
  for(const j of jobs.filter(j=>j.purpose!=='meeting')){
    let progress=j.progress;
    try{const v=JSON.parse(progress);progress=v.progress||JSON.stringify(v,null,2)}catch{}
-   events.push([j.updated_at,name(j.employment_id)+' · '+esc(title(j.purpose))+' · '+esc(!j.current&&j.state=='ready'?'已失效':title(j.state)),j.steps+' 轮 · '+(j.input_tokens+j.output_tokens).toLocaleString()+' Token',progress]);
+   const breakdown=j.calls?.length?' · 推理 '+countTokens(j.reasoning_tokens)+('first_write_reasoning_tokens' in j?' · 首次写入前 '+countTokens(j.first_write_reasoning_tokens):''):'';
+   events.push([j.updated_at,name(j.employment_id)+' · '+esc(title(j.purpose))+' · '+esc(!j.current&&j.state=='ready'?'已失效':title(j.state)),j.steps+' 轮 · '+(j.input_tokens+j.output_tokens).toLocaleString()+' Token'+breakdown,progress]);
  }
  for(const m of state.meetings)events.push([m.start,'会议排期',m.topic+' · '+stamp(m.start)+' – '+stamp(m.end),'']);
  const tools={view_image:'查看预览',read_file:'读取文件',write_file:'写入文件',edit_file:'编辑文件',search_files:'搜索文件',read_shared_file:'读取共享文件',list_files:'列出文件'};
@@ -152,9 +176,11 @@ document.addEventListener('click',async e=>{
  if(b.dataset.file)try{
    const d=await api('files',{task:b.dataset.file,version:b.dataset.v});
    $('files').innerHTML=Object.entries(d).map(([key,value])=>{
-    const svg=key.toLowerCase().endsWith('.svg');
+    const svg=typeof value==='string' && value.trimStart().startsWith('<') &&
+      new DOMParser().parseFromString(value,'image/svg+xml').documentElement.localName==='svg';
+    const filename=svg&&!/\.svg$/i.test(key)?key.replace(/_svg$/i,'')+'.svg':key;
     const u=URL.createObjectURL(new Blob([String(value)],{type:svg?'image/svg+xml':'text/plain;charset=utf-8'}));urls.push(u);
-    return '<div class="file"><div class="between"><b>'+esc(key)+'</b><a href="'+u+'" download="'+esc(key)+'">下载</a></div>'+(svg?'<img src="'+u+'" alt="SVG 预览">':info(value))+'</div>'}).join('');
+    return '<div class="file"><div class="between"><b>'+esc(key)+'</b><a href="'+u+'" download="'+esc(filename)+'">下载</a></div>'+(svg?'<img src="'+u+'" alt="SVG 预览">':info(value))+'</div>'}).join('');
    $('viewer').showModal()
  }catch(e){error(e)}
 });

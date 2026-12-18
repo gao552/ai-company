@@ -142,6 +142,22 @@ async fn delegate(
             TaskError::Store(err) => err,
             _ => StoreError::StaleVersion,
         })?;
+        for (index, b) in package.bindings.into_iter().enumerate() {
+            crate::delivery::insert_binding(
+                tx,
+                Participant::Employee(job.employment),
+                child,
+                ai_company_application::delivery::Binding {
+                    expected: index as i32 + 1,
+                    source: created[b.source].into_uuid(),
+                    output: b.output,
+                    input: b.input,
+                    kind: b.kind,
+                    required_at: b.required_at,
+                },
+            )
+            .await?;
+        }
         created.push(child);
     }
     Ok("done")
@@ -157,8 +173,10 @@ impl RuntimeStore for Database {
                 source,
                 topic,
                 discussion,
+                prior_jobs,
             } => (
-                serde_json::json!({"opening":source,"topic":topic,"prior":discussion}),
+                serde_json::json!({"opening":source,"topic":topic,"prior":discussion,"prior_jobs":prior_jobs,
+                    "direct_reports":reports(&mut tx, actor).await?}),
                 None,
             ),
             Work::Meeting { topic, interface } => (
@@ -167,16 +185,22 @@ impl RuntimeStore for Database {
             ),
             _ => {
                 let id = task.unwrap().into_uuid();
-                let (objective, criteria, version, autonomous): (String, String, i32, bool) =
-                    sqlx::query_as(
-                        "SELECT objective,criteria,version,autonomous
+                let (objective, criteria, version, autonomous, is_assignee): (
+                    String,
+                    String,
+                    i32,
+                    bool,
+                    Option<bool>,
+                ) = sqlx::query_as(
+                    "SELECT objective,criteria,version,autonomous,assignee=$2
                      FROM tasks WHERE id=$1 FOR SHARE",
-                    )
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(db_error)?
-                    .ok_or(StoreError::StaleVersion)?;
+                )
+                .bind(id)
+                .bind(actor.into_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .ok_or(StoreError::StaleVersion)?;
                 if autonomous && !matches!(work, Work::Reflect(_)) {
                     let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM autonomous_actions WHERE id=$1 AND version=$2 AND actor=$3 AND purpose=$4)
                         OR EXISTS(SELECT 1 FROM scoped_runtime_jobs WHERE task_id=$1 AND task_version=$2 AND employment_id=$3 AND purpose=$4)")
@@ -201,7 +225,12 @@ impl RuntimeStore for Database {
                 let brief = crate::task::load_brief(&mut tx, id).await?;
                 let mut data =
                     ContextBuilder::assignment(work, &objective, &criteria, brief.as_ref());
-                if autonomous {
+                if matches!(work, Work::Kickoff(_)) {
+                    data = serde_json::json!({"objective":objective,"deliverables":brief.as_ref().map(|b| &b.outputs)});
+                    if is_assignee == Some(true) {
+                        data["direct_reports"] = reports(&mut tx, actor).await?;
+                    }
+                } else if autonomous {
                     data["delivery_keys"] = serde_json::json!(brief.as_ref().unwrap().outputs);
                     let contracts:Vec<(String,String,String,String)>=sqlx::query_as(
                         "SELECT direction,name,kind,phase FROM delivery_contracts WHERE task_id=$1 ORDER BY direction,name")
@@ -210,7 +239,7 @@ impl RuntimeStore for Database {
                     for (direction, name, kind, phase) in contracts {
                         if direction == "output" {
                             interface.push(format!(
-                                "交付字段 {name} 的 JSON 类型为 {kind}，说明写入 progress。"
+                                "交付字段 {name} 的 JSON 类型为 {kind}。单独要求的说明也须作为交付项写入 outputs。"
                             ));
                         } else if phase == "integrate" && kind == "integer" {
                             interface.push(format!("整数 {name} 在整合时提供。原文中引用该结果的位置只预留 {{{{{name}}}}}，无需猜值或等待。"));
@@ -379,8 +408,8 @@ impl RuntimeStore for Database {
 
     async fn ready_agents(&self) -> StoreResult<Vec<AgentId>> {
         let rows: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT agent_id FROM scoped_runtime_jobs j
-            WHERE j.state='ready' GROUP BY j.agent_id ORDER BY min(j.queue_position)",
+            "SELECT agent_id FROM ready_runtime_jobs j
+            GROUP BY j.agent_id ORDER BY min(j.queue_position)",
         )
         .fetch_all(self.pool())
         .await
@@ -389,16 +418,16 @@ impl RuntimeStore for Database {
     }
 
     async fn next_job(&self, agent: AgentId) -> StoreResult<Option<Job>> {
-        let row=sqlx::query("SELECT j.*,a.name,p.title FROM scoped_runtime_jobs j JOIN employments e ON e.id=j.employment_id
+        let row=sqlx::query("SELECT j.*,a.name,p.title FROM ready_runtime_jobs j JOIN employments e ON e.id=j.employment_id
             JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
-            WHERE e.agent_id=$1 AND e.status='active' AND j.state='ready' ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,j.queue_position LIMIT 1")
+            WHERE e.agent_id=$1 AND e.status='active' ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,j.queue_position LIMIT 1")
             .bind(agent.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?;
         Ok(row.map(|r| Job {
             id: r.get("id"),
             employment: EmploymentId::from_uuid(r.get("employment_id")),
             name: r.get("name"),
             position: r.get("title"),
-            prompt: r.get("prompt"),
+            prompt: r.get("assignment"),
             progress: r.get("progress"),
             purpose: r.get("purpose"),
             steps: r.get("steps"),

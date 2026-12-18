@@ -5,7 +5,7 @@ mod sandbox;
 mod tools;
 mod vision;
 
-pub use vision::preview;
+pub use vision::{is_svg, preview};
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,6 @@ pub struct Harness {
 
 impl Harness {
     pub fn new(image: Option<String>, max_rounds: usize) -> Result<Self> {
-        ensure!(max_rounds > 0, "invalid tool round limit");
         if let Some(i) = &image {
             ensure!(
                 !i.is_empty() && !i.starts_with('-') && !i.contains(char::is_whitespace),
@@ -165,6 +164,9 @@ impl Harness {
             session.files = files;
         }
         session.replayed = replayed;
+        if self.max_rounds == 0 {
+            return Ok(Turn::Continue);
+        }
         session.rounds += 1;
         if session.rounds >= self.max_rounds {
             session.rounds = 0;
@@ -189,6 +191,21 @@ mod tests {
     }
     fn batch(calls: Value) -> Value {
         json!({"choices":[{"finish_reason":"tool_calls","message":{"reasoning_content":"opaque-fixture","tool_calls":calls}}]})
+    }
+
+    #[tokio::test]
+    async fn unlimited_tools_continue_past_32_rounds() {
+        let h = Harness::new(None, 0).unwrap();
+        let mut session = Session::default();
+        for n in 1..=33 {
+            let response = batch(json!([call(&n.to_string(), "list_files", json!({}))]));
+            assert!(matches!(
+                h.advance(&mut session, &response, || async { Ok(()) })
+                    .await
+                    .unwrap(),
+                Turn::Continue
+            ));
+        }
     }
 
     #[tokio::test]

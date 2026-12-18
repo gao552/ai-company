@@ -77,6 +77,24 @@ async fn identity(tx: &mut Tx<'_>, actor: EmploymentId) -> Result<(Uuid, Uuid, b
     .ok_or(TaskError::Forbidden)
 }
 
+pub(super) async fn insert_binding(
+    tx: &mut Tx<'_>,
+    actor: Participant,
+    id: TaskId,
+    b: Binding,
+) -> StoreResult<()> {
+    let key = id.into_uuid();
+    sqlx::query("INSERT INTO task_bindings(target,input_name,source,output_name,kind,required_at) VALUES($1,$2,$3,$4,$5,$6)")
+            .bind(key).bind(&b.input).bind(b.source).bind(&b.output).bind(&b.kind).bind(&b.required_at).execute(&mut **tx).await.map_err(db_error)?;
+    sqlx::query("UPDATE tasks SET version=version+1 WHERE id=$1")
+        .bind(key)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    record(tx, actor, id, "bind_input", &json!(b).to_string()).await?;
+    Ok(())
+}
+
 #[async_trait]
 impl DeliveryStore for Database {
     async fn bind_input(&self, actor: Participant, id: TaskId, b: Binding) -> Result<Task> {
@@ -149,14 +167,7 @@ impl DeliveryStore for Database {
                 return Err(TaskError::Invalid);
             }
         }
-        sqlx::query("INSERT INTO task_bindings(target,input_name,source,output_name,kind,required_at) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(key).bind(&b.input).bind(b.source).bind(&b.output).bind(&b.kind).bind(&b.required_at).execute(&mut *tx).await.map_err(db_error)?;
-        sqlx::query("UPDATE tasks SET version=version+1 WHERE id=$1")
-            .bind(key)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        record(&mut tx, actor, id, "bind_input", &json!(b).to_string()).await?;
+        insert_binding(&mut tx, actor, id, b).await?;
         let updated = visible(&mut tx, actor, id).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(updated)

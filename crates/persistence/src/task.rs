@@ -464,6 +464,18 @@ impl TaskStore for Database {
         .await
         .map_err(db_error)?;
         record(&mut tx, actor, id, event, &note).await?;
+        if event == "kickoff_minutes" {
+            sqlx::query(
+                "UPDATE meetings SET ends_at=clock_timestamp()
+                WHERE task_id=$1 AND task_version=$2 AND NOT cancelled
+                AND starts_at<clock_timestamp() AND ends_at>clock_timestamp()",
+            )
+            .bind(id.into_uuid())
+            .bind(expected)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
         // An owner-hosted opening covers the root kickoff only when this exact
         // requirement and all current participants have completed speaking turns.
         if event == "accept"

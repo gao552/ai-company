@@ -21,10 +21,22 @@ pub struct Package {
     pub owner: Target,
     #[serde(default)]
     pub depends_on: Vec<usize>,
+    #[serde(default)]
+    pub bindings: Vec<PackageBinding>,
     pub objective: String,
     pub criteria: String,
     #[serde(default)]
     pub brief: Option<TaskBrief>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct PackageBinding {
+    pub source: usize,
+    pub output: String,
+    pub input: String,
+    pub kind: String,
+    pub required_at: String,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -73,6 +85,7 @@ impl Delegation {
         if plan.packages.is_empty() {
             return Err("必须提出至少一个可独立交付的工作包。");
         }
+        let mut kinds = std::collections::HashMap::new();
         for (index, work) in plan.packages.iter().enumerate() {
             let mut seen = HashSet::new();
             if work
@@ -81,6 +94,27 @@ impl Delegation {
                 .any(|&n| n >= index || !seen.insert(n))
             {
                 return Err("depends_on 只能引用前面工作包的索引，从 0 开始且不可重复。");
+            }
+            let mut inputs = HashSet::new();
+            for b in &work.bindings {
+                crate::delivery::validate_fields(&b.input, &b.output, &b.kind, &b.required_at)
+                    .map_err(|_| "bindings 的字段名、类型或阶段无效。")?;
+                if work.brief.is_none()
+                    || b.source >= index
+                    || !plan.packages[b.source]
+                        .brief
+                        .as_ref()
+                        .is_some_and(|s| s.outputs.contains(&b.output))
+                {
+                    return Err("绑定须有 brief，且 source 只能引用前面工作包已声明的输出。");
+                }
+                if !inputs.insert(&b.input)
+                    || kinds
+                        .insert((b.source, &b.output), &b.kind)
+                        .is_some_and(|k| k != &b.kind)
+                {
+                    return Err("同一工作包的输入名不能重复，同一输出的绑定类型必须一致。");
+                }
             }
             if work.objective.trim().is_empty() || work.criteria.trim().is_empty() {
                 return Err("每项须提供独立目标与验收条件。");
@@ -138,6 +172,7 @@ pub enum Work<'a> {
         interface: &'a str,
     },
     Opening {
+        prior_jobs: &'a [Uuid],
         source: Uuid,
         topic: &'a str,
         discussion: &'a str,

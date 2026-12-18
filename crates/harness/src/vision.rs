@@ -34,6 +34,12 @@ fn decode(source: &str) -> Result<RgbaImage, &'static str> {
         .into_rgba8())
 }
 
+pub fn is_svg(source: &str) -> bool {
+    source.trim_start().starts_with('<')
+        && usvg::roxmltree::Document::parse(source)
+            .is_ok_and(|doc| doc.root_element().has_tag_name("svg"))
+}
+
 pub fn preview(source: &str, args: &Value) -> Result<Value, &'static str> {
     let (svg, raster, width, height) = if source.trim_start().starts_with('<') {
         let options = usvg::Options {

@@ -6,7 +6,7 @@ use ai_company_application::{
     meeting::{Booking, MeetingError, MeetingStore, Response},
     message::MessageService,
     organization::Assignment,
-    runtime::RuntimeStore,
+    runtime::{Outcome, RuntimeStore, Step},
 };
 use ai_company_persistence::Database;
 use chrono::{Duration, Utc};
@@ -58,12 +58,25 @@ async fn meeting_reservations() {
         db.advance_deliveries().await.unwrap();
         db.advance_deliveries().await.unwrap();
         let ready = db.ready_agents().await.unwrap();
-        assert_eq!(ready.len(), 2);
-        for agent in ready {
-            let turn = db.next_job(agent).await.unwrap().unwrap();
-            assert!(turn.employment == host || turn.employment == b);
-            assert_eq!(turn.purpose, "meeting");
-        }
+        assert_eq!(ready.len(), 1);
+        let turn = db.next_job(ready[0]).await.unwrap().unwrap();
+        assert_eq!(turn.employment, host);
+        db.checkpoint(
+            &turn,
+            &Step {
+                outcome: Outcome::Done,
+                progress: "主持人发言".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let ready = db.ready_agents().await.unwrap();
+        assert_eq!(ready.len(), 1);
+        let guest = db.next_job(ready[0]).await.unwrap().unwrap();
+        assert_eq!(guest.employment, b);
+        assert!(guest.prompt.contains("主持人发言"));
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM runtime_jobs WHERE meeting_id=$1")
                 .bind(id)

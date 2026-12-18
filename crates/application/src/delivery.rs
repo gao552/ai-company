@@ -23,20 +23,28 @@ pub struct Binding {
 
 impl Binding {
     pub fn validate(&self) -> Result<()> {
-        if self.input.is_empty()
-            || self.input.len() > 100
-            || !self
-                .input
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || self.output.trim().is_empty()
-            || !matches!(self.kind.as_str(), "integer" | "text")
-            || !matches!(self.required_at.as_str(), "execute" | "integrate")
-        {
-            return Err(TaskError::Invalid);
-        }
-        Ok(())
+        validate_fields(&self.input, &self.output, &self.kind, &self.required_at)
     }
+}
+
+pub(crate) fn validate_fields(
+    input: &str,
+    output: &str,
+    kind: &str,
+    required_at: &str,
+) -> Result<()> {
+    if input.is_empty()
+        || input.len() > 100
+        || !input
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || output.trim().is_empty()
+        || !matches!(kind, "integer" | "text")
+        || !matches!(required_at, "execute" | "integrate")
+    {
+        return Err(TaskError::Invalid);
+    }
+    Ok(())
 }
 pub fn matches_kind(value: &Value, kind: &str) -> bool {
     match kind {

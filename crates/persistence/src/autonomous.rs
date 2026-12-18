@@ -117,7 +117,12 @@ impl Database {
         let svc = TaskService::new(self, Participant::Employee(actor));
         let action = match purpose {
             "accept" => Action::Accept,
-            "minutes" => Action::RecordKickoff(progress.unwrap().to_owned()),
+            "minutes" => Action::RecordKickoff(
+                sqlx::query_scalar("SELECT string_agg(name || ' ' || progress, E'\\n' ORDER BY ordinal)
+                    FROM kickoff_speakers WHERE id=$1 AND version=$2 HAVING count(*)=count(*) FILTER (WHERE state='done')")
+                    .bind(id.into_uuid()).bind(version).fetch_optional(self.pool()).await.map_err(db_error)?
+                    .ok_or(StoreError::StaleVersion)?,
+            ),
             _ if progress.is_none() => {
                 let work = match purpose {
                     "kickoff" => Work::Kickoff(id),

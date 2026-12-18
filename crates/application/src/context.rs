@@ -229,7 +229,7 @@ impl ContextBuilder {
         }
         Some(ModelInput {
             system: if snapshot.delivery_keys.is_some() {
-                r#"独立完成任务并自检。交付文件用交付项原名作为相对路径，系统仅提交同名文件。其他交付项在最终 JSON 的 outputs 内逐项给出文本或整数。最终返回 {"progress":"交付说明","outputs":{}}，草稿不用提交。确实缺少必要输入且无法继续时，返回 {"action":"block","progress":"需要负责人解决的具体问题"}，无需轮询。"#
+                r#"独立完成任务并自检。交付文件用交付项原名作为相对路径，系统仅提交同名文件。所有非文件交付项都必须在最终 JSON 的 outputs 中按原名填写文本或整数，包括要求交付的说明。progress 只写进度摘要，不能替代交付项。返回格式 {"progress":"已完成","outputs":{"交付项原名":"实际内容"}}，草稿不用提交。确实缺少必要输入且无法继续时，返回 {"action":"block","progress":"需要负责人解决的具体问题"}，无需轮询。"#
             } else {
                 "独立完成以下任务，自主选择方法并自检。不得声称执行未提供的工具。"
             },

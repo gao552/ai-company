@@ -8,6 +8,66 @@ use ai_company_application::{
 };
 
 #[tokio::test]
+async fn opening_passes_all_prior_speeches_in_order() {
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let hire = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (_, a) = org.hire(profile("算法"), hire).await.unwrap();
+        let (_, b) = org.hire(profile("美术"), hire).await.unwrap();
+        let source = uuid::Uuid::new_v4();
+        let mut ids = vec![];
+        for speaker in [boss, a.snapshot().id, b.snapshot().id] {
+            let id = db
+                .enqueue(
+                    speaker,
+                    Work::Opening {
+                        source,
+                        topic: "主持人原话",
+                        discussion: "上一轮讨论",
+                        prior_jobs: &ids,
+                    },
+                )
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        for (i, id) in ids.iter().enumerate() {
+            let agents = db.ready_agents().await.unwrap();
+            assert_eq!(agents.len(), 1);
+            let job = db.next_job(agents[0]).await.unwrap().unwrap();
+            assert_eq!(job.id, *id);
+            let data: serde_json::Value = serde_json::from_str(&job.prompt).unwrap();
+            assert_eq!(data["topic"], "主持人原话");
+            assert_eq!(data["prior"], "上一轮讨论");
+            let history = data["speeches"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            assert_eq!(history.len(), i);
+            for (n, item) in history.iter().enumerate() {
+                assert_eq!(item["speech"], format!("发言{n}"));
+                assert_eq!(item["speaker"], ["林", "算法"][n]);
+            }
+            db.checkpoint(
+                &job,
+                &Step {
+                    outcome: Outcome::Done,
+                    progress: format!("发言{i}"),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn runtime_checkpoint_is_private_and_resumable() {
     async fn check(db: &Database) {
         let (org, root, boss) = setup(db).await;
@@ -540,6 +600,12 @@ async fn staffing_and_delivery_events() {
         )
         .await
         .unwrap();
+        sqlx::query("INSERT INTO task_dependencies(task_id,prerequisite) VALUES($1,$2)")
+            .bind(art.into_uuid())
+            .bind(upstream.into_uuid())
+            .execute(db.pool())
+            .await
+            .unwrap();
         let tick = || async { db.advance_deliveries().await.unwrap() };
         let done = |progress: serde_json::Value| Step {
             outcome: Outcome::Done,
@@ -582,15 +648,38 @@ async fn staffing_and_delivery_events() {
             .await
             .unwrap();
         tick().await;
-        assert_eq!(db.ready_agents().await.unwrap().len(), 2);
+        assert_eq!(db.ready_agents().await.unwrap(), vec![lead.id]);
+        assert!(db.next_job(worker.id).await.unwrap().is_none());
         for agent in [lead.id, worker.id] {
             let job = db.next_job(agent).await.unwrap().unwrap();
             assert_eq!(job.purpose, "kickoff");
-            db.checkpoint(&job, &done(json!("接口确认"))).await.unwrap();
+            let meeting: serde_json::Value = serde_json::from_str(&job.prompt).unwrap();
+            assert_eq!(meeting["deliverables"][0], "work.svg");
+            if agent == worker.id {
+                assert_eq!(meeting["speeches"][0]["speech"], "专员负责整张插画");
+                assert!(meeting.get("direct_reports").is_none());
+            }
+            let mut speech = done(json!(null));
+            speech.progress = if agent == lead.id {
+                "专员负责整张插画"
+            } else {
+                "认领插画，整合时填数"
+            }
+            .into();
+            db.checkpoint(&job, &speech).await.unwrap();
         }
         tick().await;
         tick().await;
         let plan = db.next_job(lead.id).await.unwrap().unwrap();
+        let released: bool = sqlx::query_scalar(
+            "SELECT ends_at<=now() AND NOT cancelled FROM meetings WHERE task_id=$1",
+        )
+        .bind(art.into_uuid())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(released);
+        assert!(plan.prompt.contains("认领插画，整合时填数"));
         assert!(plan.prompt.contains(&emp.to_string()));
         db.checkpoint(&plan,&done(json!({"packages":[{"owner":{"report":emp.into_uuid()},"objective":"禁止改构图","criteria":"固定图元数量"}]}))).await.unwrap();
         tick().await;
