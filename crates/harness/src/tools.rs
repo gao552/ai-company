@@ -41,6 +41,7 @@ pub fn schema(commands: bool) -> Value {
         "按任务中 company-file:UUID 引用读取共享文本，只传 UUID。",
         &["id"],
     );
+    add("view_image", "查看工作区 SVG 或 PNG/JPEG data URL 文本文件，每批限一张。crop 为原图像素 x,y,width,height，max_side 为输出最长边 1..1536，默认不超过 1024。SVG 不显示嵌入图片。", &["path"]);
     if commands {
         add(
             "run_python",
@@ -55,6 +56,9 @@ pub fn schema(commands: bool) -> Value {
     }
     for key in ["start", "count"] {
         tools[1]["function"]["parameters"]["properties"][key] = json!({"type":"string"});
+    }
+    for key in ["crop", "max_side"] {
+        tools[6]["function"]["parameters"]["properties"][key] = json!({"type":"string"});
     }
     Value::Array(tools)
 }
@@ -114,6 +118,12 @@ pub async fn execute(
             // Save only a reference. The host hydrates this private tool result
             // against current permissions on every model request.
             Ok(json!({"read_shared_file":id.to_string()}))
+        }
+        "view_image" => {
+            let source = files.get(arg("path")?).ok_or("file not found")?.clone();
+            tokio::task::spawn_blocking(move || crate::vision::preview(&source, &args))
+                .await
+                .map_err(|_| "preview failed")?
         }
         "list_files" => Ok(json!(files.keys().collect::<Vec<_>>())),
         "read_file" => {

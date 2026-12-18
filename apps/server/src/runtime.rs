@@ -133,11 +133,9 @@ impl Settings {
         let request = request.body(Full::new(Bytes::from(serde_json::to_vec(&data)?)))?;
         let exchange = async move {
             let response = sender.send_request(request).await?;
-            ensure!(
-                response.status().is_success(),
-                "model HTTP {}",
-                response.status()
-            );
+            if !response.status().is_success() {
+                return Err(anyhow::Error::msg(response.status()).context("model HTTP error"));
+            }
             let bytes = http_body_util::Limited::new(response.into_body(), 16 * 1024 * 1024)
                 .collect()
                 .await
@@ -216,7 +214,25 @@ impl Settings {
         harness.prepare(&session, &mut data)?;
         Self::resolve_shared(db, job, &mut data).await?;
         db.check_execution(job).await?;
-        let raw = self.send(&data).await?;
+        let raw = match self.send(&data).await {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<hyper::StatusCode>().map(|s| s.as_u16()),
+                    Some(400 | 415 | 422)
+                ) && data["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|m| m["content"].is_array()) =>
+            {
+                return Ok((Step {
+                        outcome: Outcome::Wait,
+                        progress: format!("模型网关拒绝了含图片的请求（{e:#}），图片未送达。请确认网关支持 image_url 后恢复。"),
+                        input_tokens: 0, output_tokens: 0,
+                    }, None));
+            }
+            result => result?,
+        };
         let mut step = Step {
             outcome: Outcome::Failed,
             progress: job.progress.clone(),
@@ -554,17 +570,22 @@ mod context_tests {
         let id = db.enqueue(employee, Work::Execute(task.id)).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app=Router::new().route("/",post(|Json(body):Json<Value>|async move{
+        let app=Router::new().route("/reject",post(|| async {hyper::StatusCode::BAD_REQUEST})).route("/",post(|Json(body):Json<Value>|async move{
             assert_eq!(body["reasoning_effort"],"high");
-            assert_eq!(body["tools"].as_array().unwrap().len(),6);
+            assert_eq!(body["tools"].as_array().unwrap().len(),7);
             let m=body["messages"].as_array().unwrap();
             let choice=if m.len()==2 {
                 json!({"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"reasoning_content":"provider-state","tool_calls":[
                     {"id":"w","type":"function","function":{"name":"write_file","arguments":json!({"path":"demo.txt","content":"测试"}).to_string()}},
-                    {"id":"r","type":"function","function":{"name":"read_file","arguments":json!({"path":"demo.txt"}).to_string()}}
+                    {"id":"r","type":"function","function":{"name":"read_file","arguments":json!({"path":"demo.txt"}).to_string()}},
+                    {"id":"draw","type":"function","function":{"name":"write_file","arguments":json!({"path":"demo.svg","content":r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#}).to_string()}},
+                    {"id":"see","type":"function","function":{"name":"view_image","arguments":json!({"path":"demo.svg"}).to_string()}}
                 ]}})
             }else{
-                assert_eq!(m.len(),5);
+                assert_eq!(m.len(),8);
+                assert_eq!(m[6]["tool_call_id"],"see");
+                assert_eq!(m[7]["role"],"user");
+                assert!(m[7]["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
                 assert_eq!(m[2]["reasoning_content"],"provider-state");
                 assert_eq!(m[3]["tool_call_id"],"w");
                 assert_eq!(m[4]["tool_call_id"],"r");
@@ -574,7 +595,7 @@ mod context_tests {
             Json(json!({"choices":[choice],"usage":{"prompt_tokens":3,"completion_tokens":2}}))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let settings = Settings {
+        let mut settings = Settings {
             endpoint: format!("http://{addr}/").parse().unwrap(),
             model: "mock".into(),
             key: None,
@@ -633,6 +654,14 @@ mod context_tests {
         let files = db.work_files(employee, task.id).await.unwrap();
         assert_eq!(files[0]["files"]["demo.txt"], "测试");
         assert!(!files.to_string().contains("provider-state"));
+        assert!(!files.to_string().contains("data:image"));
+        settings.endpoint = format!("http://{addr}/reject").parse().unwrap();
+        db.resume(employee, id).await.unwrap();
+        run_slice(&db, &settings, agent.id).await.unwrap();
+        let rejected = db.status(employee, id).await.unwrap().unwrap();
+        assert_eq!(rejected.state, "waiting");
+        assert!(rejected.progress.contains("image_url"));
+        settings.endpoint = format!("http://{addr}/").parse().unwrap();
         assert_eq!(
             db.work_files(boss.snapshot().id, task.id).await.unwrap(),
             json!([])

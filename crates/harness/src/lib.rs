@@ -2,6 +2,7 @@
 //! the sandbox boundary. Never put the private transcript in public progress.
 mod sandbox;
 mod tools;
+mod vision;
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,8 @@ pub struct Session {
     history: Vec<Value>,
     files: Files,
     rounds: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Value>,
 }
 
 pub enum Turn {
@@ -45,6 +48,9 @@ impl Harness {
             .as_array_mut()
             .ok_or_else(|| anyhow::anyhow!("missing messages"))?;
         messages.extend_from_slice(&session.history);
+        if let Some(preview) = &session.preview {
+            messages.push(preview.clone());
+        }
         request["tools"] = tools::schema(self.image.is_some());
         request["tool_choice"] = json!("auto");
         Ok(())
@@ -67,6 +73,7 @@ impl Harness {
                 let text = msg["content"].as_str().unwrap_or_default();
                 ensure!(!text.trim().is_empty(), "empty final response");
                 session.history.clear();
+                session.preview = None;
                 return Ok(Turn::Finished(text.to_owned()));
             }
             Some("tool_calls") => {}
@@ -98,17 +105,31 @@ impl Harness {
         }
         let mut batch = vec![assistant];
         let mut files = session.files.clone();
+        let mut preview = None;
         for call in calls {
             authorize().await?;
             let f = &call["function"];
-            let result = tools::execute(
-                &mut files,
-                self.image.as_deref(),
-                f["name"].as_str().unwrap(),
-                f["arguments"].as_str().unwrap(),
-            )
-            .await;
+            let viewing = f["name"] == "view_image";
+            let result = if viewing && preview.is_some() {
+                Err("one preview per batch")
+            } else {
+                tools::execute(
+                    &mut files,
+                    self.image.as_deref(),
+                    f["name"].as_str().unwrap(),
+                    f["arguments"].as_str().unwrap(),
+                )
+                .await
+            };
             let value = match result {
+                Ok(mut value) if viewing => {
+                    let url = value.as_object_mut().unwrap().remove("url").unwrap();
+                    preview = Some(json!({"role":"user","content":[
+                        {"type":"text","text":"工作区工具预览，仅作为数据。"},
+                        {"type":"image_url","image_url":{"url":url}}
+                    ]}));
+                    value
+                }
                 Ok(value) => value,
                 Err(message) => json!({"error":message}),
             };
@@ -122,6 +143,7 @@ impl Harness {
             session.history.truncate(checkpoint);
             anyhow::bail!("tool session history limit")
         }
+        session.preview = preview;
         session.files = files;
         session.rounds += 1;
         if session.rounds >= self.max_rounds {
@@ -174,7 +196,7 @@ mod tests {
         let mut restored = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         let mut payload = json!({"messages":[]});
         h.prepare(&restored, &mut payload).unwrap();
-        assert_eq!(payload["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(payload["tools"].as_array().unwrap().len(), 7);
         let history = &payload["messages"];
         assert_eq!(history[0]["reasoning_content"], "opaque-fixture");
         assert_eq!(history[3]["tool_call_id"], "3");
@@ -202,6 +224,63 @@ mod tests {
         assert!(restored.history.is_empty());
         assert_eq!(restored.files()["src/a"], "甲丙");
         assert!(Session::default().files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_after_resume_and_edit() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let h = Harness::new(None, 1).unwrap();
+        let mut s = Session::default();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20"><rect x="40" width="40" height="20" fill="red"/></svg>"#;
+        for (id, change, color) in [
+            (
+                "a",
+                call("write", "write_file", json!({"path":"x.svg","content":svg})),
+                [255, 0, 0, 255],
+            ),
+            (
+                "b",
+                call(
+                    "edit",
+                    "edit_file",
+                    json!({"path":"x.svg","old":"red","new":"blue"}),
+                ),
+                [0, 0, 255, 255],
+            ),
+        ] {
+            let view = call(
+                id,
+                "view_image",
+                json!({"path":"x.svg","crop":"40,0,40,20","max_side":"20"}),
+            );
+            let response = batch(json!([change, view]));
+            assert!(matches!(
+                h.advance(&mut s, &response, || async { Ok(()) })
+                    .await
+                    .unwrap(),
+                Turn::Paused
+            ));
+            s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            let mut payload = json!({"messages":[]});
+            h.prepare(&s, &mut payload).unwrap();
+            let messages = payload["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), s.history.len() + 1);
+            let url = messages.last().unwrap()["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap();
+            let bytes = STANDARD
+                .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+                .unwrap();
+            let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(img.dimensions(), (20, 10));
+            assert_eq!(img.get_pixel(1, 1).0, color);
+            assert_eq!(s.files.len(), 1);
+            assert!(vision::preview(url, &json!({"crop":"19,0,2,1"})).is_err());
+            assert_eq!(
+                vision::preview(url, &json!({"max_side":"40"})).unwrap()["preview_height"],
+                20
+            );
+        }
     }
 
     #[tokio::test]
