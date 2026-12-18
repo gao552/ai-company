@@ -410,7 +410,11 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 |---|---|
 | `RUNTIME_HARNESS=files` | 默认。列目录、读取、写入、精确编辑、文本搜索、按授权读取共享文件、查看图片 |
 | `RUNTIME_HARNESS=docker` | 增加 Python 和 Shell。服务进程需要可用的 Docker CLI 及引擎 |
+| `RUNTIME_HARNESS=dsh` | 接入本机已安装的 DeepSeek Harness（DSH Desktop）headless 模式，隔离工作区与 `DSH_HOME`，支持工具调用、会话续跑与交付提取 |
 | `RUNTIME_HARNESS=off` | 关闭工具，使用原有纯文本执行 |
+| `RUNTIME_DSH_EXE` | 可选，dsh 模式下显式指定 `DSH Desktop.exe` 路径；留空时自动从 `%APPDATA%\dsh-desktop` 探测 |
+| `RUNTIME_DSH_PERMISSION_MODE` | 可选，dsh 沙箱权限预设，默认 `workspace-write`，支持 `read-only` / `workspace-write` / `danger-full-access` |
+| `RUNTIME_DSH_WORKSPACE_ROOT` | 可选，dsh 任务隔离工作区根目录，默认位于系统临时目录（仓库目录外） |
 | `RUNTIME_SANDBOX_IMAGE` | docker 模式必填，预先准备可信的 Linux 镜像，包含 python3 和 /bin/sh，例如 python:3.12-slim。不会自动拉取镜像 |
 | `RUNTIME_TOOL_ROUNDS` | 默认 0，不限制工具轮次。设为正整数时每达到指定批数暂停，显式恢复后重新计数。单批最多 16 次调用 |
 | `RUNTIME_THINKING` | 可选，true 或 false，设置网关的 `chat_template_kwargs.thinking`。留空时省略该参数 |

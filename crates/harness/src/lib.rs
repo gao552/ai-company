@@ -1,5 +1,6 @@
 //! One model turn per scheduling step. Only the isolated workspace crosses
 //! the sandbox boundary. Never put the private transcript in public progress.
+pub mod dsh;
 mod history;
 mod sandbox;
 mod tools;

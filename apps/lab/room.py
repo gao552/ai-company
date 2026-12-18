@@ -49,6 +49,24 @@ def uid():
     return str(uuid.uuid4())
 
 
+def detect_dsh_available():
+    explicit = os.environ.get("RUNTIME_DSH_EXE", "").strip()
+    if explicit and Path(explicit).is_file():
+        return True
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        node_cmd = Path(appdata) / "dsh-desktop" / "harness" / ".desktop-bin" / "node.cmd"
+        if node_cmd.is_file():
+            for line in node_cmd.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r'\s*"([^"]+)"', line)
+                if m and Path(m.group(1)).is_file():
+                    return True
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local and (Path(local) / "Programs" / "DSH Desktop" / "DSH Desktop.exe").is_file():
+        return True
+    return False
+
+
 class Lab:
     def __init__(self):
         self.phase = "idle"
@@ -60,6 +78,8 @@ class Lab:
         self.trace_offset = 0
         self.tools = []
         self.usage = {}
+        self.dsh_available = detect_dsh_available()
+        self.harness = os.environ.get("LAB_HARNESS", "dsh" if self.dsh_available else "files")
 
     def api(self, path, data=None, method="POST", version=None, key=None):
         headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json",
@@ -82,7 +102,11 @@ class Lab:
     def query(self, sql):
         return json.loads(self.pg("psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", sql=sql))
 
-    def start(self, departments):
+    def start(self, departments, harness=None):
+        chosen = (harness or self.harness or "files").strip()
+        if chosen not in ("dsh", "files", "off"):
+            raise ValueError("不支持的 Harness 类型：" + chosen)
+        self.harness = chosen
         self.phase = "opening"
         self.folder = ROOT / "target" / "lab" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.folder.mkdir(parents=True)
@@ -110,7 +134,9 @@ class Lab:
                    MIGRATIONS_DIR=str(ROOT / "migrations"), RUNTIME_MODEL_URL=GATEWAY, RUNTIME_MODEL=MODEL,
                    RUNTIME_MODEL_KEY=load_hhh_key(), RUNTIME_REASONING_EFFORT="high", RUNTIME_THINKING="true",
                    RUST_LOG="warn,company_lab=debug", NO_COLOR="1",
-                   RUNTIME_HARNESS="files", RUNTIME_TOOL_ROUNDS="0", RUNTIME_TIMEOUT_SECONDS="600", RUNTIME_CONCURRENCY="2")
+                   RUNTIME_HARNESS=self.harness, RUNTIME_DSH_WORKSPACE_ROOT=str(data / "dsh"),
+                   RUNTIME_DSH_TIMEOUT_SECONDS="1800",
+                   RUNTIME_TOOL_ROUNDS="0", RUNTIME_TIMEOUT_SECONDS="600", RUNTIME_CONCURRENCY="2")
         exe = build_server()
         log = (self.folder / "server.log").open("wb")
         with log:
@@ -147,7 +173,8 @@ class Lab:
 
     def snapshot(self):
         if self.phase == "idle":
-            return {"phase": "idle", "people": {}, "rounds": []}
+            return {"phase": "idle", "people": {}, "rounds": [],
+                    "harness": self.harness, "dsh_available": self.dsh_available}
         if self.proc.poll() is not None:
             raise RuntimeError("Rust 服务已退出，请查看 " + str(self.folder / "server.log"))
         state = self.query(SNAPSHOT)
@@ -186,7 +213,8 @@ class Lab:
             job["reasoning_tokens"] = total if calls else None
         state["tools"] = self.tools
         state.update(phase=self.phase, people=self.people, rounds=self.rounds, folder=str(self.folder),
-                     requirement=self.requirement, director=self.director)
+                     requirement=self.requirement, director=self.director,
+                     harness=self.harness, dsh_available=self.dsh_available)
         (self.folder / "activity.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return state
 
@@ -200,7 +228,7 @@ class Lab:
                 raise ValueError("请填写不重复的部门名称")
             self.requirement = text
             try:
-                self.start(names)
+                self.start(names, body.get("harness"))
             except Exception:
                 self.close()
                 raise
@@ -286,7 +314,10 @@ class Lab:
         if self.started:
             self.pg("pg_ctl", "-D", str(Path(self.tmp.name) / "db"), "-w", "-m", "fast", "stop")
         if self.tmp:
-            self.tmp.cleanup()
+            try:
+                self.tmp.cleanup()
+            except OSError:
+                pass
         self.__init__()
 
 

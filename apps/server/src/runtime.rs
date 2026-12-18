@@ -3,7 +3,10 @@ use ai_company_application::context::{ContextBuilder, ResolvedBrief};
 use ai_company_application::delivery::DeliveryStore;
 use ai_company_application::runtime::{Delegation, Job, Outcome, Rotation, RuntimeStore, Step};
 use ai_company_domain::AgentId;
-use ai_company_harness::{Harness, Session, Turn};
+use ai_company_harness::{
+    dsh::{self, DshEvent, DshHarness, DshRunRequest, DshSession, SharedFile},
+    Harness, Session, Turn,
+};
 use ai_company_persistence::Database;
 use anyhow::{ensure, Context, Result};
 use http_body_util::{BodyExt, Full};
@@ -17,13 +20,18 @@ use tokio::{
     time::{timeout, Instant},
 };
 
+enum ExecutionHarness {
+    Builtin(Harness),
+    Dsh(Box<DshHarness>),
+}
+
 pub struct Settings {
     endpoint: Uri,
     model: String,
     key: Option<String>,
     effort: Option<String>,
     thinking: Option<bool>,
-    harness: Option<Harness>,
+    harness: Option<ExecutionHarness>,
     slots: usize,
     slice: Duration,
     timeout: Duration,
@@ -53,6 +61,40 @@ impl Settings {
             ensure!(n > 0, "{name} must be positive");
             Ok(n)
         }
+        let slots = positive("RUNTIME_CONCURRENCY", 2)?.try_into()?;
+        let slice = Duration::from_secs(positive("RUNTIME_SLICE_SECONDS", 300)?);
+        let timeout = Duration::from_secs(positive("RUNTIME_TIMEOUT_SECONDS", 180)?);
+        let effort = env::var("RUNTIME_REASONING_EFFORT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let key = env::var("RUNTIME_MODEL_KEY").ok().filter(|k| !k.is_empty());
+        let harness = match env::var("RUNTIME_HARNESS").as_deref().unwrap_or("files") {
+            "off" => None,
+            "dsh" => Some(ExecutionHarness::Dsh(Box::new(DshHarness::from_env(
+                &url,
+                model.clone(),
+                key.clone(),
+                effort.clone(),
+                timeout,
+            )?))),
+            mode @ ("files" | "docker") => {
+                let image = if mode == "docker" {
+                    Some(
+                        env::var("RUNTIME_SANDBOX_IMAGE")
+                            .context("RUNTIME_SANDBOX_IMAGE required for docker")?,
+                    )
+                } else {
+                    None
+                };
+                Some(ExecutionHarness::Builtin(Harness::new(
+                    image,
+                    env::var("RUNTIME_TOOL_ROUNDS")
+                        .map_or(Ok(0), |v| v.parse())
+                        .context("invalid RUNTIME_TOOL_ROUNDS")?,
+                )?))
+            }
+            _ => anyhow::bail!("invalid RUNTIME_HARNESS"),
+        };
         Ok(Some(Self {
             endpoint,
             model,
@@ -62,33 +104,12 @@ impl Settings {
                 .map(|s| s.parse())
                 .transpose()
                 .context("invalid RUNTIME_THINKING")?,
-            effort: env::var("RUNTIME_REASONING_EFFORT")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
-            key: env::var("RUNTIME_MODEL_KEY").ok().filter(|k| !k.is_empty()),
-            harness: match env::var("RUNTIME_HARNESS").as_deref().unwrap_or("files") {
-                "off" => None,
-                mode @ ("files" | "docker") => {
-                    let image = if mode == "docker" {
-                        Some(
-                            env::var("RUNTIME_SANDBOX_IMAGE")
-                                .context("RUNTIME_SANDBOX_IMAGE required for docker")?,
-                        )
-                    } else {
-                        None
-                    };
-                    Some(Harness::new(
-                        image,
-                        env::var("RUNTIME_TOOL_ROUNDS")
-                            .map_or(Ok(0), |v| v.parse())
-                            .context("invalid RUNTIME_TOOL_ROUNDS")?,
-                    )?)
-                }
-                _ => anyhow::bail!("invalid RUNTIME_HARNESS"),
-            },
-            slots: positive("RUNTIME_CONCURRENCY", 2)?.try_into()?,
-            slice: Duration::from_secs(positive("RUNTIME_SLICE_SECONDS", 300)?),
-            timeout: Duration::from_secs(positive("RUNTIME_TIMEOUT_SECONDS", 180)?),
+            effort,
+            key,
+            harness,
+            slots,
+            slice,
+            timeout,
         }))
     }
 
@@ -347,18 +368,177 @@ impl Settings {
         Ok((step, Some(serde_json::to_vec(&session)?)))
     }
 
+    async fn collect_shared_files(db: &Database, job: &Job) -> Result<Vec<SharedFile>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut files = Vec::new();
+        let mut total = 0usize;
+        for tail in job.prompt.split("company-file:").skip(1) {
+            let Some(raw_id) = tail
+                .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+                .next()
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(raw_id.to_owned()) {
+                continue;
+            }
+            let Ok(id) = raw_id.parse() else {
+                continue;
+            };
+            if let Ok(file) = db.files(job.employment, Some(id)).await {
+                if file["audience"] != "private" {
+                    let Some(text) = file["content"].as_str() else {
+                        continue;
+                    };
+                    if total + text.len() > 262_144 {
+                        continue;
+                    }
+                    total += text.len();
+                    files.push(SharedFile {
+                        name: file["name"].as_str().unwrap_or(raw_id).to_owned(),
+                        content: text.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    async fn dsh_turn(
+        &self,
+        db: &Database,
+        job: &Job,
+        dsh: &DshHarness,
+    ) -> Result<(Step, Option<Vec<u8>>)> {
+        let mut session = match db.tool_session(job).await? {
+            Some(bytes) if dsh::session_is_dsh(&bytes) => serde_json::from_slice(&bytes)?,
+            Some(bytes) => {
+                let mut s = DshSession::default();
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Ok(files) = serde_json::from_value(val["files"].clone()) {
+                        s.files = files;
+                    }
+                }
+                s
+            }
+            None => DshSession::default(),
+        };
+        let input = ContextBuilder::model_input(job).context("missing execution model input")?;
+        let shared = Self::collect_shared_files(db, job).await?;
+        db.check_execution(job).await?;
+        let followup = (session.dsh_session_id.is_some() && !job.progress.trim().is_empty())
+            .then_some(job.progress.as_str());
+        let job_id = job.id;
+        let base_steps = job.steps;
+        let job_id_str = job.id.to_string();
+        let output = dsh
+            .run(
+                &mut session,
+                DshRunRequest {
+                    job_id: &job_id_str,
+                    system_prompt: input.system,
+                    user_prompt: &input.user,
+                    followup_prompt: followup,
+                    shared_files: &shared,
+                },
+                |event| match event {
+                    DshEvent::ToolCall { step, tool } => {
+                        let clean: String = tool
+                            .chars()
+                            .take(64)
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        if !clean.is_empty() {
+                            tracing::debug!(
+                                target: "company_lab",
+                                "tool-call {} {} {}",
+                                job_id,
+                                base_steps + step as i64,
+                                clean
+                            );
+                        }
+                    }
+                    DshEvent::StepUsage(u) => {
+                        let stats = json!({
+                            "model_ms": u.elapsed_ms,
+                            "input_tokens": u.input_tokens,
+                            "output_tokens": u.output_tokens,
+                            "reasoning_tokens": u.reasoning_tokens,
+                            "non_reasoning_tokens": u.reasoning_tokens.and_then(|r| u.output_tokens.checked_sub(r)),
+                            "cache_read_tokens": u.cache_read_tokens,
+                        });
+                        tracing::debug!(
+                            target: "company_lab",
+                            "model-usage {} {} {}",
+                            job_id,
+                            base_steps + u.step as i64,
+                            stats
+                        );
+                    }
+                },
+            )
+            .await?;
+        db.check_execution(job).await?;
+        let mut step = Step {
+            outcome: Outcome::Failed,
+            progress: job.progress.clone(),
+            input_tokens: output.input_tokens,
+            output_tokens: output.output_tokens,
+        };
+        if output.completed && !output.text.trim().is_empty() {
+            step.outcome = Outcome::Done;
+            step.progress = if delivery_keys(job).is_some() {
+                dsh::unwrap_json_response(&output.text).unwrap_or(output.text)
+            } else {
+                output.text
+            };
+            finish_delivery(job, &mut step, &session.files);
+        }
+        Ok((step, Some(serde_json::to_vec(&session)?)))
+    }
+
+    fn dispatch_timeout(&self, job: &Job) -> Duration {
+        if ContextBuilder::model_input(job).is_some() {
+            if let Some(ExecutionHarness::Dsh(dsh)) = &self.harness {
+                return dsh.config().total_timeout;
+            }
+        }
+        self.timeout
+    }
+
     async fn dispatch(&self, db: &Database, job: &Job) -> Result<(Step, Option<Vec<u8>>)> {
         if let Some(harness) = self
             .harness
             .as_ref()
             .filter(|_| ContextBuilder::model_input(job).is_some())
         {
-            let turn = self.tool_turn(db, job, harness);
-            tokio::pin!(turn);
-            loop {
-                tokio::select! {
-                    result=&mut turn=>return result,
-                    _=tokio::time::sleep(Duration::from_secs(1))=>db.check_execution(job).await?,
+            match harness {
+                ExecutionHarness::Builtin(builtin) => {
+                    let turn = self.tool_turn(db, job, builtin);
+                    tokio::pin!(turn);
+                    loop {
+                        tokio::select! {
+                            result=&mut turn=>return result,
+                            _=tokio::time::sleep(Duration::from_secs(1))=>db.check_execution(job).await?,
+                        }
+                    }
+                }
+                ExecutionHarness::Dsh(dsh) => {
+                    let turn = self.dsh_turn(db, job, dsh);
+                    tokio::pin!(turn);
+                    loop {
+                        tokio::select! {
+                            result=&mut turn=>return result,
+                            _=tokio::time::sleep(Duration::from_secs(1))=>db.check_execution(job).await?,
+                        }
+                    }
                 }
             }
         }
@@ -552,7 +732,7 @@ fn parse_step(raw: &Value, job: &Job) -> Step {
 async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<()> {
     let start = Instant::now();
     while let Some(job) = db.next_job(agent).await? {
-        let result = timeout(config.timeout, config.dispatch(db, &job)).await;
+        let result = timeout(config.dispatch_timeout(&job), config.dispatch(db, &job)).await;
         let (step, session) = match result {
             Ok(Ok(step)) => step,
             error => {
@@ -931,7 +1111,7 @@ mod context_tests {
             key: None,
             effort: Some("high".into()),
             thinking: Some(true),
-            harness: Some(Harness::new(None, 1).unwrap()),
+            harness: Some(ExecutionHarness::Builtin(Harness::new(None, 1).unwrap())),
             slots: 1,
             slice: Duration::from_secs(5),
             timeout: Duration::from_secs(5),
@@ -1169,7 +1349,7 @@ mod context_tests {
             key: None,
             effort: None,
             thinking: None,
-            harness: Some(Harness::new(None, 8).unwrap()),
+            harness: Some(ExecutionHarness::Builtin(Harness::new(None, 8).unwrap())),
             slots: 2,
             slice: Duration::from_secs(5),
             timeout: Duration::from_secs(5),

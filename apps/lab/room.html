@@ -11,7 +11,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 @media(max-width:850px){.grid{grid-template-columns:1fr;gap:16px}.intro{align-items:flex-start;gap:15px;flex-direction:column}.bar{height:62px}.brand small,.model,.actions small{display:none}.card{padding:17px}.compose textarea{min-height:200px}h1{font-size:24px}main{padding-top:21px}nav{gap:7px}nav b{width:13px}.actions{gap:8px}button,select{padding:8px 11px}.row{gap:6px;flex-wrap:wrap}.brand{font-size:16px}.brand svg{width:28px}}
 #usage{margin-top:12px;font-size:13px}#usage summary{cursor:pointer;color:var(--green)}#calls{max-height:380px;overflow:auto;overflow-wrap:anywhere}#calls article{padding:10px 0;border-top:1px solid var(--line)}#calls small{display:block}
 </style>
-<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>结束实验</button></div></div></header>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span id="modelBadge" class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>结束实验</button></div></div></header>
 <main class="wrap">
 <div class="intro between"><div><h1 id="heading">主持启动会</h1><p id="subtitle">先和负责人讨论需求，由你决定何时开始执行。</p></div><nav><span id="n1" class="active"><i>1</i>启动会</span><b></b><span id="n2"><i>2</i>自主执行</span><b></b><span id="n3"><i>3</i>交付验收</span></nav></div>
 <div id="error" hidden></div>
@@ -30,7 +30,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 </section>
 <aside>
 <div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">确认最终需求，交给项目负责人自主派单。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
-<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"></div></div>
+<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
 <div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>输入 Token</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div>
 <div class="stats"><div><small>其中推理 Token</small><strong id="reason">—</strong></div><div><small>非推理输出 Token</small><strong id="other">—</strong></div></div>
 <details id="usage"><summary id="coverage">逐次请求明细</summary><small>* 仅统计已上报的请求。非推理输出含工具参数。请求耗时含生成和网络时间。</small><div id="calls"></div></details></div>
@@ -47,7 +47,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <dialog id="viewer"><div class="between panelTitle"><h2>交付快照</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div><div id="files"></div></dialog>
 <script>
 const $=id=>document.getElementById(id), show=(id,b)=>$(id).hidden=!b, txt=(id,t)=>$(id).textContent=t;
-let state={phase:'idle'},busy=false,polling=false;
+let state={phase:'idle'},busy=false,polling=false,harnessSynced=false;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const names={kickoff:'部门启动会',meeting:'启动会发言',plan:'规划分工',execute:'执行任务',review:'验收',unblock:'处理阻塞',integrate:'整合',reflect:'总结',proposed:'待接单',working:'执行中',submitted:'待验收',blocked:'已阻塞',completed:'已通过',queued:'等待前序发言',ready:'待调度或处理中',done:'已完成',failed:'失败',waiting:'等待中',propose:'派发任务',accept:'接单',approve:'通过验收',return:'退回整改',block:'报告阻塞',resolve:'解除阻塞',submit:'提交成果',kickoff_minutes:'会议纪要',staffed:'人员到岗',resume:'恢复任务',bind_input:'绑定输入'};
 const title=k=>names[k]||k, name=id=>esc(state.people?.[id]?.name||'主持人');
@@ -106,6 +106,9 @@ function draw(){
  const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current);
  const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id);
  const done=root?.state==='completed',review=root?.state==='submitted';
+ if(state.harness&&!harnessSynced){$('harness').value=state.harness;harnessSynced=true}
+ if(state.dsh_available===false){const opt=$('harness').querySelector('option[value="dsh"]');if(opt){opt.disabled=true;opt.textContent='DeepSeek Harness（未检测到本地 DSH Desktop）'}}
+ txt('modelBadge','DeepSeek V4.1 Flash · 高思考 · '+(($('harness').value||state.harness)==='dsh'?'DSH Desktop':'Rust files'));
  txt('heading',running?(done?'交付完成':review?'验收交付':'观察执行'):'主持启动会');
  txt('subtitle',running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
  txt('live',idle?'未启动':done?'已完成':review?'待你验收':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
@@ -147,7 +150,7 @@ function draw(){
    events.push([j.updated_at,name(j.employment_id)+' · '+esc(title(j.purpose))+' · '+esc(!j.current&&j.state=='ready'?'已失效':title(j.state)),j.steps+' 轮 · '+(j.input_tokens+j.output_tokens).toLocaleString()+' Token'+breakdown,progress]);
  }
  for(const m of state.meetings)events.push([m.start,'会议排期',m.topic+' · '+stamp(m.start)+' – '+stamp(m.end),'']);
- const tools={view_image:'查看预览',read_file:'读取文件',write_file:'写入文件',edit_file:'编辑文件',search_files:'搜索文件',read_shared_file:'读取共享文件',list_files:'列出文件'};
+ const tools={view_image:'查看预览',read_image:'查看图片',read_file:'读取文件',read:'读取文件',write_file:'写入文件',write:'写入文件',edit_file:'编辑文件',edit:'编辑文件',search_files:'搜索文件',grep:'搜索内容',glob:'查找文件',read_shared_file:'读取共享文件',list_files:'列出文件',pwsh:'执行 PowerShell',bash:'执行命令'};
  for(const t of state.tools||[]){
   const job=byId[t.job];if(job)events.push([t.time,name(job.employment_id)+' · '+esc(tools[t.tool]||t.tool),'第 '+t.step+' 轮 · '+t.tool,'']);
  }
@@ -157,8 +160,9 @@ function draw(){
  txt('updated','更新于 '+stamp(Date.now()))
 }
 $('departments').oninput=people;
+$('harness').onchange=draw;
 $('sample').onclick=async()=>{try{const d=await api('sample');$('text').value=d.text;$('goal').value='制作 SVG 插画并交付答案说明';$('outputs').value='result.svg，答案说明'}catch(e){error(e)}};
-$('send').onclick=()=>act('speak',{text:$('text').value,departments:$('departments').value,speaker:$('speaker').value});
+$('send').onclick=()=>act('speak',{text:$('text').value,departments:$('departments').value,speaker:$('speaker').value,harness:$('harness').value});
 $('release').onclick=()=>{if(!$('req').value)$('req').value=state.requirement;if(!$('goal').value)$('goal').value='完成启动会确认的项目';$('form').showModal()};
 $('confirm').onclick=()=>act('release',{goal:$('goal').value,requirement:$('req').value,outputs:$('outputs').value,criteria:$('criteria').value});
 $('stop').onclick=()=>{if(confirm('结束当前实验？运行中的任务将停止，保留活动记录和已提交的快照，临时数据库会关闭并清理。'))act('stop')};
