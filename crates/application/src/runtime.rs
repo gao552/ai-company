@@ -35,6 +35,34 @@ pub enum Target {
 }
 
 impl Delegation {
+    // Assignment of a whole job delegates authority, not authorship of the brief.
+    pub fn inherit_whole(value: &mut serde_json::Value, context: &serde_json::Value) {
+        if !context["delivery_keys"].is_array() {
+            return;
+        }
+        let Some([package]) = value
+            .get_mut("packages")
+            .and_then(|v| v.as_array_mut())
+            .map(Vec::as_mut_slice)
+        else {
+            return;
+        };
+        if !package.is_object() {
+            return;
+        }
+        let b = &context["brief"];
+        let refs: Vec<_> = b["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| &f["key"])
+            .collect();
+        package["objective"] = context["objective"].clone();
+        package["criteria"] = context["criteria"].clone();
+        package["brief"] =
+            serde_json::json!({"refs":refs,"outputs":b["outputs"],"checks":b["checks"]});
+    }
+
     pub fn validate(
         value: serde_json::Value,
         manager: EmploymentId,
@@ -110,6 +138,7 @@ pub enum Work<'a> {
     Plan(TaskId),
     Execute(TaskId),
     Review(TaskId),
+    Unblock(TaskId),
     Integrate(TaskId),
     Reflect(TaskId),
 }
@@ -121,6 +150,7 @@ impl Work<'_> {
             Self::Kickoff(id) => ("kickoff", Some(id)),
             Self::Plan(id) => ("plan", Some(id)),
             Self::Execute(id) => ("execute", Some(id)),
+            Self::Unblock(id) => ("unblock", Some(id)),
             Self::Review(id) => ("review", Some(id)),
             Self::Reflect(id) => ("reflect", Some(id)),
             Self::Integrate(id) => ("integrate", Some(id)),

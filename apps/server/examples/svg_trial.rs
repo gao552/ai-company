@@ -109,11 +109,12 @@ async fn main() -> Result<()> {
     let original = include_str!("../../../dsh-poc/problem.txt").trim();
     let (scene, tail) = original.split_once('“').expect("math opening quote");
     let (math, tail) = tail.split_once('”').expect("math closing quote");
-    let (_, file) = tail.split_once("请把").expect("file requirement");
+    let (result, file) = tail.split_once("请把").expect("file requirement");
     let (file, explain) = file.split_once("。").expect("answer requirement");
     let fragments = [
         ("scene", scene.trim()),
         ("math", math),
+        ("result", result.trim()),
         ("file", file),
         ("explain", explain),
     ]
@@ -155,7 +156,7 @@ async fn main() -> Result<()> {
             },
             brief(
                 Some(source),
-                &["scene", "math", "file", "explain"],
+                &["scene", "math", "result", "file", "explain"],
                 "result.svg 和答案说明",
             ),
         )
@@ -192,13 +193,13 @@ async fn main() -> Result<()> {
         (
             "独立求解并说明理由",
             "最少数量及其证明",
-            ["math", "explain"],
+            &["math", "explain"][..],
             "answer",
         ),
         (
             "创作精细 SVG 插画",
             "画面符合原始描述，鹈鹕气泡预留整数位置，供总办填入",
-            ["scene", "file"],
+            &["scene", "result", "file"][..],
             "result.svg",
         ),
     ];
@@ -287,7 +288,7 @@ async fn main() -> Result<()> {
                         criteria: format!("{criteria}。{format}"),
                         dependencies: vec![],
                     },
-                    brief(None, &refs, output),
+                    brief(None, refs, output),
                 )
                 .await?;
             TaskService::new(d, Employee(worker))

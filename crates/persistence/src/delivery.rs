@@ -24,6 +24,14 @@ pub(super) async fn validate_submission(
     id: Uuid,
     outputs: &Outputs,
 ) -> Result<()> {
+    let forbidden:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1 AND t.autonomous
+        AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id=t.id)
+        AND (EXISTS(SELECT 1 FROM departments d WHERE d.leader_employment_id=t.assignee AND d.status='active')
+         OR EXISTS(SELECT 1 FROM employments e WHERE e.manager_employment_id=t.assignee AND e.status='active')))")
+        .bind(id).fetch_one(&mut **tx).await.map_err(db_error)?;
+    if forbidden {
+        return Err(TaskError::Forbidden);
+    }
     let brief = load_brief(tx, id).await?;
     for (key, v) in outputs {
         if !brief.as_ref().is_some_and(|b| b.outputs.contains(key))
@@ -32,12 +40,13 @@ pub(super) async fn validate_submission(
             return Err(TaskError::Invalid);
         }
     }
-    let needed: Vec<(String, String)> =
-        sqlx::query_as("SELECT output_name,kind FROM task_bindings WHERE source=$1")
-            .bind(id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(db_error)?;
+    let needed: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name,kind FROM delivery_contracts WHERE task_id=$1 AND direction='output' ",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_error)?;
     for (name, kind) in needed {
         if !outputs.get(&name).is_some_and(|v| matches_kind(v, &kind)) {
             return Err(TaskError::Invalid);

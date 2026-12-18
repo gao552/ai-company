@@ -124,6 +124,26 @@ impl MeetingStore for Database {
 impl Database {
     pub(super) async fn schedule_meetings(&self) -> StoreResult<()> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
+        // A previously staffed team may have requested extra help after its first kickoff.
+        let staffed=sqlx::query("SELECT t.id,t.assignee FROM tasks t JOIN staffed_plans p ON p.id=t.id AND p.version=t.version
+            ORDER BY t.id FOR UPDATE OF t SKIP LOCKED").fetch_all(&mut *tx).await.map_err(db_error)?;
+        for row in staffed {
+            let id: Uuid = row.get("id");
+            sqlx::query("UPDATE tasks SET pending_kickoff=CASE WHEN EXISTS(
+                SELECT 1 FROM departments WHERE leader_employment_id=tasks.assignee AND status='active')
+                THEN 'department' ELSE 'team' END,version=version+1 WHERE id=$1")
+                .bind(id).execute(&mut *tx).await.map_err(db_error)?;
+            crate::task::record(
+                &mut tx,
+                ai_company_domain::task::Participant::Employee(EmploymentId::from_uuid(
+                    row.get("assignee"),
+                )),
+                ai_company_domain::identity::TaskId::from_uuid(id),
+                "staffed",
+                "",
+            )
+            .await?;
+        }
         // A changed assignment must not keep its future reservation.
         sqlx::query(
             "UPDATE meetings m SET cancelled=true WHERE task_id IS NOT NULL AND NOT cancelled
@@ -136,6 +156,8 @@ impl Database {
             ARRAY(SELECT id FROM employments WHERE status='active' AND (id=t.assignee OR manager_employment_id=t.assignee)) AS people
             FROM tasks t JOIN employments h ON t.assignee=h.id AND h.status='active'
             WHERE t.autonomous AND t.state='working' AND t.pending_kickoff IS NOT NULL
+            AND EXISTS (SELECT 1 FROM employments r WHERE r.manager_employment_id=t.assignee AND r.status='active')
+            AND NOT EXISTS (SELECT 1 FROM hiring_requests h WHERE h.related_task_id=t.id AND h.status='pending')
             AND NOT EXISTS (SELECT 1 FROM current_kickoffs k WHERE k.task_id=t.id AND k.ends_at>now())
             ORDER BY t.id FOR UPDATE OF t SKIP LOCKED")
             .fetch_all(&mut *tx).await.map_err(db_error)?;

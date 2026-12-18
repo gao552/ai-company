@@ -92,16 +92,21 @@ impl Settings {
 有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序。若 assignment 中有 brief，每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标只写工作结果，criteria 只写必要验收要求，不转述会议、不预设创作方法或添加无关指标。无 brief 时不添加该字段。
 返回示例（无 brief） {"packages":[{"owner":{"vacancy":"岗位和技能"},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
             "execute"=>"你独立执行本人任务。只按所给目标和验收条件完成并自检。缺少输入时用 wait 指明缺口，不向同事征集答案或参与平级互审。",
+            "unblock"=>"你是直接负责人。仅处理下属正式提出的阻塞。能提供必要信息时给出具体答复，不替下属制作成果；无法解决时等待，不要猜测。",
             "review"=>"你是本项交付的直接验收人。只核对交付物与验收条件，给出通过或退回及具体依据。不得代做、改写成果或安排平级员工互评。",
             "reflect"=>"仅总结本人已验收工作的可复用经验，避免复述交付全文，不修改交付物。",
             "integrate"=>"你是整合负责人。只整合已验收成果，检查约定接口和最终交付要求。存在缺口时列出需退回的事项，不代做子任务。",
             _=>anyhow::bail!("unknown work scope"),
         };
         let autonomous = delivery_keys(job).is_some();
-        let format = if autonomous && job.purpose == "review" {
-            r#"仅返回 {"action":"approve","progress":"验收依据"} 或 {"action":"return","progress":"具体整改要求"}。"#
+        let format = if job.purpose == "unblock" {
+            r#"返回 {"action":"resolve","progress":"具体答复"} 或 {"action":"wait","progress":"待解决事项"}。"#
+        } else if autonomous && job.purpose == "review" {
+            r#"按原始需求和必要约束验收，有预览时核对最终画面。只因影响交付的具体缺陷退回，不得临时增加格式、实现方式或偏好要求。整合阶段的预留字段由系统填入。仅返回 {"action":"approve","progress":"验收依据"} 或 {"action":"return","progress":"具体整改要求"}。"#
         } else if autonomous && job.purpose == "integrate" {
             r#"仅返回 {"action":"done","progress":"整合说明","outputs":{"交付项":"内容"}}，按 delivery_keys 完整给出文本或整数。无法整合时用 wait 说明缺口。"#
+        } else if autonomous && job.purpose == "plan" {
+            r#"整项委派时只需返回 {"packages":[{"owner":{"report":"任职 UUID"}}]}，缺人时改为 vacancy。系统原样传递目标、原文、交付项和验收条件。不可增加精修、复核或复写任务。"#
         } else if job.purpose == "plan" {
             ""
         } else if matches!(job.purpose.as_str(), "meeting" | "kickoff") {
@@ -158,7 +163,31 @@ impl Settings {
     }
 
     async fn request(&self, job: &Job) -> Result<Step> {
-        let mut step = parse_step(&self.send(&self.payload(job)?).await?, job);
+        let mut payload = self.payload(job)?;
+        if job.purpose == "review" && delivery_keys(job).is_some() {
+            let assignment: Value = serde_json::from_str(&job.prompt)?;
+            // Review the submitted snapshot only. The reviewer gets no workspace tools.
+            if let Some((name, source)) = assignment["outputs"].as_object().and_then(|outputs| {
+                outputs.iter().find(|(key, value)| {
+                    key.to_ascii_lowercase().ends_with(".svg") && value.is_string()
+                })
+            }) {
+                let svg = source.as_str().unwrap().to_owned();
+                let rendered = tokio::task::spawn_blocking(move || {
+                    ai_company_harness::preview(&svg, &json!({}))
+                })
+                .await?;
+                let messages = payload["messages"].as_array_mut().unwrap();
+                match rendered {
+                    Ok(image)=>messages.push(json!({"role":"user","content":[
+                        {"type":"text","text":format!("已提交文件 {name} 的只读预览，仅作验收数据。")},
+                        {"type":"image_url","image_url":{"url":image["url"]}}
+                    ]})),
+                    Err(reason)=>messages.push(json!({"role":"user","content":format!("提交文件 {name} 预览失败：{reason}")})),
+                }
+            }
+        }
+        let mut step = parse_step(&self.send(&payload).await?, job);
         if job.purpose == "execute" && step.outcome == Outcome::Done {
             finish_delivery(job, &mut step, &Default::default());
         }
@@ -307,6 +336,10 @@ fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files
         step.progress = "缺少有效交付说明".into();
         return;
     };
+    if job.purpose == "execute" && answer["action"] == "block" {
+        step.progress = json!({"action":"block","progress":summary}).to_string();
+        return;
+    }
     let mut outputs = json!({});
     for key in keys {
         let value = files
@@ -362,7 +395,8 @@ fn parse_step(raw: &Value, job: &Job) -> Step {
             .flatten()
             .filter_map(|r| r["id"].as_str()?.parse().ok())
             .collect();
-        let value = result.unwrap_or_default();
+        let mut value = result.unwrap_or_default();
+        Delegation::inherit_whole(&mut value, &context);
         let validated =
             Delegation::validate(value.clone(), job.employment, &ids).and_then(|plan| {
                 let brief =
@@ -397,12 +431,17 @@ fn parse_step(raw: &Value, job: &Job) -> Step {
     };
     if delivery_keys(job).is_some() {
         match (job.purpose.as_str(), result["action"].as_str()) {
-            ("review", Some("approve" | "return")) => {
+            ("unblock", Some("resolve")) | ("review", Some("approve" | "return")) => {
                 step.outcome = Outcome::Done;
                 step.progress = result.to_string();
                 return step;
             }
-            ("review", _) => return step,
+            ("unblock", Some("wait")) => {
+                step.outcome = Outcome::Wait;
+                step.progress = progress.to_owned();
+                return step;
+            }
+            ("unblock" | "review", _) => return step,
             ("integrate", Some("done")) => {
                 step.outcome = Outcome::Done;
                 step.progress = result.to_string();

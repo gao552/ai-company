@@ -124,7 +124,7 @@ pub(super) async fn record(
     id: TaskId,
     action: &str,
     note: &str,
-) -> Result<()> {
+) -> StoreResult<()> {
     let (human, employee) = ids(actor);
     sqlx::query(
         "INSERT INTO task_events(task_id,version,actor_human,actor_employment,action,note,snapshot)

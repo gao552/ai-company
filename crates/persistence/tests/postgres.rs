@@ -8,10 +8,10 @@ mod calendar;
 mod document;
 #[path = "postgres/employees.rs"]
 mod employees;
-#[path = "postgres/memory.rs"]
-mod memory;
 #[path = "postgres/meeting.rs"]
 mod meeting;
+#[path = "postgres/memory.rs"]
+mod memory;
 #[path = "postgres/message.rs"]
 mod message;
 #[path = "postgres/organization.rs"]
@@ -83,7 +83,7 @@ async fn migration_is_repeatable_and_enforces_constraints() {
             .fetch_one(pool)
             .await
             .unwrap();
-        assert_eq!(count, 17);
+        assert_eq!(count, 18);
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_tables
             WHERE schemaname=current_schema() AND tablename <> '_sqlx_migrations'",

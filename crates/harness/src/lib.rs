@@ -5,6 +5,8 @@ mod sandbox;
 mod tools;
 mod vision;
 
+pub use vision::preview;
+
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

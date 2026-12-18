@@ -436,3 +436,245 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn staffing_and_delivery_events() {
+    use ai_company_application::{
+        context::{Requirement, Source, TaskBrief},
+        delivery::{Binding, DeliveryStore},
+        employee::{HiringRequestStatus, HiringRequestStore},
+        message::MessageService,
+        task::{Proposal, TaskService, TaskStore},
+    };
+    use ai_company_domain::{
+        task::{Action, Participant::*},
+        HumanId,
+    };
+    use serde_json::json;
+    async fn check(db: &Database) {
+        let (org, root, ceo) = setup(db).await;
+        let dept = org
+            .create_department(root.department_id, "设计", "")
+            .await
+            .unwrap();
+        let (lead, manager) = org
+            .hire(
+                profile("负责人"),
+                Assignment {
+                    department_id: dept.id,
+                    manager_id: Some(ceo),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let manager = manager.snapshot().id;
+        org.set_department_leader(dept.id, 1, Some(manager))
+            .await
+            .unwrap();
+        let (_, math) = org
+            .hire(
+                profile("算法"),
+                Assignment {
+                    manager_id: Some(ceo),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let math = math.snapshot().id;
+        let human = HumanId::from_uuid(
+            sqlx::query_scalar("SELECT owner_id FROM companies")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+        );
+        let source = Source::initial();
+        let doc:Requirement=serde_json::from_value(json!({"content":"画一张图，喊出“数学私有题面”的结果数值",
+            "fragments":[{"key":"scene","text":"画一张图，喊出"},{"key":"math","text":"数学私有题面"},{"key":"result","text":"的结果数值"}]})).unwrap();
+        db.publish_requirement(Human(human), source.clone(), doc)
+            .await
+            .unwrap();
+        let owner = TaskService::new(db, Human(human));
+        let propose = |candidate, objective: &str| Proposal {
+            parent: None,
+            candidate,
+            objective: objective.into(),
+            criteria: "按原文交付".into(),
+            dependencies: vec![],
+        };
+        let brief = |refs: Vec<&str>, output: &str| {
+            Some(TaskBrief {
+                source: Some(source.clone()),
+                refs: refs.into_iter().map(str::to_owned).collect(),
+                outputs: vec![output.into()],
+                checks: vec![],
+            })
+        };
+        let upstream = owner
+            .propose_brief(None, propose(math, "计算"), brief(vec!["math"], "answer"))
+            .await
+            .unwrap()
+            .id;
+        let art = owner
+            .propose_delivery(
+                None,
+                propose(manager, "原创插画"),
+                brief(vec!["scene", "result"], "work.svg"),
+                true,
+            )
+            .await
+            .unwrap()
+            .id;
+        db.bind_input(
+            Human(human),
+            art,
+            Binding {
+                expected: 1,
+                source: upstream.into_uuid(),
+                output: "answer".into(),
+                input: "number".into(),
+                kind: "integer".into(),
+                required_at: "integrate".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let tick = || async { db.advance_deliveries().await.unwrap() };
+        let done = |progress: serde_json::Value| Step {
+            outcome: Outcome::Done,
+            progress: progress.to_string(),
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        tick().await;
+        tick().await;
+        let plan = db.next_job(lead.id).await.unwrap().unwrap();
+        assert_eq!(plan.purpose, "plan");
+        assert!(!plan.prompt.contains("数学私有题面"));
+        assert!(db.enqueue(manager, Work::Execute(art)).await.is_err());
+        db.checkpoint(
+            &plan,
+            &done(json!({"packages":[{"owner":{"vacancy":"设计师"}}]})),
+        )
+        .await
+        .unwrap();
+        let request = sqlx::query_scalar("SELECT id FROM hiring_requests WHERE related_task_id=$1")
+            .bind(art.into_uuid())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let (worker, hire) = org
+            .hire(
+                profile("专员"),
+                Assignment {
+                    department_id: dept.id,
+                    manager_id: Some(manager),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let emp = hire.snapshot().id;
+        tick().await;
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        db.resolve_hiring_request(human, request, 1, HiringRequestStatus::Fulfilled)
+            .await
+            .unwrap();
+        tick().await;
+        assert_eq!(db.ready_agents().await.unwrap().len(), 2);
+        for agent in [lead.id, worker.id] {
+            let job = db.next_job(agent).await.unwrap().unwrap();
+            assert_eq!(job.purpose, "kickoff");
+            db.checkpoint(&job, &done(json!("接口确认"))).await.unwrap();
+        }
+        tick().await;
+        tick().await;
+        let plan = db.next_job(lead.id).await.unwrap().unwrap();
+        assert!(plan.prompt.contains(&emp.to_string()));
+        db.checkpoint(&plan,&done(json!({"packages":[{"owner":{"report":emp.into_uuid()},"objective":"禁止改构图","criteria":"固定图元数量"}]}))).await.unwrap();
+        tick().await;
+        tick().await;
+        let job = db.next_job(worker.id).await.unwrap().unwrap();
+        assert!(job.prompt.contains("的结果数值") && job.prompt.contains("{{number}}"));
+        assert!(
+            !job.prompt.contains("禁止改构图")
+                && !job.prompt.contains("固定图元")
+                && !job.prompt.contains("数学私有题面")
+        );
+        MessageService::new(db, manager)
+            .send(emp, uuid::Uuid::new_v4(), "普通消息")
+            .await
+            .unwrap();
+        tick().await;
+        assert_eq!(db.next_job(worker.id).await.unwrap().unwrap().id, job.id);
+        db.checkpoint(
+            &job,
+            &done(json!({"action":"block","progress":"缺少必要信息"})),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        tick().await;
+        let blocked = db.next_job(lead.id).await.unwrap().unwrap();
+        assert_eq!(blocked.purpose, "unblock");
+        assert!(blocked.prompt.contains("缺少必要信息"));
+        db.checkpoint(
+            &blocked,
+            &done(json!({"action":"resolve","progress":"已确认条件"})),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        tick().await;
+        let job = db.next_job(worker.id).await.unwrap().unwrap();
+        assert!(job.prompt.contains("已确认条件"));
+        let draft = "<svg><text>{{number}}!</text></svg>";
+        db.checkpoint(
+            &job,
+            &done(json!({"progress":"已完成","outputs":{"work.svg":draft}})),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        tick().await;
+        let review = db.next_job(lead.id).await.unwrap().unwrap();
+        assert_eq!(review.purpose, "review");
+        db.checkpoint(
+            &review,
+            &done(json!({"action":"approve","progress":"通过"})),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        tick().await;
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        assert!(db.submission(Human(human), art, None).await.is_err());
+        let solver = TaskService::new(db, Employee(math));
+        solver.change(upstream, 1, Action::Accept).await.unwrap();
+        solver
+            .submit(
+                upstream,
+                2,
+                "证明".into(),
+                [("answer".into(), json!(37))].into(),
+            )
+            .await
+            .unwrap();
+        owner.change(upstream, 3, Action::Approve).await.unwrap();
+        tick().await;
+        tick().await;
+        let final_copy = db.submission(Human(human), art, None).await.unwrap();
+        assert_eq!(
+            final_copy["outputs"]["work.svg"],
+            "<svg><text>37!</text></svg>"
+        );
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        let child = TaskService::new(db, Employee(emp)).tasks().await.unwrap()[0].id;
+        assert_eq!(
+            db.submission(Employee(emp), child, None).await.unwrap()["outputs"]["work.svg"],
+            draft
+        );
+    }
+    with_db(check).await;
+}

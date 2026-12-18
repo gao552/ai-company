@@ -44,7 +44,9 @@ async fn delegate(
     .fetch_all(&mut **tx)
     .await
     .map_err(db_error)?;
-    let value = serde_json::from_str(&step.progress).unwrap_or_default();
+    let mut value = serde_json::from_str(&step.progress).unwrap_or_default();
+    let context = serde_json::from_str(&job.prompt).unwrap_or_default();
+    Delegation::inherit_whole(&mut value, &context);
     let Ok(plan) = Delegation::validate(value, job.employment, &reports) else {
         return Ok("failed");
     };
@@ -193,7 +195,37 @@ impl RuntimeStore for Database {
                     ContextBuilder::assignment(work, &objective, &criteria, brief.as_ref());
                 if autonomous {
                     data["delivery_keys"] = serde_json::json!(brief.as_ref().unwrap().outputs);
+                    let contracts:Vec<(String,String,String,String)>=sqlx::query_as(
+                        "SELECT direction,name,kind,phase FROM delivery_contracts WHERE task_id=$1 ORDER BY direction,name")
+                        .bind(id).fetch_all(&mut *tx).await.map_err(db_error)?;
+                    let mut interface = Vec::new();
+                    for (direction, name, kind, phase) in contracts {
+                        if direction == "output" {
+                            interface.push(format!(
+                                "交付字段 {name} 的 JSON 类型为 {kind}，说明写入 progress。"
+                            ));
+                        } else if phase == "integrate" && kind == "integer" {
+                            interface.push(format!("整数 {name} 在整合时提供。原文中引用该结果的位置只预留 {{{{{name}}}}}，无需猜值或等待。"));
+                        } else {
+                            interface.push(format!(
+                                "输入字段 {name} 的类型为 {kind}，在 {phase} 阶段提供。"
+                            ));
+                        }
+                    }
+                    if !interface.is_empty() {
+                        if let Some(serde_json::Value::String(text)) = data.get_mut("work_prompt") {
+                            text.push_str(&format!("\n\n交付接口：{}", interface.join(" ")));
+                        } else {
+                            data["interface"] = serde_json::json!(interface);
+                        }
+                    }
                     if matches!(work, Work::Execute(_) | Work::Integrate(_)) {
+                        if let Some(answer)=sqlx::query_scalar::<_,String>("SELECT note FROM task_events WHERE task_id=$1 AND version=$2 AND action='resolve'")
+                            .bind(id).bind(version).fetch_optional(&mut *tx).await.map_err(db_error)? {
+                            if let Some(serde_json::Value::String(text))=data.get_mut("work_prompt") {
+                                text.push_str(&format!("\n\n负责人对阻塞的答复：{answer}"));
+                            } else {data["resolution"]=answer.into();}
+                        }
                         let previous: Option<serde_json::Value> = sqlx::query_scalar(
                             "SELECT jsonb_build_object('reason',e.note,'outputs',s.outputs)
                              FROM task_events e JOIN latest_submission s ON s.task_id=e.task_id
@@ -216,6 +248,10 @@ impl RuntimeStore for Database {
                     }
                 }
                 match work {
+                    Work::Unblock(_) => {
+                        data["blocker"]=sqlx::query_scalar::<_,String>("SELECT note FROM task_events WHERE task_id=$1 AND action='block' ORDER BY version DESC LIMIT 1")
+                            .bind(id).fetch_one(&mut *tx).await.map_err(db_error)?.into();
+                    }
                     Work::Plan(_) => {
                         if autonomous {
                             data["minutes"]=sqlx::query_scalar::<_,String>("SELECT note FROM task_events WHERE task_id=$1 AND action='kickoff_minutes' ORDER BY version DESC LIMIT 1")
@@ -277,6 +313,14 @@ impl RuntimeStore for Database {
             VALUES($1,$2,$3,$4,$5,$6) RETURNING id")
             .bind(actor.into_uuid()).bind(prompt.to_string()).bind(task.is_none()).bind(purpose)
             .bind(task.map(|id|id.into_uuid())).bind(version).fetch_one(&mut *tx).await.map_err(db_error)?;
+        if purpose == "execute" {
+            sqlx::query("UPDATE runtime_jobs j SET tool_session=old.tool_session FROM runtime_jobs old
+                WHERE j.id=$1 AND old.task_id=j.task_id AND old.employment_id=j.employment_id
+                AND old.purpose='execute' AND old.task_version=j.task_version-2
+                AND EXISTS(SELECT 1 FROM task_events e WHERE e.task_id=j.task_id AND e.version=j.task_version AND e.action IN ('resolve','resume'))
+                AND EXISTS(SELECT 1 FROM task_events e WHERE e.task_id=j.task_id AND e.version=j.task_version-1 AND e.action='block')")
+                .bind(id).execute(&mut *tx).await.map_err(db_error)?;
+        }
         sqlx::query("SELECT id FROM scoped_runtime_jobs WHERE id=$1")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -339,7 +383,7 @@ impl RuntimeStore for Database {
     async fn next_job(&self, agent: AgentId) -> StoreResult<Option<Job>> {
         let row=sqlx::query("SELECT j.*,a.name,p.title FROM scoped_runtime_jobs j JOIN employments e ON e.id=j.employment_id
             JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
-            WHERE e.agent_id=$1 AND e.status='active' AND j.state='ready' ORDER BY (j.purpose IN ('kickoff','meeting')) DESC,j.queue_position LIMIT 1")
+            WHERE e.agent_id=$1 AND e.status='active' AND j.state='ready' ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,j.queue_position LIMIT 1")
             .bind(agent.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?;
         Ok(row.map(|r| Job {
             id: r.get("id"),
@@ -414,6 +458,25 @@ impl RuntimeStore for Database {
         let state = match step.outcome {
             Outcome::Done | Outcome::Wait if job.purpose == "plan" => {
                 delegate(&mut tx, job, step).await?
+            }
+            Outcome::Done if matches!(job.purpose.as_str(), "execute" | "review") => {
+                let reply =
+                    serde_json::from_str::<serde_json::Value>(&step.progress).unwrap_or_default();
+                let repeat=match reply["action"].as_str() {
+                    Some(action @ ("return"|"block"))=>sqlx::query_scalar::<_,bool>(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_jobs j JOIN task_events e ON e.task_id=j.task_id
+                         JOIN tasks t ON t.id=j.task_id AND t.autonomous
+                         WHERE j.id=$1 AND e.action=$2 AND e.note=$3 AND e.version=j.task_version-1
+                         AND ($2='block' OR (SELECT sha256 FROM latest_submission WHERE task_id=j.task_id)=
+                            (SELECT sha256 FROM task_submissions WHERE task_id=j.task_id AND version=e.version-1)))")
+                        .bind(job.id).bind(action).bind(reply["progress"].as_str()).fetch_one(&mut *tx).await.map_err(db_error)?,
+                    _=>false
+                };
+                if repeat {
+                    "waiting"
+                } else {
+                    "done"
+                }
             }
             Outcome::Continue => "ready",
             Outcome::Wait => "waiting",

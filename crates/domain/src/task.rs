@@ -65,6 +65,7 @@ pub enum Action {
     OfferTransfer(EmploymentId),
     CancelTransfer,
     Block(String),
+    Resolve(String),
     Resume,
     Submit(String),
     Return(String),
@@ -190,6 +191,11 @@ impl Task {
                 self.state = Blocked;
                 note = reason;
                 "block"
+            }
+            Resolve(reply) if reviewer && self.state == Blocked && !reply.trim().is_empty() => {
+                self.state = Working;
+                note = reply;
+                "resolve"
             }
             Resume if owner && self.state == Blocked => {
                 self.state = Working;

@@ -1,6 +1,7 @@
 //! Reconcile persisted state after each scheduler wake, including server restarts.
 use crate::{repository::db_error, Database};
 use ai_company_application::{
+    delivery::Outputs,
     ports::{StoreError, StoreResult},
     runtime::{RuntimeStore, Work},
     task::{Result, TaskError, TaskService},
@@ -55,6 +56,56 @@ impl Database {
         Ok(())
     }
 
+    // The reviewer already accepted the complete deliverable. Preserve its bytes except
+    // for named integer slots. No additional model turn is needed to reproduce it.
+    async fn whole_submission(
+        &self,
+        id: TaskId,
+        version: i32,
+    ) -> Result<Option<(String, Outputs)>> {
+        let row = sqlx::query(
+            "SELECT c.delivery,s.outputs FROM whole_assignments w
+            JOIN tasks c ON c.id=w.id AND c.state='completed'
+            JOIN latest_submission s ON s.task_id=c.id
+            JOIN task_events event ON event.task_id=w.parent_id AND event.version=$2
+            WHERE w.parent_id=$1 AND event.action<>'return'
+            AND NOT EXISTS(SELECT 1 FROM task_bindings b WHERE b.target=$1
+                AND (b.kind<>'integer' OR (b.required_at='integrate' AND NOT EXISTS(
+                    SELECT 1 FROM jsonb_each_text(s.outputs) o
+                    WHERE strpos(o.value,'{{'||b.input_name||'}}')>0))))",
+        )
+        .bind(id.into_uuid())
+        .bind(version)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_error)?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some((
+            row.get("delivery"),
+            row.get::<sqlx::types::Json<Outputs>, _>("outputs").0,
+        )))
+    }
+
+    async fn fill_inputs(&self, id: TaskId, outputs: &mut Outputs) -> Result<()> {
+        let values: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT input_name,value::bigint FROM resolved_inputs
+            WHERE target=$1 AND required_at='integrate' AND kind='integer' AND value IS NOT NULL",
+        )
+        .bind(id.into_uuid())
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_error)?;
+        for (name, value) in values {
+            let marker = format!("{{{{{name}}}}}");
+            for output in outputs.values_mut() {
+                if let serde_json::Value::String(text) = output {
+                    *text = text.replace(&marker, &value.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn advance_delivery(
         &self,
         id: TaskId,
@@ -73,7 +124,17 @@ impl Database {
                     "plan" => Work::Plan(id),
                     "execute" => Work::Execute(id),
                     "review" => Work::Review(id),
-                    "integrate" => Work::Integrate(id),
+                    "unblock" => Work::Unblock(id),
+                    "integrate" => {
+                        if let Some((summary, mut outputs)) =
+                            self.whole_submission(id, version).await?
+                        {
+                            self.fill_inputs(id, &mut outputs).await?;
+                            svc.submit(id, version, summary, outputs).await?;
+                            return Ok(());
+                        }
+                        Work::Integrate(id)
+                    }
                     _ => unreachable!(),
                 };
                 self.enqueue(actor, work).await?;
@@ -87,15 +148,24 @@ impl Database {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or(TaskError::Invalid)?
                     .to_owned();
-                if purpose == "review" {
+                if purpose == "unblock" && data["action"] == "resolve" {
+                    Action::Resolve(summary)
+                } else if purpose == "execute" && data["action"] == "block" {
+                    Action::Block(summary)
+                } else if purpose == "review" {
                     match data["action"].as_str() {
                         Some("approve") => Action::Approve,
                         Some("return") => Action::Return(summary),
                         _ => return Err(TaskError::Invalid),
                     }
                 } else {
-                    let outputs = serde_json::from_value(data["outputs"].take())
+                    if purpose=="execute" && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM resolved_inputs WHERE target=$1 AND value IS NULL)")
+                        .bind(id.into_uuid()).fetch_one(self.pool()).await.map_err(db_error)? {
+                        return Ok(());
+                    }
+                    let mut outputs = serde_json::from_value(data["outputs"].take())
                         .map_err(|_| TaskError::Invalid)?;
+                    self.fill_inputs(id, &mut outputs).await?;
                     svc.submit(id, version, summary, outputs).await?;
                     return Ok(());
                 }
