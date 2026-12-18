@@ -1238,11 +1238,43 @@ async fn task_brief<S: TaskStore>(
     )))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpeningTurn {
+    source: Uuid,
+    speaker: Uuid,
+    topic: String,
+    discussion: String,
+}
+
+async fn opening_turn<S: RuntimeStore>(
+    State(store): State<Arc<S>>,
+    Extension(_owner): Extension<Principal>,
+    Json(turn): Json<OpeningTurn>,
+) -> Reply {
+    if turn.topic.trim().is_empty() {
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "EMPTY_TOPIC"));
+    }
+    let id = store
+        .enqueue(
+            EmploymentId::from_uuid(turn.speaker),
+            ai_company_application::runtime::Work::Opening {
+                source: turn.source,
+                topic: &turn.topic,
+                discussion: &turn.discussion,
+            },
+        )
+        .await
+        .map_err(EmployeeToolError::from)?;
+    Ok(Json(json!({"job_id":id})))
+}
+
 pub fn owner_tasks<S>(store: Arc<S>) -> Router
 where
-    S: CredentialStore + DeliveryStore + TaskStore + 'static,
+    S: CredentialStore + DeliveryStore + TaskStore + RuntimeStore + 'static,
 {
     let routes = Router::new()
+        .route("/meetings/turn", post(opening_turn::<S>))
         .route(
             "/requirements/{id}/versions/{version}",
             axum::routing::put(publish_requirement::<S>),

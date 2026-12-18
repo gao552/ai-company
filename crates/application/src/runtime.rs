@@ -133,7 +133,15 @@ impl Delegation {
 
 #[derive(Clone, Copy)]
 pub enum Work<'a> {
-    Meeting { topic: &'a str, interface: &'a str },
+    Meeting {
+        topic: &'a str,
+        interface: &'a str,
+    },
+    Opening {
+        source: Uuid,
+        topic: &'a str,
+        discussion: &'a str,
+    },
     Kickoff(TaskId),
     Plan(TaskId),
     Execute(TaskId),
@@ -146,7 +154,7 @@ pub enum Work<'a> {
 impl Work<'_> {
     pub fn scope(self) -> (&'static str, Option<TaskId>) {
         match self {
-            Self::Meeting { .. } => ("meeting", None),
+            Self::Meeting { .. } | Self::Opening { .. } => ("meeting", None),
             Self::Kickoff(id) => ("kickoff", Some(id)),
             Self::Plan(id) => ("plan", Some(id)),
             Self::Execute(id) => ("execute", Some(id)),

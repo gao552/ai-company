@@ -153,6 +153,14 @@ impl RuntimeStore for Database {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let (purpose, task) = work.scope();
         let (prompt, version) = match work {
+            Work::Opening {
+                source,
+                topic,
+                discussion,
+            } => (
+                serde_json::json!({"opening":source,"topic":topic,"prior":discussion}),
+                None,
+            ),
             Work::Meeting { topic, interface } => (
                 serde_json::json!({"topic":topic,"interface":interface}),
                 None,

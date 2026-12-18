@@ -296,6 +296,16 @@ impl Settings {
             }
             Err(_) => return Ok((step, None)),
         }
+        if let Some(calls) = raw["choices"][0]["message"]["tool_calls"].as_array() {
+            for call in calls {
+                if let Some(name) = call["function"]["name"].as_str().filter(|n| {
+                    n.len() <= 64 && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                }) {
+                    // Trace tool names only, never arguments or private results.
+                    tracing::debug!(target:"company_lab","tool-call {} {} {}",job.id,job.steps+1,name);
+                }
+            }
+        }
         Ok((step, Some(serde_json::to_vec(&session)?)))
     }
 

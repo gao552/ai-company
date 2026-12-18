@@ -464,6 +464,40 @@ impl TaskStore for Database {
         .await
         .map_err(db_error)?;
         record(&mut tx, actor, id, event, &note).await?;
+        // An owner-hosted opening covers the root kickoff only when this exact
+        // requirement and all current participants have completed speaking turns.
+        if event == "accept"
+            && expected == 1
+            && task.parent.is_none()
+            && task.pending_kickoff.is_some()
+        {
+            let minutes:Option<String>=sqlx::query_scalar(r#"
+                WITH team AS (
+                    SELECT e.id,a.name,t.brief->'source'->>'id' AS source FROM tasks t
+                    JOIN employments e ON e.status='active' AND (e.id=t.assignee OR e.manager_employment_id=t.assignee)
+                    JOIN agents a ON a.id=e.agent_id
+                    WHERE t.id=$1 AND t.autonomous AND t.brief->'source'->>'version'='1'
+                ), turns AS (
+                    SELECT team.id,team.name,j.progress,j.updated_at FROM team
+                    LEFT JOIN runtime_jobs j ON j.employment_id=team.id AND j.purpose='meeting'
+                        AND j.state='done' AND j.meeting_id IS NULL
+                        AND CASE WHEN j.prompt IS JSON OBJECT THEN j.prompt::json->>'opening' END = team.source
+                )
+                SELECT CASE WHEN count(DISTINCT id)>1 AND count(*)=count(progress)
+                       THEN string_agg(name || ' ' || progress,E'\n' ORDER BY updated_at) END
+                FROM turns"#)
+                .bind(id.into_uuid()).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if let Some(minutes) = minutes {
+                let (action, note) = task.apply(actor, Action::RecordKickoff(minutes), false)?;
+                sqlx::query("UPDATE tasks SET pending_kickoff=NULL,version=$2 WHERE id=$1")
+                    .bind(id.into_uuid())
+                    .bind(task.version)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                record(&mut tx, actor, id, action, &note).await?;
+            }
+        }
         if submitting {
             use sha2::{Digest, Sha256};
             let bytes = serde_json::to_vec(&outputs).map_err(|_| TaskError::Invalid)?;
