@@ -24,6 +24,9 @@ use tokio::{
     time::{timeout, Instant},
 };
 
+#[path = "runtime/assessment.rs"]
+mod assessment;
+
 enum ExecutionHarness {
     Builtin(Harness),
     Runtime(RuntimeRouter),
@@ -126,17 +129,15 @@ impl Settings {
         let role=match job.purpose.as_str(){
             "meeting" | "kickoff" if job.purpose=="kickoff" || meeting.as_ref().is_some_and(|m| m.get("opening").is_some()) => {
                 let context = meeting.as_ref().unwrap();
-                if context["speeches"].is_array() {
-                    "你正在参加分工会。先阅读主持人的发言和 speeches 中按顺序记录的全部发言。结合负责人提出的分工和其他成员已经认领的工作，从本岗位判断自己能否独立交付分给你的成果，说明承接范围和真正需要别人提供的结果。若有遗漏、重复、责任冲突或依赖导致无法开工，指出影响并提出具体调整。分工清楚就直接认领。只讨论会改变分工的事项，解题、设计及技术选择留到执行。"
-                } else if context["direct_reports"].as_array().is_some_and(|a| !a.is_empty()) {
-                    "你主持本级分工讨论。结合主持人的需求、已有讨论和直属成员的职责，从最终要交付的成果倒推责任。提出分工让成员回应，说明每项成果由谁负责、哪些可以并行、谁需要谁的什么结果以及何时需要。能由一人完整交付的工作保持完整。项目层面划分部门职责，组内落实到执行人。只讨论会改变责任归属或交接的分歧，具体求解和制作由执行者自行决定。不要把建议当成已获同意的结论。"
+                if context["summarize"] == true {
+                    "你是本次启动会最后发言的负责人。先阅读主持人的要求、此前讨论 prior 和本轮按顺序记录的 speeches，再总结成员的主要观点、共识、分歧、风险和待确认事项。明确区分建议与已确认的决定，保留有依据的不同意见。点名追问时先回应问题，再更新总结。会议阶段不分配任务、不指定执行人、不要求认领。正式分工留到会后的规划阶段。"
                 } else {
-                    "你参加的是分工讨论。结合主持人的问题和已有发言，说明本岗位能承担的成果。只提出影响任务归属、遗漏或交接的问题和调整建议，具体求解与制作留到执行。"
+                    "请从本岗位独立发表看法。结合主持人的问题、此前讨论 prior 和本轮已有发言 speeches，说明你对目标的理解、可行建议、风险或需要澄清的问题。可以提出不同意见并说明理由，不必附和或重复别人。会议阶段不派单、不认领任务、不直接制作交付物。"
                 }
             },
             "meeting"=>"只协商责任划分、资源、接口、依赖、验收和交接。不得解题、猜答案、制作交付物或组织相互复核。本次发言结束用 done。",
-            "plan"=>r#"你是交付负责人，只分配工作、协调接口、验收和整合。你本人永远不是执行候选人，即使团队为空也不得认领建模、求解、绘制或其他制作工作。
-以原始需求为准，结合 minutes 中的分工提议和成员反馈做最终决定。检查每项成果是否有人负责，处理重复、遗漏和依赖冲突，保留可行的认领。发言不能增加用户需求。按能独立交付的成果拆分，同一成果的思考和制作步骤由执行者决定。验收由你负责，不额外安排同事互评、复算或专职复核。
+            "plan"=>r#"你是交付负责人，负责分工、协调接口、验收和整合。
+现在进入正式分工阶段。以已确认的需求为准，参考 minutes 中的成员意见和负责人总结，确定每项成果的负责人，处理重复、遗漏和依赖冲突。发言不能增加用户需求。按能独立交付的成果拆分，同一成果的思考和制作步骤由执行者决定。验收由你负责，不额外安排同事互评、复算或专职复核。
 每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":"所需岗位和技能"}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
 有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序，不传值，不妨碍提前规划和招聘。
 有 brief 且跨包需要传值时，在下游包写 "bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]。source 是前面包的索引，output 必须列在该包 brief.outputs 中，input 只用英文字母、数字、下划线。kind 为 integer 或 text。执行必须拿到值用 execute，整合才需要用 integrate（整数可先留 {{number}} 并行制作），仅传值无需另加 depends_on。若仅在成品中填入上游结果，选 integrate 并行制作。下游只引用自身工作所需的原文。
@@ -199,6 +200,13 @@ impl Settings {
     }
     async fn send(&self, job: &Job, data: &Value) -> Result<Value> {
         let started = Instant::now();
+        let raw = self.exchange(data).await?;
+        tracing::debug!(target:"company_lab","model-usage {} {} {}",job.id,job.steps+1,
+            model_usage(&raw["usage"],started.elapsed()));
+        Ok(raw)
+    }
+
+    async fn exchange(&self, data: &Value) -> Result<Value> {
         let uri = &self.endpoint;
         let socket =
             TcpStream::connect((uri.host().unwrap(), uri.port_u16().unwrap_or(80))).await?;
@@ -228,8 +236,6 @@ impl Settings {
             result=&mut exchange=>result?,
             closed=conn=>{closed?;exchange.await?}
         };
-        tracing::debug!(target:"company_lab","model-usage {} {} {}",job.id,job.steps+1,
-            model_usage(&raw["usage"],started.elapsed()));
         Ok(raw)
     }
 
@@ -656,6 +662,14 @@ impl Settings {
     }
 
     async fn dispatch(&self, db: &Database, job: &Job) -> Result<(Step, Option<Vec<u8>>)> {
+        let (mut step, session) = self.perform(db, job).await?;
+        if job.purpose == "execute" && step.outcome == Outcome::Done {
+            self.assess_delivery(db, job, &mut step).await?;
+        }
+        Ok((step, session))
+    }
+
+    async fn perform(&self, db: &Database, job: &Job) -> Result<(Step, Option<Vec<u8>>)> {
         if let Some(ExecutionHarness::Runtime(router)) = &self.harness {
             let runtime = router.resolve(None);
             let turn = self.runtime_turn(db, job, runtime);
@@ -1508,6 +1522,9 @@ mod context_tests {
                         .as_array()
                         .map(Vec::as_slice)
                         .unwrap_or_default();
+                    assert_eq!(data["summarize"], prior.len() == 2);
+                    let system = body["messages"][0]["content"].as_str().unwrap();
+                    assert!(system.contains(if prior.len() == 2 { "最后发言" } else { "独立发表看法" }));
                     for (i, speech) in prior.iter().enumerate() {
                         assert_eq!(speech["speech"], format!("确认交接{i}"));
                     }

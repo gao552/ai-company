@@ -23,13 +23,14 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <textarea id="text" aria-label="主持人发言" placeholder="输入项目需求、交付目标，或你想和负责人讨论的问题…"></textarea>
 <div class="actions"><small id="hint">发送后将启动独立测试环境，并调用真实模型。</small><select id="speaker" hidden aria-label="发言对象"></select><button id="send" class="primary">发起启动会　↗</button></div>
 </div>
-<div class="card empty" id="explain"><svg viewBox="0 0 48 48"><rect width="48" height="48" rx="14" fill="#eaf5ee"/><g fill="none" stroke="#247960" stroke-width="1.8"><path d="M12 14h24v17H24l-7 5v-5h-5z" stroke-linejoin="round"/><path d="M18 20h12m-12 5h8"/></g></svg><div><h3>开会和执行分开进行</h3><p>负责人回复后，你可以继续追问。确认会议结论和交付要求后，团队才会自行分工。</p></div></div>
+<div class="card empty" id="explain"><svg viewBox="0 0 48 48"><rect width="48" height="48" rx="14" fill="#eaf5ee"/><g fill="none" stroke="#247960" stroke-width="1.8"><path d="M12 14h24v17H24l-7 5v-5h-5z" stroke-linejoin="round"/><path d="M18 20h12m-12 5h8"/></g></svg><div><h3>开会和执行分开进行</h3><p>各部门先发表意见，项目负责人最后总结。你可以继续追问，确认下达任务后才开始分工。</p></div></div>
 <div id="todo" hidden></div>
+<div id="training" hidden></div>
 <div id="tasks" class="card" hidden></div>
 <div id="watch" class="card" hidden><div class="between"><h2>执行动态</h2><small id="updated"></small></div><div class="feed" id="events"></div></div>
 </section>
 <aside>
-<div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">确认最终需求，交给项目负责人自主派单。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
+<div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">听完总结后，确认最终需求和交付要求，再由项目负责人安排任务。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
 <div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
 <div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>未命中输入</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div>
 <div class="stats"><div><small>缓存读取</small><strong id="tcache">—</strong></div><div><small>缓存命中率</small><strong id="chit">—</strong></div></div>
@@ -76,7 +77,8 @@ async function refresh(){
 }
 function render(id,html){if($(id)._last!==html){$(id).innerHTML=html;$(id)._last=html}}
 function people(){
- const preview=state.phase=='idle', roster=preview?[['p',{name:'项目负责人'}],...$('departments').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean).map(x=>['',{name:x+'负责人'}])]:Object.entries(state.people);
+ const preview=state.phase=='idle', roster=preview?[...$('departments').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean).map(x=>['',{name:x+'负责人'}]),['p',{name:'项目负责人'}]]:Object.entries(state.people);
+ if(state.phase==='meeting')roster.sort(([a],[b])=>Number(a===state.director)-Number(b===state.director));
  const list=[['me',{name:'你 · 主持人'}],...roster];
  txt('count',list.length+' 人');
  render('people',list.map(([id,p],i)=>{
@@ -102,10 +104,36 @@ function drawUsage(jobs){
   (c.tool_ms==null?'':'<small>工具批次耗时 '+seconds(c.tool_ms)+'</small>')+
   (c.first_write?'<b>首次写入前累计推理 '+countTokens(j.first_write_reasoning_tokens)+'</b>':'')+'</article>').join(''));
 }
+function drawTraining(records,jobs){
+ const panel=$('training');
+ const expanded=new Set([...panel.querySelectorAll('details[open]')].map(d=>d.dataset.key));
+ const html=records.map(t=>{
+  const book=t.handbook, active=t.state==='active';
+  const label=active?'已上岗':t.state==='failed'?'待重试':'培训中';
+  const details=book?info(book.purpose)+info(book.concepts)+book.standards.map((c,i)=>
+   '<div class="task"><b>'+esc(c.name)+' · 资料 '+esc(c.source)+'</b>'+info('好例　'+c.good+'\n差例　'+c.bad+'\n检查　'+c.check)+'</div>').join(''):'';
+  const sources=(t.sources||[]).map(d=>'<p><a target="_blank" rel="noreferrer noopener" href="'+esc(d.url)+'">'+esc(d.id)+'　'+esc(d.title)+'</a></p>').join('');
+  const exam=(t.exam||[]).map((q,i)=>'<div class="task"><b>案例 '+(i+1)+' · '+(q.choice===q.expected?'正确':'待纠正')+'</b>'+
+   info('A　'+q.A+'\nB　'+q.B+'\n选择 '+q.choice+'　参考 '+q.expected+'\n判断　'+q.reason+'\n改法　'+q.fix+'\n参考　'+q.reference)+'</div>').join('');
+  const reviews=active?jobs.filter(j=>j.employment_id===t.employment&&j.self_review).map(j=>
+   '<details data-key="'+j.id+'"><summary>交付自评 · '+stamp(j.updated_at)+'</summary>'+j.self_review.map((v,i)=>
+   '<div class="task"><b>'+esc(book?.standards[i]?.name)+' · '+esc(v.grade)+'</b>'+info(v.evidence+'\n改进　'+v.improvement)+'</div>').join('')+'</details>').join(''):'';
+  return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
+   (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'负责人')+'正在等待到岗'))+
+   '<small>第 '+t.attempt+' 次培训'+(t.score?' · 辨别题 '+esc(t.score):'')+'</small>'+
+   (sources?'<details data-key="'+t.id+'"><summary>学习资料与岗位手册</summary>'+sources+details+'</details>':'')+
+   (exam?'<details data-key="exam-'+t.id+'"><summary>查看考核结果</summary>'+exam+'</details>':'')+reviews+
+   (t.state==='failed'?'<button class="primary" data-hire="'+t.id+'" data-a="fulfill">重试</button>':'')+'</div>';
+ }).join('');
+ render('training',html);
+ panel.querySelectorAll('details').forEach(d=>{if(expanded.has(d.dataset.key))d.open=true});
+ show('training',!!records.length);
+}
 function draw(){
  const idle=state.phase=='idle', meeting=state.phase=='meeting', running=state.phase=='running';
  const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current);
  const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id);
+ const records=state.training||[],unprocessed=(state.requests||[]).filter(r=>!records.some(t=>t.id===r.id));
  const done=root?.state==='completed',review=root?.state==='submitted';
  if(state.harness&&!harnessSynced){$('harness').value=state.harness;harnessSynced=true}
  if(state.dsh_available===false){const opt=$('harness').querySelector('option[value="dsh"]');if(opt){opt.disabled=true;opt.textContent='DeepSeek Harness（未检测到本地 DSH Desktop）'}}
@@ -118,8 +146,10 @@ function draw(){
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
  txt('peopleTitle',running?'项目团队':'参会人员');
  txt('composeTitle',idle?'你的开场发言':'继续主持');txt('send',idle?'发起启动会　↗':pending?'等待回复…':'发送发言　↗');
- $('send').disabled=$('release').disabled=meeting&&pending;
- txt('hint',idle?'发送后将启动独立测试环境，并调用真实模型。':'仅在你发送后继续本轮讨论。');
+ $('send').disabled=meeting&&pending;
+ $('speaker').disabled=meeting&&(!state.can_target||pending);
+ $('release').disabled=meeting&&(!state.can_release||pending);
+ txt('hint',idle?'发送后将启动独立测试环境，并调用真实模型。':'点名部门后，由该部门发言，项目负责人最后总结。');
  $('text').style.minHeight=meeting?'108px':'';if(meeting)$('text').placeholder='输入追问、补充要求或会议决定…';
  people();
  let liveSteps=0,liveIn=0,liveOut=0,liveCache=0;
@@ -131,6 +161,7 @@ function draw(){
   liveOut+=runningJob?calls.reduce((a,c)=>a+(c.output_tokens||0),0):j.output_tokens;
   liveCache+=calls.reduce((a,c)=>a+(c.cache_read_tokens||0),0);
  }
+ for(const t of records){liveIn+=t.input_tokens;liveOut+=t.output_tokens;liveSteps+=t.turns||0}
  txt('steps',liveSteps.toLocaleString());txt('tin',liveIn.toLocaleString());txt('tout',liveOut.toLocaleString());
  txt('tcache',liveCache?liveCache.toLocaleString():'—');
  txt('chit',liveCache&&liveIn+liveCache?((liveCache/(liveIn+liveCache))*100).toFixed(1)+'%':'—');
@@ -139,14 +170,15 @@ function draw(){
  txt('foot','本地记录　'+state.folder+'　·　结束实验后保留记录和已提交的成果');
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
  const messages=state.rounds.map(r=>'<div class="bubble mine"><h3>你 · 主持人</h3>'+info(r.text)+'</div>'+Object.entries(r.jobs).map(([id,j])=>{
-  const m=byId[j];return '<div class="bubble"><h3>'+name(id)+'</h3>'+info(m?.state==='failed'?'本轮发言失败，请检查本地服务日志。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
+  const m=byId[j];return '<div class="bubble"><h3>'+name(id)+(id===state.director?' · 总结':'')+'</h3>'+info(m?.state==='failed'?'本轮发言失败，请检查本地服务日志。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
  txt('turns',state.rounds.length+' 轮');
  render('messages',running?'<details><summary>展开会议发言</summary>'+messages+'</details>':messages);
  if(!running)return;
  const files=state.files||[];
  const lookup=id=>tasks.find(t=>t.id===id)?.title||'';
  const open=f=>'<button class="link" data-file="'+f.task+'" data-v="'+f.version+'">查看 v'+f.version+' 交付 ↗</button>';
- const requests=state.requests.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' 提出申请</p>'+info(r.reason)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并入职</button></div></div>').join('');
+ drawTraining(records,jobs);
+ const requests=unprocessed.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' 提出申请</p>'+info(r.reason)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并开始培训</button></div></div>').join('');
  const finalFile=files.find(f=>f.task===root?.id&&f.version===root?.version);
  const failed=failures.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'失败</h2>'+info(lookup(j.task_id))+info(j.progress||'未返回有效结果，请检查服务日志。')+'</div>').join('');
  render('todo',failed+requests+(review?'<div class="card approval"><h2>等待你验收</h2>'+info(root.delivery)+'<div class="actions">'+(finalFile?open(finalFile):'')+'<button id="back">退回</button><button id="pass" class="primary">验收通过</button></div></div>':''));

@@ -24,6 +24,20 @@ async fn main() -> Result<()> {
         .with_env_filter(filter)
         .init();
 
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["training-turn"] {
+        let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+        let model = runtime::Settings::load()?.context("training model unavailable")?;
+        let answer = model
+            .assess(
+                input["instruction"].as_str().context("missing instruction")?,
+                &input["material"].to_string(),
+                &[],
+            )
+            .await?;
+        println!("{answer}");
+        return Ok(());
+    }
     let config = config::Config::from_env()?;
     anyhow::ensure!(
         config.host.is_loopback(),
@@ -41,7 +55,6 @@ async fn main() -> Result<()> {
             .context("failed to connect to PostgreSQL")?,
     );
 
-    let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["seed-demo"] {
         anyhow::ensure!(
             database.is_demo_database().await?,

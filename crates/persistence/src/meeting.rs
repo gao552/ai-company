@@ -154,7 +154,7 @@ impl Database {
         .map_err(db_error)?;
         let tasks=sqlx::query("SELECT t.id,t.version,t.assignee,t.objective,now() AS earliest,
             ARRAY(SELECT id FROM employments WHERE status='active' AND (id=t.assignee OR manager_employment_id=t.assignee)
-                ORDER BY (id=t.assignee) DESC,created_at,id) AS people
+                ORDER BY (id=t.assignee) ASC,created_at,id) AS people
             FROM tasks t JOIN employments h ON t.assignee=h.id AND h.status='active'
             WHERE t.autonomous AND t.state='working' AND t.pending_kickoff IS NOT NULL
             AND EXISTS (SELECT 1 FROM employments r WHERE r.manager_employment_id=t.assignee AND r.status='active')

@@ -1,6 +1,7 @@
 """Loopback-only experiment console. Only user gestures can schedule or approve work."""
-import json, os, re, secrets, subprocess, sys, tempfile, threading, time, uuid, webbrowser
+import json, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, uuid, webbrowser
 from datetime import datetime
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -8,7 +9,8 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "dsh-poc")]
+sys.path[:0] = [str(HERE), str(ROOT / "tests"), str(ROOT / "dsh-poc")]
+from training import Onboarding
 from e2e import build_server, free_port
 from gateway_proxy import load_hhh_key
 
@@ -30,6 +32,8 @@ SELECT json_build_object(
  r.input_tokens,r.output_tokens, CASE WHEN r.purpose='meeting' THEN r.progress
  WHEN r.purpose IN ('execute','integrate') AND r.state='done' THEN ''
  ELSE left(r.progress,4000) END AS progress,
+ CASE WHEN r.purpose='execute' AND r.state='done' AND r.progress IS JSON OBJECT
+      THEN r.progress::jsonb->'self_review' END AS self_review,
  EXISTS(SELECT 1 FROM scoped_runtime_jobs s WHERE s.id=r.id) AS current
  FROM runtime_jobs r) j),
  'tasks',(SELECT coalesce(json_agg(json_build_object('id',id,'parent',parent_id,'actor',coalesce(assignee,candidate),
@@ -78,6 +82,7 @@ class Lab:
         self.trace_offset = 0
         self.tools = []
         self.usage = {}
+        self.onboarding = None
         self.dsh_available = detect_dsh_available()
         self.harness = os.environ.get("LAB_HARNESS", "dsh" if self.dsh_available else "files")
 
@@ -95,6 +100,16 @@ class Lab:
             raise ValueError(f"{path} ({e.code}) " + e.read().decode()[:350]) from None
 
     def pg(self, *args, sql=None):
+        if args[0] == "initdb":
+            result = subprocess.run(args, env=dict(self.pg_env, LC_MESSAGES="C"),
+                                    creationflags=HIDDEN, timeout=45,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if result.returncode:
+                log = self.folder / "initdb.log"
+                log.write_bytes(result.stdout)
+                detail = result.stdout.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"PostgreSQL 初始化失败，详情见 {log}\n{detail[-310:]}")
+            return
         return subprocess.run(args, input=sql, text=True, encoding="utf-8", env=self.pg_env,
                               creationflags=HIDDEN, check=True, timeout=45,
                               stdout=subprocess.PIPE if sql else subprocess.DEVNULL).stdout
@@ -102,11 +117,37 @@ class Lab:
     def query(self, sql):
         return json.loads(self.pg("psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", sql=sql))
 
+    def check_dsh_gateway(self):
+        if self.harness != "dsh" or os.environ.get("LAB_DSH_DESKTOP") != "1":
+            return
+        # An SSH listener may accept TCP while its remote destination is down.
+        conn = HTTPConnection("127.0.0.1", 18000, timeout=5)
+        try:
+            conn.request("GET", "/v1/models")
+            with conn.getresponse() as response:
+                # An unauthenticated probe can be denied even on a healthy gateway.
+                if response.status >= 500:
+                    raise ValueError(f"DSH 模型网关返回 HTTP {response.status}，请检查远端模型服务。")
+        except (OSError, HTTPException) as exc:
+            raise ValueError(f"DSH 网关 127.0.0.1:18000 没有返回有效 HTTP 响应（{type(exc).__name__}）。请检查 SSH 隧道和远端模型服务后重试。") from exc
+        finally:
+            conn.close()
+
     def start(self, departments, harness=None):
         chosen = (harness or self.harness or "files").strip()
         if chosen not in ("dsh", "files", "off"):
             raise ValueError("不支持的 Harness 类型：" + chosen)
+        if os.name == "nt":
+            import ctypes
+            if ctypes.windll.shell32.IsUserAnAdmin():
+                raise RuntimeError("当前测试台以管理员身份运行。请关闭启动窗口，用普通用户双击启动测试台.cmd，再重新发起会议。")
         self.harness = chosen
+        desktop = chosen == "dsh" and os.environ.get("LAB_DSH_DESKTOP") == "1"
+        if desktop:
+            credentials = Path.home() / ".dsh" / ".credentials.yaml"
+            if not credentials.is_file():
+                raise ValueError("请在 DeepSeek Harness 中配置 deepp 凭据")
+            self.check_dsh_gateway()
         self.phase = "opening"
         self.folder = ROOT / "target" / "lab" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.folder.mkdir(parents=True)
@@ -131,13 +172,20 @@ class Lab:
         self.base = "http://127.0.0.1:" + port
         env = dict(os.environ, HOST="127.0.0.1", PORT=port, RUN_MIGRATIONS="true",
                    DATABASE_URL=f"postgres://tester:{dbpass}@127.0.0.1:{pgport}/room",
-                   MIGRATIONS_DIR=str(ROOT / "migrations"), RUNTIME_MODEL_URL=GATEWAY, RUNTIME_MODEL=MODEL,
-                   RUNTIME_MODEL_KEY=load_hhh_key(), RUNTIME_REASONING_EFFORT="high", RUNTIME_THINKING="true",
+                   MIGRATIONS_DIR=str(ROOT / "migrations"), RUNTIME_MODEL=MODEL,
+                   RUNTIME_MODEL_URL="http://127.0.0.1:18000/v1/chat/completions" if desktop else GATEWAY,
+                   RUNTIME_MODEL_KEY="" if desktop else load_hhh_key(), RUNTIME_REASONING_EFFORT="high", RUNTIME_THINKING="true",
                    RUST_LOG="warn,company_lab=debug", NO_COLOR="1",
                    RUNTIME_HARNESS=self.harness, RUNTIME_DSH_WORKSPACE_ROOT=str(data / "dsh"),
                    RUNTIME_DSH_TIMEOUT_SECONDS="1800",
                    RUNTIME_TOOL_ROUNDS="0", RUNTIME_TIMEOUT_SECONDS="600", RUNTIME_CONCURRENCY="2")
+        if desktop:
+            env["RUNTIME_DSH_DEEPP_CREDENTIALS"] = str(credentials)
         exe = build_server()
+        if os.name == "nt":
+            # Windows locks a running executable. Keep Cargo's output replaceable.
+            exe = shutil.copyfile(exe, data / "ai-company-server.exe")
+        self.onboarding = Onboarding(self, LOCK, exe, env)
         log = (self.folder / "server.log").open("wb")
         with log:
             self.token = subprocess.check_output([exe, "init-owner", "主持人"], cwd=ROOT, env=env,
@@ -162,13 +210,16 @@ class Lab:
             self.api(f"/v1/departments/{dept['id']}/leader", {"leader_employment_id": head}, "PUT", dept["version"])
         self.phase = "meeting"
 
-    def hire(self, title, dept, manager, key=None, skills=None):
-        key = key or uid()
-        pos = self.api("/v1/positions", {"title": title, "responsibilities": [skills or title]}, key="pos-" + key)
+    def hire(self, title, dept, manager):
+        key = uid()
+        pos = self.api("/v1/positions", {"title": title, "responsibilities": [title]}, key="pos-" + key)
+        return self.appoint(title, dept, manager, key, pos["id"], head=True)
+
+    def appoint(self, title, dept, manager, key, position, head):
         agent = self.api("/v1/agents", {"name": title, "assignment": {"department_id": dept,
-                         "position_id": pos["id"], "manager_employment_id": manager}}, key="hire-" + key)
+                         "position_id": position, "manager_employment_id": manager}}, key="hire-" + key)
         emp = agent["current"]["id"]
-        self.people[emp] = {"name": title, "dept": dept, "head": not skills}
+        self.people[emp] = {"name": title, "dept": dept, "head": head}
         return emp
 
     def snapshot(self):
@@ -212,6 +263,12 @@ class Lab:
                     job["first_write_reasoning_tokens"] = total
             job["reasoning_tokens"] = total if calls else None
         state["tools"] = self.tools
+        state["training"] = [dict(record) for record in self.onboarding.records.values()]
+        if self.phase == "meeting":
+            jobs = {j["id"]: j for j in state["jobs"]}
+            state["can_target"] = self.has_full_round(jobs)
+            summary = self.rounds[-1]["jobs"].get(self.director) if self.rounds else None
+            state["can_release"] = state["can_target"] and jobs.get(summary, {}).get("state") == "done"
         state.update(phase=self.phase, people=self.people, rounds=self.rounds, folder=str(self.folder),
                      requirement=self.requirement, director=self.director,
                      harness=self.harness, dsh_available=self.dsh_available)
@@ -232,6 +289,8 @@ class Lab:
             except Exception:
                 self.close()
                 raise
+        else:
+            self.check_dsh_gateway()
         state = self.snapshot()
         jobs = {j["id"]: j for j in state["jobs"]}
         if any(j["state"] == "ready" for j in jobs.values()):
@@ -242,21 +301,36 @@ class Lab:
             for emp, jid in turn["jobs"].items():
                 if jobs[jid]["state"] == "done":
                     history.append(self.people[emp]["name"] + "：" + jobs[jid]["progress"])
+        members = [emp for emp in self.people if emp != self.director]
+        target = body.get("speaker")
+        if target and target not in self.people:
+            raise ValueError("请选择参会人员")
+        # A failed opening must be retried as a full round before directed questions.
+        if target and not self.has_full_round(jobs):
+            raise ValueError("请先让全体负责人完成一轮讨论和总结")
+        speakers = [emp for emp in members if not target or emp == target]
+        speakers.append(self.director)
         turn = {"text": text, "jobs": {}}
         self.rounds.append(turn)
-        speakers = [self.director, *(e for e in self.people if e != self.director)]
-        if body.get("speaker"):
-            speakers = [e for e in speakers if e == body["speaker"]]
         for emp in speakers:
             r = self.api("/owner/v1/meetings/turn", {
                 "speaker": emp, "source": self.source, "topic": text, "discussion": "\n".join(history),
+                "summarize": emp == self.director,
                 "prior_jobs": list(turn["jobs"].values()),
             })
             turn["jobs"][emp] = r["job_id"]
 
+    def has_full_round(self, jobs):
+        return any(turn["jobs"].keys() == self.people.keys()
+                   and all(jobs[jid]["state"] == "done" for jid in turn["jobs"].values())
+                   for turn in self.rounds)
+
     def release(self, b):
-        if self.phase != "meeting" or any(j["state"] == "ready" for j in self.snapshot()["jobs"]):
-            raise ValueError("请等待本轮发言结束")
+        if self.phase != "meeting" or not self.rounds:
+            raise ValueError("请先召开启动会")
+        if not self.snapshot()["can_release"]:
+            raise ValueError("请等全体发言和项目负责人总结完成。发言失败时请重新发送。")
+        self.check_dsh_gateway()
         goal, requirements = b["goal"].strip(), b["requirement"].strip()
         outputs = [s.strip() for s in b["outputs"].replace("，", ",").split(",") if s.strip()]
         if not goal or not outputs or not requirements or not b["criteria"].strip():
@@ -288,13 +362,13 @@ class Lab:
             req = next((r for r in self.snapshot()["requests"] if r["id"] == body["id"]), None)
             if not req:
                 raise ValueError("申请已处理")
-            actor = req["actor"]
             action = body["action"]
             if action == "fulfill":
-                self.hire(req["title"], self.people[actor]["dept"], actor, req["id"], req["skills"])
-            elif action != "dismiss":
+                self.onboarding.enroll(req)
+            elif action == "dismiss" and req["id"] not in self.onboarding.records:
+                self.api(f"/v1/hiring-requests/{req['id']}/dismiss", {}, version=req["version"])
+            else:
                 raise ValueError("无效操作")
-            self.api(f"/v1/hiring-requests/{req['id']}/{action}", {}, version=req["version"])
         elif path == "/review" and self.root:
             self.api(f"/owner/v1/tasks/{self.root}/review", body)
         elif path == "/stop":
@@ -304,6 +378,8 @@ class Lab:
         return self.snapshot()
 
     def close(self):
+        if self.onboarding:
+            self.onboarding.stop.set()
         if self.proc:
             if self.phase in ("running","meeting") and self.started and self.proc.poll() is None:
                 self.snapshot()

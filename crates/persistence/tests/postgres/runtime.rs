@@ -19,11 +19,12 @@ async fn opening_passes_all_prior_speeches_in_order() {
         let (_, b) = org.hire(profile("美术"), hire).await.unwrap();
         let source = uuid::Uuid::new_v4();
         let mut ids = vec![];
-        for speaker in [boss, a.snapshot().id, b.snapshot().id] {
+        for speaker in [a.snapshot().id, b.snapshot().id, boss] {
             let id = db
                 .enqueue(
                     speaker,
                     Work::Opening {
+                        summarize: speaker == boss,
                         source,
                         topic: "主持人原话",
                         discussion: "上一轮讨论",
@@ -41,6 +42,7 @@ async fn opening_passes_all_prior_speeches_in_order() {
             assert_eq!(job.id, *id);
             let data: serde_json::Value = serde_json::from_str(&job.prompt).unwrap();
             assert_eq!(data["topic"], "主持人原话");
+            assert_eq!(data["summarize"], i == 2);
             assert_eq!(data["prior"], "上一轮讨论");
             let history = data["speeches"]
                 .as_array()
@@ -49,7 +51,7 @@ async fn opening_passes_all_prior_speeches_in_order() {
             assert_eq!(history.len(), i);
             for (n, item) in history.iter().enumerate() {
                 assert_eq!(item["speech"], format!("发言{n}"));
-                assert_eq!(item["speaker"], ["林", "算法"][n]);
+                assert_eq!(item["speaker"], ["算法", "美术"][n]);
             }
             db.checkpoint(
                 &job,
@@ -648,22 +650,25 @@ async fn staffing_and_delivery_events() {
             .await
             .unwrap();
         tick().await;
-        assert_eq!(db.ready_agents().await.unwrap(), vec![lead.id]);
-        assert!(db.next_job(worker.id).await.unwrap().is_none());
-        for agent in [lead.id, worker.id] {
+        assert_eq!(db.ready_agents().await.unwrap(), vec![worker.id]);
+        assert!(db.next_job(lead.id).await.unwrap().is_none());
+        for agent in [worker.id, lead.id] {
             let job = db.next_job(agent).await.unwrap().unwrap();
             assert_eq!(job.purpose, "kickoff");
             let meeting: serde_json::Value = serde_json::from_str(&job.prompt).unwrap();
             assert_eq!(meeting["deliverables"][0], "work.svg");
-            if agent == worker.id {
-                assert_eq!(meeting["speeches"][0]["speech"], "专员负责整张插画");
+            assert_eq!(meeting["summarize"], agent == lead.id);
+            if agent == lead.id {
+                assert_eq!(meeting["speeches"][0]["speech"], "建议先画插画，整合时填数");
+            } else {
+                assert!(meeting.get("speeches").is_none());
                 assert!(meeting.get("direct_reports").is_none());
             }
             let mut speech = done(json!(null));
             speech.progress = if agent == lead.id {
-                "专员负责整张插画"
+                "总结：先画插画，整合时填数"
             } else {
-                "认领插画，整合时填数"
+                "建议先画插画，整合时填数"
             }
             .into();
             db.checkpoint(&job, &speech).await.unwrap();
@@ -679,7 +684,7 @@ async fn staffing_and_delivery_events() {
         .await
         .unwrap();
         assert!(released);
-        assert!(plan.prompt.contains("认领插画，整合时填数"));
+        assert!(plan.prompt.find("建议先画插画").unwrap() < plan.prompt.find("总结：先画插画").unwrap());
         assert!(plan.prompt.contains(&emp.to_string()));
         db.checkpoint(&plan,&done(json!({"packages":[{"owner":{"report":emp.into_uuid()},"objective":"禁止改构图","criteria":"固定图元数量"}]}))).await.unwrap();
         tick().await;

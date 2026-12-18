@@ -170,12 +170,13 @@ impl RuntimeStore for Database {
         let (purpose, task) = work.scope();
         let (prompt, version) = match work {
             Work::Opening {
+                summarize,
                 source,
                 topic,
                 discussion,
                 prior_jobs,
             } => (
-                serde_json::json!({"opening":source,"topic":topic,"prior":discussion,"prior_jobs":prior_jobs,
+                serde_json::json!({"opening":source,"summarize":summarize,"topic":topic,"prior":discussion,"prior_jobs":prior_jobs,
                     "direct_reports":reports(&mut tx, actor).await?}),
                 None,
             ),
@@ -225,8 +226,23 @@ impl RuntimeStore for Database {
                 let brief = crate::task::load_brief(&mut tx, id).await?;
                 let mut data =
                     ContextBuilder::assignment(work, &objective, &criteria, brief.as_ref());
+                if autonomous && matches!(work, Work::Execute(_)) {
+                    let training: Option<serde_json::Value> = sqlx::query_scalar(
+                        "SELECT r.handbook FROM role_training r JOIN employments e
+                         ON e.id=r.employment_id AND e.position_id=r.position_id
+                         WHERE e.id=$1 AND e.status='active'",
+                    )
+                    .bind(actor.into_uuid())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                    if let Some(training) = training {
+                        data["training"] = training;
+                    }
+                }
                 if matches!(work, Work::Kickoff(_)) {
                     data = serde_json::json!({"objective":objective,"deliverables":brief.as_ref().map(|b| &b.outputs)});
+                    data["summarize"] = (is_assignee == Some(true)).into();
                     if is_assignee == Some(true) {
                         data["direct_reports"] = reports(&mut tx, actor).await?;
                     }

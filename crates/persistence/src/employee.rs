@@ -198,6 +198,21 @@ pub(crate) async fn resolve_hiring_in_tx(
     if old.version != expected || old.status != HiringRequestStatus::Pending {
         return Err(EmployeeToolError::Conflict);
     }
+    if status == HiringRequestStatus::Fulfilled {
+        let incomplete: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM role_training r JOIN hiring_requests h ON h.id=r.request_id
+             WHERE r.request_id=$1 AND NOT EXISTS (SELECT 1 FROM employments e
+             WHERE e.id=r.employment_id AND e.position_id=r.position_id AND e.status='active'
+             AND e.manager_employment_id=h.requester_employment_id AND r.passed_at IS NOT NULL))",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+        if incomplete {
+            return Err(EmployeeToolError::Conflict);
+        }
+    }
     let updated = sqlx::query(
         "UPDATE hiring_requests
         SET status = $3, version = version + 1, updated_at = now()

@@ -291,6 +291,47 @@ impl DshHarness {
 
     fn build_provider_patch_section(&self, include_acp: bool) -> Result<String> {
         let model_json = serde_json::to_string(&self.config.model)?;
+        if let Ok(path) = env::var("RUNTIME_DSH_DEEPP_CREDENTIALS") {
+            ensure!(self.config.base_url == "http://127.0.0.1:18000/v1", "unexpected deepp endpoint");
+            let path = serde_json::to_string(&path)?;
+            let acp = if include_acp {
+                format!("- id: acp\n  config:\n    provider: deepp\n    model: {model_json}\n")
+            } else {
+                String::new()
+            };
+            // The headless profile disables local credentials by default.
+            return Ok(format!(r#"- id: credentials
+  disabled: false
+  config:
+    path: {path}
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: llm-pi-ai
+  config:
+    providers:
+      deepp:
+        displayName: deepp
+        apiKeyEnv: DEEPP_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:18000/v1
+        models:
+          - id: {model_json}
+            name: {model_json}
+            contextWindow: 251000
+            reasoningEfforts:
+              high: high
+            input: [text, image]
+- id: agent-default-model
+  config:
+    provider: deepp
+    model: {model_json}
+    reasoningEffort: high
+{acp}"#));
+        }
         let mut model_block = format!(
             "              - id: {model_json}\n                name: {model_json}\n                contextWindow: 475000\n                maxTokens: 131000\n                input:\n                  - text\n                  - image\n"
         );

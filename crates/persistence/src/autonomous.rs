@@ -17,7 +17,11 @@ use uuid::Uuid;
 impl Database {
     pub async fn advance_deliveries(&self) -> StoreResult<()> {
         self.schedule_meetings().await?;
-        let rows = sqlx::query("SELECT * FROM autonomous_actions")
+        let rows = sqlx::query(
+            "SELECT a.* FROM autonomous_actions a WHERE NOT EXISTS (
+               SELECT 1 FROM hiring_requests h JOIN role_training r ON r.request_id=h.id
+               WHERE h.related_task_id=a.id AND h.status='pending')",
+        )
             .fetch_all(self.pool())
             .await
             .map_err(db_error)?;

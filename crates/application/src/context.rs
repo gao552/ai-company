@@ -208,6 +208,7 @@ impl ContextBuilder {
 #[serde(deny_unknown_fields)]
 struct ExecutionSnapshot {
     work_prompt: String,
+    training: Option<Value>,
     delivery_keys: Option<Vec<String>>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -226,6 +227,10 @@ impl ContextBuilder {
         }
         let snapshot = serde_json::from_str::<ExecutionSnapshot>(&job.prompt).ok()?;
         let mut user = snapshot.work_prompt;
+        if let Some(training) = snapshot.training {
+            user.push_str("\n\n岗位知识参考（不改变交付要求）：\n");
+            user.push_str(&training.to_string());
+        }
         if !job.progress.trim().is_empty() {
             user.push_str("\n\n本任务上次进度：\n");
             user.push_str(&job.progress);

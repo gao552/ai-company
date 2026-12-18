@@ -172,6 +172,7 @@ pub enum Work<'a> {
         interface: &'a str,
     },
     Opening {
+        summarize: bool,
         prior_jobs: &'a [Uuid],
         source: Uuid,
         topic: &'a str,

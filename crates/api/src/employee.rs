@@ -1242,6 +1242,8 @@ async fn task_brief<S: TaskStore>(
 #[serde(deny_unknown_fields)]
 struct OpeningTurn {
     #[serde(default)]
+    summarize: bool,
+    #[serde(default)]
     prior_jobs: Vec<Uuid>,
     source: Uuid,
     speaker: Uuid,
@@ -1261,6 +1263,7 @@ async fn opening_turn<S: RuntimeStore>(
         .enqueue(
             EmploymentId::from_uuid(turn.speaker),
             ai_company_application::runtime::Work::Opening {
+                summarize: turn.summarize,
                 source: turn.source,
                 topic: &turn.topic,
                 discussion: &turn.discussion,

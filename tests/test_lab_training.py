@@ -1,0 +1,147 @@
+"""Local PostgreSQL + actual Rust scheduler, offline course and model fixtures."""
+import json
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from apps.lab import room
+import training
+
+
+class TrainingTest(unittest.TestCase):
+    def test_failed_blind_exam_cannot_issue_handbook(self):
+        materials = [dict(id=i, title=f"source {i}", url="https://example.org", text="材料") for i in (1, 2)]
+        record = {}
+
+        def ask(_, data):
+            if "readings" in data:
+                return dict(purpose="专业岗位", concepts="岗位知识", standards=[
+                    dict(name=f"维度{i}", good="优点", bad="缺陷", check="检查方法", source=1+i%2)
+                    for i in range(3)])
+            if "cases" in data:
+                self.assertTrue(all(set(case) == {"A", "B"} for case in data["cases"]))
+                return {"answers": [dict(choice="B", reason="判断依据", fix="改进方法")] * 3}
+            if "handbook" in data:
+                return {"cases": [dict(good="方案甲", bad="方案乙", reason="原因")] * 3}
+            return {"topics":["Concept art","Illustration"]}
+
+        with patch.object(training, "references", return_value=materials), \
+                patch.object(training.secrets, "choice", return_value=True):
+            with self.assertRaises(training.TrainingError):
+                training.study("原画师", ask, record.update)
+        self.assertEqual(record["score"], "0/3")
+
+    def test_wait_exam_retry_and_review(self):
+        lab = room.Lab()
+        started, proceed = threading.Event(), threading.Event()
+        calls, executions, reviews = [], [], []
+
+        def respond(text):
+            try:
+                x = json.loads(text)
+            except ValueError:
+                executions.append(text)
+                return {"progress": "完成", "outputs": {"answer": "示例结果"}}
+            if "standards" in x:
+                reviews.append(x)
+                grade = "未达标" if len(reviews) == 1 else "达标"
+                return {"items": [dict(grade=grade, evidence="检查实际成果", improvement="可进一步优化") for _ in range(3)]}
+            if "readings" in x:
+                return dict(purpose="专业岗位", concepts="核心知识", standards=[
+                    dict(name=f"维度{i}", good="正例", bad="反例", check="可观察检查", source=1+i%2) for i in range(3)])
+            if "cases" in x:
+                return {"answers": [dict(choice="A" if q["A"] == "正项" else "B", reason="解释差异", fix="修正不足") for q in x["cases"]]}
+            if "handbook" in x:
+                return {"cases": [dict(good="正项", bad="负项", reason="参考解答") for _ in range(3)]}
+            if "role" in x:
+                return {"topics": ["Concept art", "Visual hierarchy"]}
+            data = json.loads(x["assignment"])
+            calls.append((x["employee"], x["purpose"]))
+            if x["purpose"] == "plan":
+                reports = data["direct_reports"]
+                owner = {"report": reports[0]["id"]} if reports else {"vacancy": "概念设计师"}
+                return {"packages": [{"owner": owner}]}
+            if x["purpose"] == "review":
+                return {"action":"approve", "progress":"验收通过"}
+            return {"action":"done", "progress":"讨论完成"}
+
+        class Gateway(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+                result = json.dumps(respond(messages[1]["content"]))
+                data = json.dumps({"choices": [{"message": {"content":result}, "finish_reason":"stop"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        def readings(topics):
+            if not started.is_set():
+                started.set()
+                proceed.wait(15)
+                raise training.TrainingError("资料暂不可用")
+            return [dict(id=i+1, title=t, url="https://example.org", text="示例资料") for i,t in enumerate(topics)]
+
+        def wait_for(predicate):
+            until = time.monotonic() + 50
+            while time.monotonic() < until:
+                with room.LOCK:
+                    state = lab.snapshot()
+                if predicate(state):
+                    return state
+                time.sleep(.35)
+            self.fail(str((calls, [(j["purpose"],j["state"]) for j in state["jobs"]],state["training"])))
+
+        gateway = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        self.addCleanup(lab.close)
+        self.addCleanup(proceed.set)
+        with patch.object(room, "GATEWAY", f"http://127.0.0.1:{gateway.server_port}/"), \
+                patch.object(room, "load_hhh_key", return_value=""), patch.object(training,"references",readings):
+            lab.speak({"text":"设计", "departments":"美术部", "harness":"off"})
+            wait_for(lambda s: s["can_release"])
+            lab.release(dict(goal="设计", requirement="给出方案", outputs="answer", criteria="明确"))
+            req = wait_for(lambda s: s["requests"])["requests"][0]
+            approve = dict(id=req["id"],action="fulfill")
+            with room.LOCK:
+                lab.command("/hire", approve)
+            self.assertTrue(started.wait(15))
+            position = lab.query(f"SELECT to_json(position_id) FROM role_training WHERE request_id='{req['id']}'")
+            with self.assertRaises(ValueError):
+                lab.appoint(req["title"], lab.people[req["actor"]]["dept"], req["actor"],
+                            room.uid(), position, head=False)
+            with self.assertRaises(ValueError):
+                lab.api(f"/v1/hiring-requests/{req['id']}/fulfill", {}, version=req["version"])
+            time.sleep(1.2)
+            self.assertFalse(executions)
+            self.assertEqual(len(lab.people),2)
+            self.assertEqual(calls[-1], ("美术部负责人","plan"))
+            proceed.set()
+            wait_for(lambda s:s["training"][0]["state"]=="failed")
+            with room.LOCK:
+                lab.command("/hire", approve)
+            state = wait_for(lambda s:any(j["self_review"] for j in s["jobs"]))
+            self.assertFalse(state["requests"])
+            self.assertEqual(state["training"][0]["state"], "active")
+            self.assertEqual(state["training"][0]["attempt"], 2)
+            self.assertEqual(len(lab.people),3)
+            self.assertEqual(calls[4],("概念设计师","kickoff"))
+            self.assertIn("核心知识",executions[0])
+            self.assertEqual(reviews[0]["outputs"],{"answer":"示例结果"})
+            self.assertEqual(len(reviews), 2)
+            self.assertIn("岗位自评未通过", executions[1])
+            self.assertEqual(len(executions), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
