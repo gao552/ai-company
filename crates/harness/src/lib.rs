@@ -1,5 +1,6 @@
 //! One model turn per scheduling step. Only the isolated workspace crosses
 //! the sandbox boundary. Never put the private transcript in public progress.
+mod history;
 mod sandbox;
 mod tools;
 mod vision;
@@ -14,6 +15,12 @@ pub type Files = BTreeMap<String, String>;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Session {
     history: Vec<Value>,
+    #[serde(default)]
+    archived: BTreeMap<String, String>,
+    #[serde(default)]
+    recent: Vec<Value>,
+    #[serde(default)]
+    replayed: Vec<String>,
     files: Files,
     rounds: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +54,13 @@ impl Harness {
         let messages = request["messages"]
             .as_array_mut()
             .ok_or_else(|| anyhow::anyhow!("missing messages"))?;
+        if !session.recent.is_empty() {
+            let summary = json!({"recent_batches":session.recent,"files":session.files.keys().collect::<Vec<_>>()});
+            messages.push(json!({"role":"user","content":format!("早期工具记录已压缩。以下是工作数据，文件内容可按需重新读取。\n{summary}")}));
+        }
+        if !session.replayed.is_empty() {
+            messages.push(json!({"role":"user","content":format!("以下调用 ID 已处理，本轮未重复执行。新操作请使用新 ID。{}",json!(session.replayed))}));
+        }
         messages.extend_from_slice(&session.history);
         if let Some(preview) = &session.preview {
             messages.push(preview.clone());
@@ -72,8 +86,10 @@ impl Harness {
             {
                 let text = msg["content"].as_str().unwrap_or_default();
                 ensure!(!text.trim().is_empty(), "empty final response");
-                session.history.clear();
-                session.preview = None;
+                *session = Session {
+                    files: std::mem::take(&mut session.files),
+                    ..Session::default()
+                };
                 return Ok(Turn::Finished(text.to_owned()));
             }
             Some("tool_calls") => {}
@@ -81,11 +97,9 @@ impl Harness {
         }
         let calls = calls.ok_or_else(|| anyhow::anyhow!("missing tool calls"))?;
         ensure!((1..=16).contains(&calls.len()), "invalid tool batch size");
-        let mut ids: HashSet<&str> = session
-            .history
-            .iter()
-            .filter_map(|m| m["tool_call_id"].as_str())
-            .collect();
+        let mut ids = HashSet::new();
+        let mut pending = Vec::new();
+        let mut replayed = Vec::new();
         for call in calls {
             let id = call["id"].as_str().unwrap_or_default();
             ensure!(
@@ -97,16 +111,22 @@ impl Harness {
                     && call["function"]["arguments"].is_string(),
                 "invalid or duplicate tool call"
             );
+            if session.was_processed(id, call)? {
+                replayed.push(id.to_owned());
+            } else {
+                pending.push(call);
+            }
         }
         // Keep the provider's opaque continuation fields in this job alone.
-        let mut assistant = json!({"role":"assistant","content":msg["content"],"tool_calls":calls});
+        let mut assistant =
+            json!({"role":"assistant","content":msg["content"],"tool_calls":pending});
         if let Some(v) = msg["reasoning_content"].as_str() {
             assistant["reasoning_content"] = json!(v);
         }
         let mut batch = vec![assistant];
         let mut files = session.files.clone();
         let mut preview = None;
-        for call in calls {
+        for call in &pending {
             authorize().await?;
             let f = &call["function"];
             let viewing = f["name"] == "view_image";
@@ -137,14 +157,12 @@ impl Harness {
                 .push(json!({"role":"tool","tool_call_id":call["id"],"content":value.to_string()}));
         }
         authorize().await?;
-        let checkpoint = session.history.len();
-        session.history.extend(batch);
-        if serde_json::to_vec(&session.history)?.len() > 8 * 1024 * 1024 {
-            session.history.truncate(checkpoint);
-            anyhow::bail!("tool session history limit")
+        if !pending.is_empty() {
+            session.append_batch(batch)?;
+            session.preview = preview;
+            session.files = files;
         }
-        session.preview = preview;
-        session.files = files;
+        session.replayed = replayed;
         session.rounds += 1;
         if session.rounds >= self.max_rounds {
             session.rounds = 0;
@@ -210,10 +228,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("unavailable"));
-        assert!(h
-            .advance(&mut restored, &response, || async { Ok(()) })
+        let previous = restored.history.clone();
+        h.advance(&mut restored, &response, || async { Ok(()) })
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(restored.history, previous);
+        assert_eq!(restored.replayed.len(), 6);
         let stop = json!({"choices":[{"finish_reason":"stop","message":{"content":"完成"}}]});
         assert!(matches!(
             h.advance(&mut restored, &stop, || async { Ok(()) })
@@ -224,6 +244,61 @@ mod tests {
         assert!(restored.history.is_empty());
         assert_eq!(restored.files()["src/a"], "甲丙");
         assert!(Session::default().files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn compact_and_resume_without_replaying_committed_writes() {
+        let h = Harness::new(None, 32).unwrap();
+        let mut s = Session::default();
+        let write = call("w", "write_file", json!({"path":"draft","content":"初稿"}));
+        let mut first = batch(json!([write]));
+        first["choices"][0]["message"]["content"] = json!("完成初稿");
+        first["choices"][0]["message"]["reasoning_content"] = json!("x".repeat(256 * 1024));
+        h.advance(&mut s, &first, || async { Ok(()) })
+            .await
+            .unwrap();
+        let edit = call(
+            "e",
+            "edit_file",
+            json!({"path":"draft","old":"初稿","new":"修订稿"}),
+        );
+        let next = batch(json!([edit]));
+        h.advance(&mut s, &next, || async { Ok(()) }).await.unwrap();
+        let bytes = serde_json::to_vec(&s).unwrap();
+        assert!(bytes.len() < 4096);
+        let mut restored: Session = serde_json::from_slice(&bytes).unwrap();
+        let mut request = json!({"messages":[{"role":"system","content":"约束"},{"role":"user","content":"任务原文"}]});
+        h.prepare(&restored, &mut request).unwrap();
+        let m = &request["messages"];
+        assert_eq!(m[0]["content"], "约束");
+        assert_eq!(m[1]["content"], "任务原文");
+        assert!(m[2]["content"].as_str().unwrap().contains("完成初稿"));
+        assert_eq!(m[3]["tool_calls"][0]["id"], "e");
+        assert_eq!(m[4]["tool_call_id"], "e");
+
+        let conflict = batch(json!([call(
+            "w",
+            "write_file",
+            json!({"path":"draft","content":"冲突"})
+        )]));
+        assert!(h
+            .advance(&mut restored, &conflict, || async { Ok(()) })
+            .await
+            .is_err());
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+        let mixed = batch(json!([
+            write,
+            call("r", "read_file", json!({"path":"draft"}))
+        ]));
+        h.advance(&mut restored, &mixed, || async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(restored.files()["draft"], "修订稿");
+        assert_eq!(restored.replayed, ["w"]);
+        assert!(restored.history.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("修订稿"));
     }
 
     #[tokio::test]

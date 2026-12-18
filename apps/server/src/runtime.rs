@@ -494,6 +494,14 @@ mod context_tests {
         use sqlx::Executor;
 
         let url = env::var("TEST_DATABASE_URL").expect("dedicated PostgreSQL test database");
+        // Run the first slice in a separate process. Only PostgreSQL survives its exit.
+        if env::var_os("TEST_HARNESS_CHILD").is_some() {
+            let db = Database::connect(&url, 2).await.unwrap();
+            let settings = Settings::load().unwrap().unwrap();
+            let agent = db.ready_agents().await.unwrap()[0];
+            run_slice(&db, &settings, agent).await.unwrap();
+            return;
+        }
         let schema = format!("harness_{}", Source::initial().id.simple());
         let sep = if url.contains('?') { '&' } else { '?' };
         let db = Database::connect(&format!("{url}{sep}options[search_path]={schema}"), 4)
@@ -581,8 +589,7 @@ mod context_tests {
                     {"id":"draw","type":"function","function":{"name":"write_file","arguments":json!({"path":"demo.svg","content":r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#}).to_string()}},
                     {"id":"see","type":"function","function":{"name":"view_image","arguments":json!({"path":"demo.svg"}).to_string()}}
                 ]}})
-            }else{
-                assert_eq!(m.len(),8);
+            }else if m.len()==8 {
                 assert_eq!(m[6]["tool_call_id"],"see");
                 assert_eq!(m[7]["role"],"user");
                 assert!(m[7]["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
@@ -590,6 +597,13 @@ mod context_tests {
                 assert_eq!(m[3]["tool_call_id"],"w");
                 assert_eq!(m[4]["tool_call_id"],"r");
                 assert!(m[4]["content"].as_str().unwrap().contains("测试"));
+                json!({"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[
+                    {"id":"edit","type":"function","function":{"name":"edit_file","arguments":json!({"path":"demo.txt","old":"测试","new":"已修改"}).to_string()}},
+                    m[2]["tool_calls"][0]
+                ]}})
+            }else{
+                assert!(m[2]["content"].as_str().unwrap().contains("已处理"));
+                assert_eq!(m.last().unwrap()["tool_call_id"],"edit");
                 json!({"finish_reason":"stop","message":{"content":"完成"}})
             };
             Json(json!({"choices":[choice],"usage":{"prompt_tokens":3,"completion_tokens":2}}))
@@ -647,7 +661,23 @@ mod context_tests {
         db.pause(employee, id).await.unwrap();
         db.resume(employee, id).await.unwrap();
         assert!(db.check_execution(&old).await.is_err());
-        run_slice(&db, &settings, agent.id).await.unwrap();
+        let child = tokio::process::Command::new(env::current_exe().unwrap())
+            .arg("offline_employee_executes_tools_and_resumes_after_pause")
+            .env("TEST_HARNESS_CHILD", "1")
+            .env(
+                "TEST_DATABASE_URL",
+                format!("{url}{sep}options[search_path]={schema}"),
+            )
+            .env("RUNTIME_MODEL_URL", format!("http://{addr}/"))
+            .env("RUNTIME_MODEL", "mock")
+            .env("RUNTIME_MODEL_KEY", "")
+            .env("RUNTIME_REASONING_EFFORT", "high")
+            .env("RUNTIME_HARNESS", "files")
+            .env("RUNTIME_TOOL_ROUNDS", "1")
+            .status()
+            .await
+            .unwrap();
+        assert!(child.success());
         let status = db.status(employee, id).await.unwrap().unwrap();
         assert_eq!(status.state, "waiting");
         assert!(status.progress.is_empty());
@@ -669,12 +699,16 @@ mod context_tests {
         db.resume(employee, id).await.unwrap();
         run_slice(&db, &settings, agent.id).await.unwrap();
         let status = db.status(employee, id).await.unwrap().unwrap();
+        assert_eq!(status.state, "waiting");
+        db.resume(employee, id).await.unwrap();
+        run_slice(&db, &settings, agent.id).await.unwrap();
+        let status = db.status(employee, id).await.unwrap().unwrap();
         assert_eq!(status.state, "done");
         assert_eq!(status.progress, "完成");
-        assert_eq!((status.input_tokens, status.output_tokens), (6, 4));
+        assert_eq!((status.input_tokens, status.output_tokens), (9, 6));
         assert_eq!(
             db.work_files(employee, task.id).await.unwrap()[0]["files"]["demo.txt"],
-            "测试"
+            "已修改"
         );
         server.abort();
         db.pool()
