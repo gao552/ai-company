@@ -3,7 +3,7 @@
 //! Designed so DSH Desktop, Antigravity (`agy`), Codex (`codex`), and offline
 //! mock backends share the exact same scheduling and capability-isolation
 //! interface without leaking vendor details into `apps/server`.
-use crate::Files;
+use crate::{artifact_store::ManifestRef, Files};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,12 @@ pub struct RuntimeSession {
     pub usage_offset: u64,
     #[serde(default)]
     pub files: Files,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_manifest_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_manifest: Option<ManifestRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_store_root: Option<String>,
 }
 
 impl RuntimeSession {
@@ -77,6 +83,15 @@ impl RuntimeSession {
         if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
             if let Ok(files) = serde_json::from_value(val["files"].clone()) {
                 s.files = files;
+            }
+            if let Some(mid) = val["latest_manifest_id"].as_str() {
+                s.latest_manifest_id = Some(mid.to_owned());
+            }
+            if let Ok(mref) = serde_json::from_value(val["latest_manifest"].clone()) {
+                s.latest_manifest = Some(mref);
+            }
+            if let Some(root) = val["artifact_store_root"].as_str() {
+                s.artifact_store_root = Some(root.to_owned());
             }
         }
         s

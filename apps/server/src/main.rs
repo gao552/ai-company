@@ -130,6 +130,81 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("artifact") {
+        let resolve_store =
+            |project: Option<&str>| -> Result<ai_company_harness::artifact_store::ArtifactStore> {
+                if let Some(pid) = project {
+                    let pstore = ai_company_harness::project_store::ProjectStore::from_env()?;
+                    let (layout, _) = pstore.load_metadata(pid)?;
+                    ai_company_harness::artifact_store::ArtifactStore::new(layout.artifacts_dir)
+                } else {
+                    let fallback = std::env::current_dir()
+                        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                        .join("target")
+                        .join("artifacts");
+                    ai_company_harness::artifact_store::ArtifactStore::from_env_or(fallback)
+                }
+            };
+        let mut project_id: Option<String> = None;
+        let mut positional = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            if args[i] == "--project" {
+                project_id = Some(
+                    args.get(i + 1)
+                        .context("--project requires a project id")?
+                        .clone(),
+                );
+                i += 2;
+            } else {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+        let store = resolve_store(project_id.as_deref())?;
+        match args.get(1).map(String::as_str) {
+            Some("capture") => {
+                let dir = positional
+                    .first()
+                    .map(std::path::PathBuf::from)
+                    .context("usage: artifact capture <dir> [--project <id>]")?;
+                let manifest = store.capture_directory(
+                    &dir,
+                    &ai_company_harness::artifact_store::CaptureOptions::default(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            }
+            Some("verify") => {
+                let mid = positional
+                    .first()
+                    .context("usage: artifact verify <manifest_id> [--project <id>]")?;
+                let report = store.verify_manifest(mid)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Some("materialize") => {
+                let mid = positional
+                    .first()
+                    .context("usage: artifact materialize <manifest_id> <dest_dir> [--project <id>]")?;
+                let dest = positional
+                    .get(1)
+                    .map(std::path::PathBuf::from)
+                    .context("usage: artifact materialize <manifest_id> <dest_dir> [--project <id>]")?;
+                let report = store.materialize_manifest(mid, &dest)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Some("inspect") => {
+                let mid = positional
+                    .first()
+                    .context("usage: artifact inspect <manifest_id> [--project <id>]")?;
+                let manifest = store.load_manifest(mid)?;
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            }
+            _ => anyhow::bail!(
+                "usage: artifact <capture <dir> | verify <manifest_id> | materialize <manifest_id> <dest_dir> | inspect <manifest_id>> [--project <id>]"
+            ),
+        }
+        return Ok(());
+    }
     if args == ["probe-tools"] {
         let all_godot = ai_company_harness::godot::discover_all_godot(None, &[]).await;
         let selected = ai_company_harness::godot::discover_godot(None, &[], None).await;

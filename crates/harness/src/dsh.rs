@@ -13,6 +13,7 @@
 //!   directory preparation, Job Object process-tree cleanup, and workspace collection.
 use crate::{
     acp::{AcpLaunchSpec, AcpPool},
+    artifact_store::{ArtifactStore, CaptureOptions},
     godot,
     process_guard::ProcessTreeGuard,
     runtime::{
@@ -51,6 +52,7 @@ pub struct DshConfig {
     pub bin_js_url: String,
     pub workspace_root: PathBuf,
     pub temp_root: Option<PathBuf>,
+    pub artifacts_root: Option<PathBuf>,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -350,6 +352,10 @@ impl DshHarness {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
+        let artifacts_root = env::var("AI_COMPANY_ARTIFACTS_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         let permission_mode = env::var("RUNTIME_DSH_PERMISSION_MODE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -377,6 +383,7 @@ impl DshHarness {
             bin_js_url,
             workspace_root,
             temp_root,
+            artifacts_root,
             base_url: openai_base_url(endpoint),
             model,
             api_key,
@@ -402,6 +409,14 @@ impl DshHarness {
 
     pub fn config(&self) -> &DshConfig {
         &self.config
+    }
+
+    pub fn artifact_store(&self) -> Result<ArtifactStore> {
+        if let Some(root) = &self.config.artifacts_root {
+            ArtifactStore::new(root.clone())
+        } else {
+            ArtifactStore::for_workspace_root(&self.config.workspace_root)
+        }
     }
 
     /// Lazily discover and cache verified local tools (e.g. Godot) for employee
@@ -825,14 +840,32 @@ impl DshHarness {
         session.workspace_dir = Some(ws_dir.to_string_lossy().into_owned());
         session.home_dir = Some(dsh_home_dir.to_string_lossy().into_owned());
 
-        // Restore any previously stored workspace files if starting fresh.
-        if session.external_session_id.is_none() && !session.files.is_empty() {
-            for (rel, content) in &session.files {
-                if let Some(target) = safe_join(&ws_dir, rel) {
-                    if let Some(parent) = target.parent() {
-                        let _ = fs::create_dir_all(parent);
+        // Restore any previously stored workspace snapshot (full binary manifest
+        // preferred, falling back to inline UTF-8 text files) if starting fresh.
+        if session.external_session_id.is_none() {
+            let mut restored_from_manifest = false;
+            if let Some(manifest_id) = session.latest_manifest_id.as_deref() {
+                let store = match session.artifact_store_root.as_deref() {
+                    Some(root) => ArtifactStore::new(PathBuf::from(root)),
+                    None => self.artifact_store(),
+                };
+                if let Ok(store) = store {
+                    store
+                        .materialize_manifest(manifest_id, &ws_dir)
+                        .with_context(|| {
+                            format!("还原工作区目录快照失败（manifest={manifest_id}）")
+                        })?;
+                    restored_from_manifest = true;
+                }
+            }
+            if !restored_from_manifest && !session.files.is_empty() {
+                for (rel, content) in &session.files {
+                    if let Some(target) = safe_join(&ws_dir, rel) {
+                        if let Some(parent) = target.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&target, content);
                     }
-                    let _ = fs::write(&target, content);
                 }
             }
         }
@@ -1084,6 +1117,18 @@ impl DshHarness {
             bail!("DSH headless failed: {detail}");
         }
 
+        // Capture the complete directory snapshot (all files, including binaries,
+        // >128 files, >4 MiB single file, >16 MiB total) into the content-addressed
+        // artifact store so NO project file is ever silently dropped.
+        let store = self.artifact_store()?;
+        let manifest = store
+            .capture_directory(&ws_dir, &CaptureOptions::default())
+            .context("捕获工作区完整目录快照失败")?;
+        session.artifact_store_root = Some(store.root().to_string_lossy().into_owned());
+        session.latest_manifest_id = Some(manifest.manifest_id.clone());
+        session.latest_manifest = Some(manifest.to_ref());
+        // Retain small UTF-8 text files inline for backward compatibility with
+        // inline text/SVG workflows; authoritative complete delivery uses the manifest.
         session.files = collect_workspace_files(&ws_dir)?;
         Ok(RuntimeOutcome {
             text: final_text,
@@ -1900,6 +1945,7 @@ mod tests {
             bin_js_url: "file:///fake/bin.js".into(),
             workspace_root: env::temp_dir().join("dsh-cfg-ws"),
             temp_root: None,
+            artifacts_root: None,
             base_url: "http://127.0.0.1:18000/v1".into(),
             model: "deepseek-v4.1-flash".into(),
             api_key: None,
@@ -1977,6 +2023,7 @@ mod tests {
             bin_js_url: "file:///fake/bin.js".into(),
             workspace_root: root.join("ws_root"),
             temp_root: None,
+            artifacts_root: None,
             base_url: "http://127.0.0.1:18000/v1".into(),
             model: "mock".into(),
             api_key: None,
@@ -2042,6 +2089,7 @@ mod tests {
             bin_js_url,
             workspace_root: ws_root.clone(),
             temp_root: None,
+            artifacts_root: None,
             base_url: "http://127.0.0.1:18000/v1".into(),
             model: "mock".into(),
             api_key: None,
