@@ -822,6 +822,20 @@ async fn reference_contracts_tiered_brief_and_bounded_rework_context() {
             manager_id: Some(boss),
             ..root
         };
+        // This test uses synthetic references to exercise the binding protocol.
+        struct Fixture;
+        impl ai_company_application::delivery::OutputStore for Fixture {
+            fn freeze(
+                &self,
+                _: Option<uuid::Uuid>,
+                _: &serde_json::Value,
+                v: &serde_json::Value,
+            ) -> Option<serde_json::Value> {
+                Some(v.clone())
+            }
+        }
+        let configured = db.clone().with_output_store(std::sync::Arc::new(Fixture));
+        let db = &configured;
         let (art_agent, a) = org.hire(profile("美术"), hire).await.unwrap();
         let (dev_agent, d) = org.hire(profile("程序"), hire).await.unwrap();
         let (art_emp, dev_emp) = (a.snapshot().id, d.snapshot().id);

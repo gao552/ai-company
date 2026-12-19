@@ -13,6 +13,13 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 .materialBar,.materialRow{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:9px 0}.materialBar input{max-width:250px}.materialRow label{display:flex;align-items:center;gap:8px;margin:0;overflow-wrap:anywhere}.materialRow input{width:auto;flex:none}.materialRow small{overflow-wrap:anywhere}.materialRow button,.mine .materialLink{font-size:13px;overflow-wrap:anywhere;white-space:normal}.mine .materialLink{color:inherit;text-decoration:underline}
 #materialViewer{width:min(1000px,94vw);max-height:90vh;overflow:auto}#materialViewer img{display:block;width:100%;max-height:64vh;object-fit:contain;background:#101521;border-radius:8px}#materialViews figure{margin:16px 0}#materialViews figcaption{margin:6px 0;font-size:13px}#materialExcerpt{white-space:pre-wrap;overflow-wrap:anywhere}#materialTitle{overflow-wrap:anywhere}
 #audience{display:flex;flex-wrap:wrap;gap:5px 15px;margin:8px 0}#audience label,.materialBar label{display:inline-flex;gap:5px;align-items:center;margin:0}#audience input,.materialBar input[type=checkbox]{width:auto}.opinion{margin:12px 0;padding:12px;border:1px solid #dde2e6;border-radius:10px}.opinion .body{margin:6px 0}
+#teamCard summary,.teamSettings summary{cursor:pointer;color:var(--green);font-weight:600}
+.teamFields{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));margin:10px 0}
+.teamFields label{margin:0}.teamFields select,.teamFields input{width:100%;min-width:0;margin-top:5px}
+.teamChoices{display:flex;gap:5px 14px;flex-wrap:wrap;margin:12px 0}.teamChoices label{display:flex;margin:0;align-items:center;gap:5px;overflow-wrap:anywhere}.teamChoices input{width:auto}
+.projectLine{padding:10px 0;border-top:1px solid var(--line);display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap;overflow-wrap:anywhere}.projectLine b{margin-right:auto}
+#teamCard details{margin-top:14px}.projectPanel{margin:10px 0;background:#f4f7f6;border-radius:10px;padding:12px}
+#teamCard .actions,#newProject .actions{flex-wrap:wrap}.projectPanel small{display:block}
 </style>
 <header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span id="modelBadge" class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>关闭公司</button></div></div></header>
 <main class="wrap">
@@ -33,7 +40,40 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <div class="actions"><small>先保存编制。招聘和培训由你另行启动。</small><button class="primary" id="createCompany">成立公司</button></div></div>
 <div class="card" hidden id="formation"><div class="between"><h2>负责人到岗情况</h2><span id="qualified" class="label"></span></div>
 <div id="seats"></div><div class="actions" id="startHiring"><small>总负责人通过考核后，各部门负责人开始培训。将调用模型。</small><button id="recruit" class="primary">招聘并培训负责人</button></div></div>
-<div class="card" id="newProject" hidden><h2>新项目</h2><label for="projectId">项目 ID · 留空自动生成</label><input id="projectId" placeholder="项目独立保存，沿用本公司员工"></div>
+<div class="card" id="newProject" hidden><h2>新项目</h2><label for="projectId">项目 ID · 留空自动生成</label><input id="projectId" placeholder="项目独立保存，沿用本公司员工">
+<div class="teamFields"><label>项目负责人<select id="leadPicker"></select></label></div>
+<details class="teamSettings"><summary>选择本部门初始成员</summary>
+<div id="initialTeam" class="teamChoices"></div></details>
+<div class="actions"><small>组队限本部门。其他部门可受邀讨论、提供协助，也可独立承接工作。</small><button id="createProject">仅建立项目</button></div></div>
+<div class="card" id="teamCard" hidden>
+<div class="between"><h2>项目团队与资料</h2><small id="projectCaption"></small></div>
+<details><summary id="workspaceTitle">共享工作区</summary>
+<p><small>项目总目录</small><br><code id="sharedPath" style="overflow-wrap:anywhere"></code></p>
+<div id="folders"></div><small>各部门和小组自行管理文件及版本。只有明确提交的成果才会交接。</small></details>
+<div id="roundPanel" hidden>
+<div class="between"><h3>需求与阶段交付</h3><button id="revise"></button></div>
+<div id="stages"></div>
+<details><summary id="issuesTitle">问题记录</summary>
+<div id="issues"></div><div class="actions"><select id="issueTask" aria-label="关联任务"></select><button id="reportIssue">登记问题</button></div>
+</details></div>
+<details><summary id="teamCaption">项目团队</summary>
+<div id="teamList"></div>
+<div id="supportPanel" hidden><h3>协助请求</h3><small>协助不改变任务归属。答复内容仅发给请求人。</small><div id="supportList"></div></div>
+<div class="projectPanel">
+<div class="teamFields"><label>部门内向谁汇报<select id="reportPicker"></select></label><label>同部门员工<select id="memberPicker"></select></label>
+<label>支援时长（分钟）<input type="number" id="support" min="1" step="1" placeholder="留空为正式成员"></label></div>
+<small>组内临时支援到期退出，只读指定资料。跨部门协助单独处理，不获得组员资格。</small>
+<div class="actions"><button id="inviteMember">发送邀请</button><button id="addMember">直接加入</button></div></div></details>
+<details><summary id="libraryCaption">项目资料库</summary>
+<div id="libraryList"></div><div class="projectPanel">
+<div class="materialBar"><button id="uploadProject">上传文件</button><small id="uploadStatus"></small></div>
+<div class="teamFields"><label>选取已上传文件<select id="libraryFile"></select></label>
+<label>发布方式<select id="docPicker"></select></label></div>
+<div class="teamFields"><label>资料标题<input id="docTitle" maxlength="200" placeholder="默认为原文件名"></label>
+<label>分类<input id="category" maxlength="200" placeholder="可自行命名"></label>
+<label>可见范围<select id="docAudience"><option value="team">全体正式成员（含后续加入者）</option><option value="named">仅指定成员</option></select></label></div>
+<div class="teamChoices" id="docReaders" hidden></div>
+<div class="actions"><small>每次发布生成独立版本，已派发的任务继续使用原版本。</small><button id="publishMaterial">发布资料</button></div></div></details></div>
 <div class="card" id="opinionCard" hidden><div class="between"><h2>独立征询</h2><small id="opinionCount"></small></div><div id="opinions"></div></div>
 <div class="card" id="chat" hidden><div class="between panelTitle"><h2>会议记录</h2><small id="turns"></small></div><div class="scroll" id="messages"></div></div>
 <div class="card compose" id="composer">
@@ -69,12 +109,14 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 </aside></div>
 <footer id="foot">仅在本机运行 · 会议不会自动转入执行 · 招聘及最终验收由你确认</footer>
 </main>
-<dialog id="form"><div class="between"><h2>确认下达任务</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div><p class="muted">执行只使用下方确认的内容。需要保留的会议结论请写入需求。</p>
+<dialog id="form"><div class="between"><h2 id="releaseHeading">确认下达任务</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div><p class="muted">执行只使用下方确认的内容。需要保留的会议结论请写入需求。</p>
+<label id="changeLabel" hidden>变更原因<input id="changeReason" maxlength="4000"></label>
 <label for="goal">任务名称</label><input id="goal" placeholder="例如：制作一张精细的 SVG 插画">
 <label for="req">最终需求与会议结论</label><textarea rows="7" id="req"></textarea>
 <label for="outputs">交付项 · 多项用逗号分隔</label><input id="outputs" value="成果">
+<div id="bindingPanel" hidden><label>绑定项目资料版本</label><small>勾选后作为任务输入。下级员工领取时仍须有相应阅读权限。</small><div id="bindingPicker" class="teamChoices"></div></div>
 <label for="criteria">验收条件</label><input id="criteria" value="满足原始需求，交付内容完整可用">
-<div class="actions"><button onclick="this.closest('dialog').close()">返回会议</button><button id="confirm" class="primary">确认下达</button></div></dialog>
+<div class="actions"><button onclick="this.closest('dialog').close()">取消</button><button id="confirm" class="primary">确认下达</button></div></dialog>
 <dialog id="workStyle">
 <div class="between"><h2 id="workName">工作安排</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div>
 <p class="muted" id="workRole"></p>
@@ -83,20 +125,24 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <p role="alert" id="styleError"></p>
 <div class="actions"><button class="primary" id="saveStyle">保存工作安排</button></div>
 </dialog>
+<dialog id="accessDialog"><div class="between"><h2 id="accessTitle">版本授权</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div>
+<div class="teamFields"><label>可见范围<select id="accessMode"><option value="team">全体正式成员</option><option value="named">仅指定成员</option></select></label></div>
+<div class="teamChoices" id="accessReaders"></div><small>仅调整本版本。所有者和发布人保留访问权，已有的会议授权独立生效。不能收回未完成任务所需的阅读权限。</small>
+<div class="actions"><button class="primary" id="saveAccess">保存授权</button></div></dialog>
 <dialog id="materialViewer" aria-labelledby="materialTitle"><div class="between panelTitle"><h2 id="materialTitle">会议资料</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div><div id="materialExcerpt"></div><div id="materialViews"></div></dialog>
 <dialog id="viewer"><div class="between panelTitle"><h2>交付快照</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div><div id="files"></div></dialog>
 <script>
 const $=id=>document.getElementById(id), show=(id,b)=>$(id).hidden=!b, txt=(id,t)=>$(id).textContent=t;
 let state={phase:'idle'},busy=false,polling=false,harnessSynced=false;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const names={agenda:'个人工作',iterate:'重新执行',iteration_requested:'发起迭代',kickoff:'部门启动会',meeting:'启动会发言',plan:'规划分工',execute:'执行任务',review:'验收',unblock:'处理阻塞',integrate:'整合',reflect:'总结',proposed:'待接单',working:'执行中',submitted:'待验收',blocked:'已阻塞',completed:'已通过',queued:'等待前序发言',ready:'待调度或处理中',done:'已完成',failed:'失败',waiting:'等待中',propose:'派发任务',accept:'接单',approve:'通过验收',return:'退回整改',block:'报告阻塞',resolve:'解除阻塞',submit:'提交成果',kickoff_minutes:'会议纪要',staffed:'人员到岗',resume:'恢复任务',bind_input:'绑定输入'};
+const names={append_task:'追加任务',requirement_changed:'需求变更',agenda:'个人工作',iterate:'重新执行',iteration_requested:'发起迭代',kickoff:'部门启动会',meeting:'启动会发言',plan:'规划分工',execute:'执行任务',review:'验收',unblock:'处理阻塞',integrate:'整合',reflect:'总结',proposed:'待接单',working:'执行中',submitted:'待验收',blocked:'已阻塞',completed:'已通过',queued:'等待前序发言',ready:'待调度或处理中',done:'已完成',failed:'失败',waiting:'等待中',propose:'派发任务',accept:'接单',approve:'通过验收',return:'退回整改',block:'报告阻塞',resolve:'解除阻塞',submit:'提交成果',kickoff_minutes:'会议纪要',staffed:'人员到岗',resume:'恢复任务',bind_input:'绑定输入'};
 const title=k=>names[k]||k, name=id=>esc(state.people?.[id]?.name||'主持人');
 const stamp=t=>new Date(t).toLocaleTimeString('zh-CN',{hour12:false});
 async function api(action,payload={}){
  const r=await fetch('/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-Room':'__SESSION__'},body:JSON.stringify(payload)});
  const data=await r.json();if(!r.ok)throw Error(data.error||'连接已失效，请刷新页面');return data;
 }
-function error(e){txt('error',e.message);show('error',true);if($('form').open)alert(e.message)}
+function error(e){txt('error',e.message);show('error',true);if($('form').open||$('accessDialog').open)alert(e.message)}
 async function act(action,payload={}){
  if(busy)return;busy=true;show('error',false);
  document.querySelectorAll('button').forEach(b=>b.disabled=true);
@@ -104,10 +150,13 @@ async function act(action,payload={}){
  try{
   const next=await api(action,payload);
   if(['consult','speak','archive'].includes(action)){selectedMaterials.clear();$('allowSharing').checked=false}
-  if(action=='archive')$('audience')._last=null;
+  if(action=='project-member'&&payload.action==='access')$('accessDialog').close();
   if(action=='speak'||action=='consult')$('text').value='';
   if(action=='archive'){for(const id of ['text','projectId','req','goal'])$(id).value='';$('outputs').value='成果';$('criteria').value='满足原始需求，交付内容完整可用'}
-  if(action=='release')$('form').close();
+  if(['release','revision'].includes(action))$('form').close();
+  if(action=='publish-material'){for(const id of ['docTitle','category','libraryFile','docPicker'])$(id).value='';$('docAudience').value='team'}
+  if(action=='project-member')$('support').value='';
+  if(action=='archive'){for(const id of ['leadPicker','initialTeam','audience','docReaders','bindingPicker'])$(id)._last=null}
   if(action=='stop'){location.reload();return}
   state=next;
  }catch(e){error(e)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);draw()}
@@ -182,6 +231,129 @@ function drawTraining(records,jobs){
  show('training',!!records.length);
 }
 const selectedMaterials=new Set();
+const chosen=id=>Array.from($(id).querySelectorAll('input:checked'),e=>e.value);
+const option=(key,text)=>'<option value="'+esc(key)+'">'+esc(text)+'</option>';
+const check=(key,text)=>'<label><input type="checkbox" value="'+esc(key)+'">'+esc(text)+'</label>';
+const currentFile=id=>[...(state.materials||[]),...(state.team?.library||[])].find(m=>m.id===id);
+function projectFields(){
+ return {project_id:$('projectId').value,project_lead:$('leadPicker').value||null,team_members:chosen('initialTeam')};
+}
+function drawProject(){
+ const people=Object.entries(state.people||{}),t=state.team;
+ if(state.phase==='company'&&state.ready){
+  const preferred=state.company_director||state.director;
+  people.sort(([a],[b])=>Number(b===preferred)-Number(a===preferred));
+  render('leadPicker',people.map(([id,p])=>option(id,p.name)).join(''));
+  const lead=$('leadPicker').value,dept=state.people[lead]?.dept;
+  render('initialTeam',people.filter(([id,p])=>dept&&p.dept===dept&&id!==lead).map(([id,p])=>check(id,p.name)).join('')||'<small>本部门暂无其他在职员工，可以先由负责人建组。</small>');
+ }
+ show('teamCard',!!t);show('bindingPanel',!!t?.library.length);
+ if(!t)return;
+ txt('sharedPath',state.shared_workspace||'');
+ const folders=t.workspaces||[];
+ txt('workspaceTitle','共享工作区 · '+folders.length+' 个目录');
+ render('folders',folders.map(f=>'<div class="projectLine"><b>'+esc(f.department)+(f.group_lead?' · '+name(f.group_lead)+' 小组':'')+'</b><small style="overflow-wrap:anywhere">'+esc(f.path)+'</small></div>').join(''));
+ drawStages(t);
+ const active=t.members.filter(m=>m.status==='active'),team=active.filter(m=>!m.support_until);
+ const status={invited:'待接受',expired:'支援到期',inactive:'任职已停用',active:'在组'};
+ txt('projectCaption',t.name+' · '+(state.people[t.lead]?.name||'负责人未到岗'));
+ txt('teamCaption',new Set(team.map(m=>m.department_id)).size+' 个部门 · '+team.length+' 名正式成员，'+(active.length-team.length)+' 名临时支援');
+ render('teamList',t.members.map(m=>'<div class="projectLine"><b>'+esc(m.name)+'</b><small>'+
+  esc(m.department)+' · '+(m.employee===t.lead?'项目负责人':!m.reports_to?'部门负责人':esc(status[m.status])+' · 向 '+name(m.reports_to)+' 汇报')+
+  (m.support_until?' · 支援至 '+esc(new Date(m.support_until).toLocaleString('zh-CN')):'')+'</small>'+
+  (!m.reports_to?'':'<button class="link" data-remove-member="'+esc(m.employee)+'">移出</button>')+'</div>').join(''));
+ render('reportPicker',team.map(m=>option(m.employee,m.department+' · '+m.name)).join(''));
+ const dept=team.find(m=>m.employee===$('reportPicker').value)?.department_id;
+ render('memberPicker',people.filter(([id,p])=>dept&&p.dept===dept&&!t.members.some(m=>m.employee===id&&m.status!=='expired')).map(([id,p])=>option(id,p.name)).join('')||option('','暂无可加入的同部门员工'));
+ for(const id of ['inviteMember','addMember'])$(id).disabled=!$('memberPicker').value||!$('reportPicker').value;
+ const help=state.support||[];
+ show('supportPanel',help.length>0);
+ const outcomes={done:'已回复',cancelled:'已婉拒',obsolete:'已失效',checking:'核查中',pending:'等待答复'};
+ render('supportList',help.map(h=>'<div class="projectLine"><b>'+name(h.actor)+' 请求 '+name(h.helper)+' 协助</b><small>'+esc(outcomes[h.status]||h.status)+' · 截止 '+esc(new Date(h.until).toLocaleString('zh-CN'))+'</small></div>').join(''));
+ const seen=new Set(),latest=t.library.filter(d=>!seen.has(d.document)&&seen.add(d.document));
+ txt('libraryCaption','项目资料库 · '+latest.length+' 份资料，'+t.library.length+' 个版本');
+ render('libraryList',t.library.map(d=>'<div class="projectLine"><b>'+esc(d.title)+' · v'+d.revision+'</b><small>'+
+   esc(d.category||'未分类')+' · '+(d.restricted?'指定成员':'全体正式成员')+'</small>'+materialButtons(d,d.name)+'<button class="link" data-grant="'+esc(d.id)+'">授权</button></div>' ).join(''));
+ render('libraryFile',(state.materials||[]).filter(m=>!t.library.some(d=>d.id===m.id)).map(m=>option(m.id,m.name+' · '+m.sha256.slice(0,7))).join(''));
+ render('docPicker',option('','新建资料')+latest.map(d=>option(d.document,d.title+' · 更新 v'+d.revision)).join(''));
+ render('docReaders',active.map(m=>check(m.employee,m.name)).join(''));
+ show('docReaders',$('docAudience').value==='named');
+ $('publishMaterial').disabled=!$('libraryFile').value;
+ render('bindingPicker',t.library.filter(d=>!d.restricted||d.readers?.includes(t.lead)||d.publisher===t.lead)
+  .map(d=>check(d.id,d.title+' · v'+d.revision+(d.restricted?'（指定成员）':''))).join(''));
+}
+function currentRoot(){return (state.tasks||[]).find(t=>!t.parent)}
+function drawStages(t){
+ const root=currentRoot(),visible=state.phase==='running'&&!!root;
+ show('roundPanel',visible);if(!visible)return;
+ const done=root.state==='completed',issues=t.issues||[];
+ txt('revise',done?'开始下一阶段':'变更需求');
+ $('revise').disabled=busy||!['completed','working'].includes(root.state);
+ render('stages',(t.stages||[]).map(v=>'<div class="projectLine"><b>v'+esc(v.revision)+' · '+esc(v.title)+'</b><small>'+
+   (v.id===t.selected_stage?'当前验收版本':esc(names[v.state]||v.state))+(v.digest?' · '+esc(v.digest.slice(0,10)):'')+'</small>'+
+   (done&&v.id!==t.selected_stage&&v.state==='completed'?'<button class="link" data-restore="'+esc(v.id)+'">恢复此版本</button>':'')+'</div>').join(''));
+ txt('issuesTitle','问题记录 · '+issues.filter(i=>!i.resolved_at).length+' 项待处理');
+ render('issues',issues.map(i=>'<div class="projectLine"><b>'+esc(i.description)+'</b><small>'+name(i.responsible)+' · '+(i.resolved_at?'已关闭':'待处理')+'</small>'+
+  (i.resolved_at?'':'<button class="link" data-resolve="'+esc(i.id)+'">关闭问题</button>')+'</div>').join(''));
+ render('issueTask',state.tasks.map(v=>option(v.id,v.title)).join(''));
+}
+$('reportIssue').onclick=()=>{
+ const description=prompt('记录发现的问题，交给关联任务的负责人处理。')?.trim();
+ if(description)act('iteration',{action:'report',task_id:$('issueTask').value,description})
+};
+$('issues').onclick=e=>{
+ const issue=e.target.dataset.resolve;if(!issue)return;
+ const note=prompt('请填写处理结果')?.trim();if(note)act('iteration',{action:'resolve',issue,note})
+};
+$('stages').onclick=e=>{
+ const stage=e.target.dataset.restore;if(!stage)return;
+ const reason=prompt('切换当前验收版本及下一阶段的依据。共享目录和后续历史均保留。请填写原因。')?.trim();
+ if(reason)act('iteration',{action:'restore',stage,current:state.team.selected_stage,reason})
+};
+$('leadPicker').onchange=drawProject;
+$('reportPicker').onchange=drawProject;
+$('createProject').onclick=()=>act('new-project',projectFields());
+$('docAudience').onchange=drawProject;
+$('docPicker').onchange=()=>{
+ const d=state.team.library.find(d=>d.document===$('docPicker').value);
+ $('docTitle').value=d?.title||'';$('category').value=d?.category||'';
+ $('docAudience').value=d?.restricted?'named':'team';
+ for(const c of $('docReaders').querySelectorAll('input'))c.checked=!!d?.readers?.includes(c.value);
+ drawProject();
+};
+function changeTeam(action){
+ const v=$('support').value;
+ if(v&&(!Number.isInteger(+v)||+v<1))return error(Error('支援时长需为正整数分钟'));
+ act('project-member',{action,employee:$('memberPicker').value,reports_to:$('reportPicker').value,support_minutes:v?+v:null});
+}
+$('inviteMember').onclick=()=>changeTeam('invite');
+$('addMember').onclick=()=>changeTeam('assign');
+$('teamList').onclick=e=>{
+ const id=e.target.dataset.removeMember;
+ if(id&&confirm('移出项目会收回项目资料访问权限。确定继续？'))act('project-member',{action:'remove',employee:id});
+};
+let editingAccess;
+$('libraryList').onclick=e=>{
+ const id=e.target.dataset.grant;if(!id||busy)return;
+ editingAccess=state.team.library.find(d=>d.id===id);
+ txt('accessTitle',editingAccess.title+' · v'+editingAccess.revision);
+ $('accessMode').value=editingAccess.restricted?'named':'team';
+ $('accessReaders').innerHTML=state.team.members.filter(m=>m.status==='active').map(m=>check(m.employee,m.name)).join('');
+ for(const c of $('accessReaders').querySelectorAll('input'))c.checked=!!editingAccess.readers?.includes(c.value);
+ $('accessMode').onchange();$('accessDialog').showModal();
+};
+$('accessMode').onchange=()=>show('accessReaders',$('accessMode').value==='named');
+$('saveAccess').onclick=()=>{
+ const audience=$('accessMode').value==='team'?{type:'team'}:{type:'named',employees:chosen('accessReaders')};
+ act('project-member',{action:'access',material:editingAccess.id,expected:editingAccess.audience_version,audience});
+};
+$('publishMaterial').onclick=()=>{
+ const material=$('libraryFile').value,doc=state.team.library.find(d=>d.document===$('docPicker').value);
+ const readers=$('docAudience').value==='named'?chosen('docReaders'):null;
+ if(readers&&!readers.length)return error(Error('请选择获准查看的成员'));
+ act('publish-material',{material,document:doc?.document||null,expected:doc?.revision||0,
+  title:$('docTitle').value.trim()||currentFile(material).name,category:$('category').value.trim(),readers});
+};
 function materialButtons(m,label){
  const view=m.chars||m.labels.length?'<button class="link materialLink" data-preview="'+esc(m.id)+'">预览</button>':'';
  return view+' <button class="link materialLink" data-download="'+esc(m.id)+'">'+esc(label)+' ↓</button>';
@@ -192,9 +364,9 @@ $('materialViewer').onclose=()=>{
  $('materialViews').replaceChildren();txt('materialExcerpt','');
 };
 async function previewMaterial(id){
- const file=state.materials.find(m=>m.id===id);if(!file)return;
+ const file=currentFile(id);if(!file)return;
  const {excerpt,previews}=await api('material-preview',{id});
- if(!state.materials?.some(m=>m.id===id)||$('materialViewer').open)return;
+ if(!currentFile(id)||$('materialViewer').open)return;
  txt('materialTitle',file.name+' · 共享预览');txt('materialExcerpt',excerpt);
  for(const frame of previews){
   const fig=document.createElement('figure'),img=document.createElement('img'),caption=document.createElement('figcaption');
@@ -222,7 +394,9 @@ $('materialList').onchange=e=>{
  if(c.checked)selectedMaterials.add(c.value);else selectedMaterials.delete(c.value);
  draw();
 };
-$('attach').onclick=()=>$('materialFile').click();
+let publishing=false;
+$('attach').onclick=()=>{publishing=false;$('materialFile').click()};
+$('uploadProject').onclick=()=>{publishing=true;$('materialFile').click()};
 $('materialFile').onchange=async e=>{
  const files=Array.from(e.target.files);e.target.value='';
  if(busy||!files.length)return;
@@ -231,10 +405,12 @@ $('materialFile').onchange=async e=>{
  try{
   for(const f of files){
    if(!f.size||f.size>64*1024*1024)throw Error('请选择非空文件，每份最大 64 MiB');
-   txt('materialStatus','准备资料中… '+f.name);
+   txt(publishing?'uploadStatus':'materialStatus','准备资料中… '+f.name);
    const r=await fetch('/material',{method:'POST',body:f,headers:{'X-Room':'__SESSION__','X-Material-Name':encodeURIComponent(f.name),'X-Sample-Times':encodeURIComponent($('times').value)}});
    const data=await r.json();if(!r.ok)throw Error(data.error||'上传失败');
-   (state.materials??=[]).push(data);selectedMaterials.add(data.id);
+   (state.materials??=[]).push(data);
+   if(!publishing)selectedMaterials.add(data.id);
+   else {drawProject();$('libraryFile').value=data.id;txt('uploadStatus','已上传，请确认发布范围')}
   }
   $('times').value='';
  }catch(err){error(err)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);draw()}
@@ -244,7 +420,7 @@ document.addEventListener('click',async e=>{
  if(e.target.dataset.preview){try{await previewMaterial(e.target.dataset.preview)}catch(err){error(err)}return}
  const id=e.target.dataset.download;if(!id)return;
  try{
-  const m=state.materials.find(m=>m.id===id);
+  const m=currentFile(id);
   const r=await fetch('/material-file',{method:'POST',headers:{'X-Room':'__SESSION__','Content-Type':'application/json'},body:JSON.stringify({id})});
   if(!r.ok)throw Error('原件下载失败');
   const a=document.createElement('a');a.download=m.name;a.href=URL.createObjectURL(await r.blob());
@@ -252,6 +428,7 @@ document.addEventListener('click',async e=>{
  }catch(err){error(err)}
 });
 function draw(){
+ drawProject();
  const idle=state.phase=='idle', company=state.phase==='company', meeting=state.phase=='meeting', running=state.phase=='running';
  const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current&&j.purpose==='meeting'&&!j.meeting_id);
  const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id);
@@ -295,13 +472,13 @@ function draw(){
   show('startHiring',!state.ready&&!records.some(t=>t.leader&&t.state==='training'));
  }
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
- txt('peopleTitle',idle?'拟设岗位':company?'在职员工':running?'项目团队':'在职员工');
+ txt('peopleTitle',idle?'拟设岗位':'在职员工');
  txt('composeTitle',canStart?'发起征询或讨论':'补充议题');txt('send',pending?'等待回复…':'召集讨论　↗');
  const over=drawMaterials();
  $('send').disabled=over||(meeting&&pending);
  $('consult').disabled=over;
  $('release').disabled=meeting&&(!state.can_release||pending);
- txt('hint','征询只交给勾选人员，各自研究后回复。开会时按名单顺序发言，总负责人自动参加并最后总结。发送将调用模型，正式派工另行确认。');
+ txt('hint','征询只交给勾选人员，各自研究后回复。开会时按名单顺序发言，项目负责人自动参加并最后总结。参会不会改变团队名单。发送将调用模型，正式派工另行确认。');
  $('text').style.minHeight=meeting?'108px':'';if(meeting)$('text').placeholder='输入追问、补充要求或会议决定…';
  people();
  let liveSteps=0,liveIn=0,liveOut=0,liveCache=0;
@@ -407,13 +584,23 @@ $('clearAudience').onclick=()=>{for(const c of $('audience').querySelectorAll('i
 function submitTopic(action){
  const recipients=Array.from($('audience').querySelectorAll('input:checked'),c=>c.value);
  if(!recipients.length){error(Error('请先勾选本次参与人员'));return}
- act(action,{materials:[...selectedMaterials],recipients,text:$('text').value,project_id:$('projectId').value,
+ act(action,{...projectFields(),materials:[...selectedMaterials],recipients,text:$('text').value,
   allow_sharing:action==='consult'&&$('allowSharing').checked});
 }
 $('consult').onclick=()=>submitTopic('consult');
 $('send').onclick=()=>submitTopic('speak');
-$('release').onclick=()=>{if(!$('req').value)$('req').value=state.requirement;if(!$('goal').value)$('goal').value='完成启动会确认的项目';$('form').showModal()};
-$('confirm').onclick=()=>act('release',{goal:$('goal').value,requirement:$('req').value,outputs:$('outputs').value,criteria:$('criteria').value});
+let editingStage=null;
+$('revise').onclick=()=>{
+ const root=currentRoot();if(!root)return;
+ editingStage={root:root.id,expected:root.version};
+ txt('releaseHeading',root.state==='completed'?'开始下一阶段':'变更需求');
+ $('changeReason').value='';show('changeLabel',true);
+ $('goal').value=root.title;$('req').value=state.requirement;$('criteria').value=root.criteria;$('outputs').value=(root.outputs||[]).join('，');
+ for(const el of $('bindingPicker').querySelectorAll('input'))el.checked=(root.spec_refs||[]).some(v=>v.kind==='project_material'&&v.id===el.value);
+ $('form').showModal()
+};
+$('release').onclick=()=>{editingStage=null;txt('releaseHeading','确认下达任务');show('changeLabel',false);if(!$('req').value)$('req').value=state.requirement;if(!$('goal').value)$('goal').value='完成启动会确认的项目';$('form').showModal()};
+$('confirm').onclick=()=>act(editingStage?'revision':'release',{...editingStage,reason:$('changeReason').value,materials:state.team?chosen('bindingPicker'):[],goal:$('goal').value,requirement:$('req').value,outputs:$('outputs').value,criteria:$('criteria').value});
 $('stop').onclick=()=>{if(confirm('暂停并关闭公司？公司与项目存档均保留，未完成的培训可在下次打开后重试。'))act('stop')};
 let editingProfile;
 $('people').addEventListener('click',async e=>{

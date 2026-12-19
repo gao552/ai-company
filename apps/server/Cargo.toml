@@ -10,10 +10,12 @@ ai-company-api = { path = "../../crates/api" }
 ai-company-application = { path = "../../crates/application" }
 ai-company-persistence = { path = "../../crates/persistence" }
 anyhow.workspace = true
+base64 = "0.22"
 axum.workspace = true
 dotenvy.workspace = true
 tokio = { workspace = true, features = ["time"] }
 chrono.workspace = true
+uuid.workspace = true
 serde_json.workspace = true
 http-body-util.workspace = true
 hyper = { version = "1", features = ["http1","client"] }

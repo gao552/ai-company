@@ -154,7 +154,7 @@ impl AgendaStore for Database {
     async fn agenda(&self, actor: EmploymentId) -> Result<Value> {
         sqlx::query_scalar("SELECT coalesce((SELECT jsonb_agg(to_jsonb(rows) ORDER BY rows.created_at DESC) FROM (
            SELECT p.id,p.request_id,p.title,p.task_id,p.automatic,p.created_at,p.due_at,p.wake_on,p.ready_at,
-             CASE WHEN p.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END AS source,
+             CASE WHEN p.support_origin IS NOT NULL THEN 'support' WHEN p.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END AS source,
              p.reason,p.message_id,p.closed_at,p.note,p.response,
              coalesce(p.outcome,j.state,CASE WHEN p.ready_at IS NULL THEN 'scheduled' ELSE 'due' END) AS state
            FROM employee_plans p LEFT JOIN runtime_jobs j ON j.id=p.job_id LEFT JOIN work_patterns w ON w.id=p.pattern_id
@@ -176,6 +176,7 @@ impl AgendaStore for Database {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let row = sqlx::query(
             "SELECT p.job_id,p.closed_at IS NULL AS open,p.consultation IS NOT NULL AS consultation,
+                  EXISTS(SELECT FROM project_members m WHERE m.invitation=p.id) AS invitation,
                   w.position_id IS NOT NULL AS duty,w.agent_id IS NOT NULL AS optional
            FROM employee_plans p LEFT JOIN work_patterns w ON w.id=p.pattern_id
            JOIN employments e ON e.id=p.employment_id AND e.status='active'
@@ -201,6 +202,10 @@ impl AgendaStore for Database {
                 }
             }
             PlanAction::Idle | PlanAction::Cancel | PlanAction::Complete => {
+                // Only an explicit project decision may close an invitation.
+                if row.get::<bool, _>("invitation") {
+                    return Err(Error::Forbidden);
+                }
                 let outcome = match action {
                     PlanAction::Complete if !row.get::<bool, _>("consultation") => "done",
                     PlanAction::Idle if row.get("optional") => "idle",
@@ -238,7 +243,9 @@ pub(super) async fn finish(tx: &mut Tx<'_>, job: Uuid, note: &str) -> StoreResul
     sqlx::query(
         "UPDATE employee_plans SET outcome=CASE WHEN $2::text='' THEN 'idle' ELSE 'done' END,
           note=NULLIF($2,''),closed_at=now()
-          WHERE job_id=$1 AND closed_at IS NULL AND ($2<>'' OR EXISTS(
+          WHERE job_id=$1 AND closed_at IS NULL
+            AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=employee_plans.id)
+            AND ($2<>'' OR EXISTS(
             SELECT FROM work_patterns w WHERE w.id=employee_plans.pattern_id AND w.agent_id IS NOT NULL)) RETURNING id",
     )
     .bind(job)
@@ -260,6 +267,15 @@ impl Database {
               SELECT FROM tasks t WHERE t.id=p.task_id AND t.assignee=e.id AND t.state IN ('working','blocked')
                 AND (p.job_id IS NULL OR EXISTS(SELECT FROM runtime_jobs j WHERE j.id=p.job_id AND j.task_version=t.version)))))")
             .execute(&mut *tx).await.map_err(db_error)?;
+        sqlx::query(
+            "UPDATE employee_plans p SET closed_at=now(),outcome='obsolete' FROM project_members m
+            WHERE m.invitation=p.id AND p.closed_at IS NULL AND (m.support_until<=now() OR EXISTS(
+                SELECT FROM employments e WHERE e.id=m.employee AND e.department_id<>m.department_id))",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        crate::support::advance(&mut tx).await?;
         crate::work_profile::open_routines(&mut tx, chrono::Utc::now()).await?;
         let rows=sqlx::query("SELECT p.id,p.employment_id,p.title,p.task_id,t.version,p.automatic,msg.id message_id,
             CASE WHEN msg.id IS NOT NULL THEN 'message' WHEN change.happened THEN 'progress' ELSE 'time' END reason

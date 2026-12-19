@@ -10,6 +10,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 pub type Outputs = std::collections::BTreeMap<String, Value>;
 
+/// Validate an immutable reference in the active project. Return the exact
+/// file/directory snapshot to mount when the downstream task is authorized.
+pub trait OutputStore: Send + Sync {
+    fn freeze(&self, project: Option<Uuid>, workspace: &Value, reference: &Value) -> Option<Value>;
+}
+
 pub const VALID_BINDING_KINDS: &[&str] = &["integer", "text", "artifact", "git_ref", "manifest"];
 pub const REWORK_INLINE_SINGLE_MAX_CHARS: usize = 512;
 pub const REWORK_INLINE_TOTAL_MAX_CHARS: usize = 2048;

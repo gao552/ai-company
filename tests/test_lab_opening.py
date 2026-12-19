@@ -66,6 +66,25 @@ class OpeningTest(unittest.TestCase):
             buf = io.BytesIO()
             Image.new("RGB", (10, 12), "red").save(buf, "PNG")
             pic = lab.upload(room.materials.prepare("样品.png", buf.getvalue(), lab.projects_root()))
+            with self.assertRaisesRegex(ValueError, "同部门"):
+                lab.command("/new-project", dict(project_lead=second, team_members=[first]))
+            self.assertEqual(lab.phase, "company")
+            initial = lab.command("/new-project", dict(project_lead=second))
+            self.assertEqual(initial["director"], second)
+            self.assertNotEqual(lab.director, second)
+            folders = initial["team"]["workspaces"]
+            self.assertEqual(len(folders), 4)
+            self.assertEqual(len({f["path"] for f in folders}), 4)
+            for folder in folders:
+                path = Path(folder["path"])
+                self.assertTrue(path.is_dir())
+                self.assertEqual(path.parent, lab.project_dir / "repo")
+                self.assertFalse((path / ".git").exists())
+            self.assertFalse((lab.project_dir / "repo" / ".git").exists())
+            self.assertEqual([m["employee"] for m in initial["team"]["members"]], [second])
+            for action in ("assign", "invite"):
+                with self.assertRaisesRegex(ValueError, "同部门"):
+                    lab.command("/project-member", dict(action=action, employee=other, support_minutes=15))
             lab.command("/consult", dict(text="了解样品", recipients=[first, second], materials=[pic["id"]]))
             state = wait_for(lambda s: len(s["consultations"]) == 2 and all(
                 v["response"] for v in s["consultations"]))
@@ -75,10 +94,12 @@ class OpeningTest(unittest.TestCase):
             lab.speak(dict(text="先定方向", recipients=[first], materials=[pic["id"]]))
             state = wait_for(lambda s: s["can_release"] and len(s["consultations"]) == 3
                              and all(v["response"] for v in s["consultations"]))
-            self.assertEqual(list(state["rounds"][0]["jobs"]), [first, lab.director])
+            self.assertEqual(list(state["rounds"][0]["jobs"]), [first, second])
             self.assertIn("会后继续看", state["consultations"][-1]["topic"])
             self.assertTrue(all(n == 3 for _, _, n in calls))
-            self.assertNotIn("研究回复", next(a for who, a, _ in calls if who == "项目负责人")["prior"])
+            summary=next(a for who,a,_ in calls if a.get("summarize"))
+            self.assertNotIn("研究回复·市场部负责人",summary["prior"])
+            self.assertIn("研究回复·产品部负责人",summary["prior"])
             lab.speak(dict(text="补充问题", recipients=[other]))
             state = wait_for(lambda s: s["can_release"])
             self.assertEqual(calls[-2][0], "行政部负责人")

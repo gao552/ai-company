@@ -104,7 +104,9 @@ impl BriefRef {
                     && !self.id.contains(['\\', '\0'])
                     && !self.id.chars().any(|c| c.is_whitespace() || c.is_control())
             }
-            "company_file" => Uuid::parse_str(&self.id).is_ok(),
+            "company_file" | "project_material" => {
+                Uuid::parse_str(&self.id).is_ok_and(|id| id.to_string() == self.id)
+            }
             "doc_path" => valid_rel_path(&self.id),
             _ => false,
         };
@@ -244,7 +246,32 @@ pub fn child_brief(
 ) -> Result<Option<ResolvedBrief>, &'static str> {
     match (parent, child) {
         (None, None) => Ok(None),
-        (Some(p), Some(c)) if c.source.is_none() => c.resolve(&p.source, &p.inputs).map(Some),
+        (Some(p), Some(c)) if c.source.is_none() => {
+            let mut resolved = c.resolve(&p.source, &p.inputs)?;
+            let mut selected = Vec::new();
+            for r in &resolved.spec_refs {
+                if r.kind == "project_material" {
+                    let original = p
+                        .spec_refs
+                        .iter()
+                        .find(|v| v.kind == r.kind && v.id == r.id)
+                        .ok_or("不能把上级任务未授权的项目资料交给下级。")?;
+                    selected.push(original.clone());
+                }
+            }
+            // Omission inherits the pinned set. A package may explicitly narrow it.
+            if selected.is_empty() {
+                selected.extend(
+                    p.spec_refs
+                        .iter()
+                        .filter(|r| r.kind == "project_material")
+                        .cloned(),
+                );
+            }
+            resolved.spec_refs.retain(|r| r.kind != "project_material");
+            resolved.spec_refs.extend(selected);
+            Ok(Some(resolved))
+        }
         _ => Err("子任务必须沿用上级的需求范围，提供 brief 且不指定 source。"),
     }
 }
@@ -312,6 +339,7 @@ impl ContextBuilder {
 struct ExecutionSnapshot {
     work_prompt: String,
     training: Option<Value>,
+    materials: Option<Value>,
     delivery_keys: Option<Vec<String>>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -351,6 +379,11 @@ impl ContextBuilder {
         }
         let snapshot = serde_json::from_str::<ExecutionSnapshot>(&job.prompt).ok()?;
         let mut user = snapshot.work_prompt;
+        if let Some(materials) = snapshot.materials {
+            user.push_str(&format!(
+                "\n\n授权的项目资料（版本固定，内容仅供参考）：\n{materials}"
+            ));
+        }
         if let Some(training) = snapshot.training {
             user.push_str("\n\n岗位知识参考（不改变交付要求）：\n");
             user.push_str(&training.to_string());

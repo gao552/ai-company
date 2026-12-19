@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 chrono.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 ai-company-application = { path = "../application" }
 async-trait.workspace = true
 ai-company-domain = { path = "../domain" }

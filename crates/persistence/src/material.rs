@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
-async fn principal(tx: &mut Tx<'_>, actor: Participant) -> Result<(Option<Uuid>, Option<Uuid>)> {
+pub(super) async fn principal(
+    tx: &mut Tx<'_>,
+    actor: Participant,
+) -> Result<(Option<Uuid>, Option<Uuid>)> {
     match actor {
         Participant::Human(h) => {
             crate::employee::require_owner(tx, h).await?;
@@ -114,7 +117,7 @@ impl MaterialStore for Database {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let (owner, employee) = principal(&mut tx, actor).await?;
         let data=sqlx::query_scalar("SELECT content FROM meeting_materials WHERE id=$1 AND
-             (owner_id=$2 OR EXISTS(SELECT FROM material_readers WHERE material_id=$1 AND employment_id=$3))")
+             (owner_id=$2 OR EXISTS(SELECT FROM project_library d JOIN projects p ON p.id=d.project_id WHERE d.material_id=$1 AND p.owner_id=$2) OR EXISTS(SELECT FROM material_readers WHERE material_id=$1 AND employment_id=$3))")
             .bind(id).bind(owner).bind(employee).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(Error::NotFound)?;
         tx.commit().await.map_err(db_error)?;
         Ok(data)
@@ -125,7 +128,7 @@ impl MaterialStore for Database {
         let (owner, employee) = principal(&mut tx, actor).await?;
         let data = sqlx::query_scalar(
             "SELECT jsonb_build_object('excerpt',excerpt,'previews',previews)
-            FROM meeting_materials WHERE id=$1 AND (owner_id=$2 OR EXISTS(
+            FROM meeting_materials WHERE id=$1 AND (owner_id=$2 OR EXISTS(SELECT FROM project_library d JOIN projects p ON p.id=d.project_id WHERE d.material_id=$1 AND p.owner_id=$2) OR EXISTS(
                 SELECT FROM material_readers WHERE material_id=$1 AND employment_id=$3))",
         )
         .bind(id)
@@ -186,16 +189,34 @@ impl MaterialStore for Database {
 }
 
 impl Database {
-    pub(super) async fn meeting_context(
+    /// Retrieve bytes from actual job grants only. Never resolve an ID from model text.
+    pub async fn project_inputs(
+        &self,
+        job: &ai_company_application::runtime::Job,
+    ) -> StoreResult<Vec<(String, Vec<u8>)>> {
+        sqlx::query_as("SELECT m.name,m.content FROM job_materials a
+            JOIN meeting_materials m ON m.id=a.material_id JOIN scoped_runtime_jobs j ON j.id=a.job_id
+            WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready'
+              AND (j.purpose IN ('execute','integrate') OR EXISTS(
+               SELECT FROM employee_plans p JOIN live_support s ON s.id=p.id WHERE p.job_id=j.id AND p.support_tools))
+              ORDER BY a.ordinal")
+            .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps)
+            .fetch_all(self.pool()).await.map_err(db_error)
+    }
+
+    pub(super) async fn material_context(
         &self,
         job: Uuid,
         actor: EmploymentId,
         steps: i64,
         prompt: &mut String,
     ) -> StoreResult<Vec<Preview>> {
-        let rows=sqlx::query("SELECT m.id,m.name,m.kind,m.sha256,m.excerpt,m.previews,octet_length(m.content) AS size
+        let rows=sqlx::query("SELECT m.id,m.name,m.kind,m.sha256,m.excerpt,m.previews,octet_length(m.content) AS size,d.title,d.revision,d.document
             FROM job_materials a JOIN meeting_materials m ON m.id=a.material_id
             JOIN scoped_runtime_jobs j ON j.id=a.job_id
+            LEFT JOIN project_job_scope s ON s.job_id=j.id
+            LEFT JOIN project_readers r ON r.project_id=s.project_id AND r.material_id=m.id AND r.employee=s.employee
+            LEFT JOIN project_library d ON d.project_id=r.project_id AND d.material_id=r.material_id
             WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' ORDER BY a.ordinal")
             .bind(job).bind(actor.into_uuid()).bind(steps).fetch_all(self.pool()).await.map_err(db_error)?;
         let mut images = Vec::new();
@@ -211,7 +232,8 @@ impl Database {
                 .enumerate()
                 .map(|(i, p)| json!({"image":images.len()+i+1,"label":p.label}))
                 .collect();
-            info.push(json!({"id":row.get::<Uuid,_>("id"),"name":row.get::<String,_>("name"),"kind":row.get::<String,_>("kind"),
+            info.push(json!({"id":row.get::<Uuid,_>("id"),"title":row.get::<Option<String>,_>("title"),
+                "revision":row.get::<Option<i32>,_>("revision"),"document":row.get::<Option<Uuid>,_>("document"),"name":row.get::<String,_>("name"),"kind":row.get::<String,_>("kind"),
                 "sha256":row.get::<String,_>("sha256"),"size":row.get::<i32,_>("size"),
                 "excerpt":row.get::<String,_>("excerpt"),"previews":labels}));
             images.extend(previews);

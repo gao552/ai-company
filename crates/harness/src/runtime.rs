@@ -36,6 +36,10 @@ pub struct SharedFile {
 
 #[derive(Clone, Debug)]
 pub enum InputMount {
+    ProjectFile {
+        name: String,
+        bytes: Vec<u8>,
+    },
     Artifact {
         input_name: String,
         artifact: ArtifactRef,
@@ -150,6 +154,9 @@ pub struct RuntimeRequest<'a> {
     pub user_prompt: &'a str,
     pub followup_prompt: Option<&'a str>,
     pub workspace_dir: Option<&'a Path>,
+    /// Shared working directory of the authenticated department or subgroup.
+    /// All private mounts, caches and session state remain outside it.
+    pub team_dir: Option<&'a Path>,
     pub shared_files: &'a [SharedFile],
     pub input_mounts: &'a [InputMount],
     pub images: &'a [RuntimeImage],

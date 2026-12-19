@@ -282,11 +282,11 @@ impl Database {
         .await
         .map_err(db_error)?;
         let tasks=sqlx::query("SELECT t.id,t.version,t.assignee,t.objective,now() AS earliest,
-            ARRAY(SELECT id FROM employments WHERE status='active' AND (id=t.assignee OR manager_employment_id=t.assignee)
+            ARRAY(SELECT id FROM employments WHERE status='active' AND (id=t.assignee OR id IN (SELECT task_reports(t.id,t.assignee)))
                 ORDER BY (id=t.assignee) ASC,created_at,id) AS people
             FROM tasks t JOIN employments h ON t.assignee=h.id AND h.status='active'
             WHERE t.autonomous AND t.state='working' AND t.pending_kickoff IS NOT NULL
-            AND EXISTS (SELECT 1 FROM employments r WHERE r.manager_employment_id=t.assignee AND r.status='active')
+            AND EXISTS (SELECT FROM task_reports(t.id,t.assignee))
             AND NOT EXISTS (SELECT 1 FROM hiring_requests h WHERE h.related_task_id=t.id AND h.status='pending')
             AND NOT EXISTS (SELECT 1 FROM current_kickoffs k WHERE k.task_id=t.id AND k.ends_at>now())
             ORDER BY t.id FOR UPDATE OF t SKIP LOCKED")

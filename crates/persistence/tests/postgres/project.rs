@@ -1,0 +1,1051 @@
+use super::{
+    employees::{profile, setup},
+    with_db, Database,
+};
+use ai_company_application::{
+    action,
+    agenda::{AgendaStore, PlanAction},
+    context::{BriefRef, Fragment, Requirement, Source, TaskBrief},
+    material::{MaterialStore, Upload},
+    organization::Assignment,
+    project::{Audience, Change, NewProject, ProjectStore, Publication},
+    runtime::{Outcome, RuntimeStore, Step},
+    task::{Proposal, TaskService, TaskStore},
+};
+use ai_company_domain::{task::Participant::*, HumanId};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+async fn owner(db: &Database) -> HumanId {
+    HumanId::from_uuid(
+        sqlx::query_scalar("SELECT owner_id FROM companies")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+    )
+}
+async fn upload(db: &Database, by: ai_company_domain::task::Participant, text: &str) -> Uuid {
+    let result = db
+        .upload(
+            by,
+            Upload {
+                name: "参考.txt".into(),
+                kind: "text".into(),
+                content: "YWJj".into(),
+                excerpt: text.into(),
+                previews: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    result["id"].as_str().unwrap().parse().unwrap()
+}
+fn publish(material: Uuid) -> Publication {
+    Publication {
+        title: "规范".into(),
+        category: "项目依据".into(),
+        material,
+        document: None,
+        expected: 0,
+        readers: None,
+    }
+}
+fn step(outcome: Outcome, progress: &str) -> Step {
+    Step {
+        outcome,
+        progress: progress.into(),
+        input_tokens: 0,
+        output_tokens: 0,
+    }
+}
+
+#[tokio::test]
+async fn membership_invitations_expiry_archive_and_library_visibility() {
+    async fn check(db: &Database) {
+        let (org, root, lead) = setup(db).await;
+        let owner = owner(db).await;
+        let (person, seat) = org
+            .hire(
+                profile("员工甲"),
+                Assignment {
+                    manager_id: Some(lead),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let staff = seat.snapshot().id;
+        let who = Employee(staff);
+        let author = Human(owner);
+        let create = |members| NewProject {
+            id: Uuid::new_v4(),
+            name: "协作".into(),
+            lead: lead.into_uuid(),
+            members,
+        };
+        let one = db.create_project(owner, create(vec![])).await.unwrap();
+        let two = db
+            .create_project(owner, create(vec![staff.into_uuid()]))
+            .await
+            .unwrap();
+        let public = upload(db, author, "第一版").await;
+        let private = upload(db, author, "仅负责人").await;
+        let item = db
+            .publish_material(author, one, publish(public))
+            .await
+            .unwrap();
+        let document: Uuid = serde_json::from_value(item["document"].clone()).unwrap();
+        db.publish_material(
+            author,
+            one,
+            Publication {
+                readers: Some(vec![lead.into_uuid()]),
+                ..publish(private)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.original(who, public).await.is_err());
+        assert!(db.project(who, one).await.is_err());
+        let invite = || Change::Invite {
+            employee: staff.into_uuid(),
+            reports_to: None,
+            support_minutes: None,
+        };
+        db.change_project(Employee(lead), one, invite())
+            .await
+            .unwrap();
+        assert!(db.original(who, public).await.is_err());
+        assert_eq!(db.projects(who).await.unwrap().as_array().unwrap().len(), 2);
+        db.advance_plans().await.unwrap();
+        let job = db.next_job(person.id).await.unwrap().unwrap();
+        assert!(job.prompt.contains("project_invitation"));
+        assert!(!job.prompt.contains("第一版"));
+        let plan: Uuid = sqlx::query_scalar(
+            "SELECT invitation FROM pending_project_invitations WHERE job_id=$1",
+        )
+        .bind(job.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        for op in [PlanAction::Cancel, PlanAction::Complete] {
+            assert!(db.act_on_plan(staff, plan, op, None).await.is_err());
+        }
+        assert!(db
+            .checkpoint(&job, &step(Outcome::Done, "已完成"))
+            .await
+            .is_err());
+        let (out, body) = action::decision(&job, r#"{"action":"accept_project"}"#).unwrap();
+        db.checkpoint(&job, &step(out, &body)).await.unwrap();
+        assert!(db.checkpoint(&job, &step(out, &body)).await.is_err());
+        assert_eq!(db.original(who, public).await.unwrap(), b"abc");
+        assert!(db.preview(who, private).await.is_err());
+        assert_eq!(
+            db.project(who, one).await.unwrap()["library"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let grant = |expected, employees| Change::Access {
+            material: private,
+            expected,
+            audience: Audience::Named { employees },
+        };
+        assert!(db
+            .change_project(who, one, grant(1, vec![staff.into_uuid()]))
+            .await
+            .is_err());
+        db.change_project(author, one, grant(1, vec![staff.into_uuid()]))
+            .await
+            .unwrap();
+        assert!(db.preview(who, private).await.is_ok());
+        assert!(db
+            .change_project(author, one, grant(1, vec![]))
+            .await
+            .is_err());
+        db.change_project(author, one, grant(2, vec![lead.into_uuid()]))
+            .await
+            .unwrap();
+        assert!(db.preview(who, private).await.is_err());
+        db.acknowledge_material(who, one, public).await.unwrap();
+        assert_eq!(
+            db.project(who, one).await.unwrap()["library"][0]["unread"],
+            false
+        );
+        let second = upload(db, author, "第二版").await;
+        let next = || Publication {
+            document: Some(document),
+            expected: 1,
+            ..publish(second)
+        };
+        let (a, b) = tokio::join!(
+            db.publish_material(author, one, next()),
+            db.publish_material(author, one, next())
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let data = db.project(who, one).await.unwrap();
+        let list = db.projects(who).await.unwrap();
+        let row = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == one.to_string())
+            .unwrap();
+        assert_eq!(row["updates"].as_array().unwrap().len(), 1);
+        assert_eq!(row["updates"][0]["revision"], 2);
+        assert_eq!(data["library"][0]["revision"], 2);
+        assert_eq!(data["library"][0]["unread"], true);
+        assert_eq!(db.preview(who, public).await.unwrap()["excerpt"], "第一版");
+        assert!(db
+            .publish_material(who, two, publish(public))
+            .await
+            .is_err());
+        let file = upload(db, who, "我的资料").await;
+        db.publish_material(who, two, publish(file)).await.unwrap();
+        assert_eq!(
+            db.preview(author, file).await.unwrap()["excerpt"],
+            "我的资料"
+        );
+        db.change_project(who, one, Change::Leave).await.unwrap();
+        assert!(db.original(who, public).await.is_err());
+        assert!(db.project(who, two).await.is_ok());
+        db.change_project(author, one, invite()).await.unwrap();
+        db.change_project(who, one, Change::Decline).await.unwrap();
+        assert!(db.project(who, one).await.is_err());
+        db.change_project(
+            author,
+            one,
+            Change::Assign {
+                employee: staff.into_uuid(),
+                reports_to: None,
+                support_minutes: Some(15),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.original(who, public).await.is_err());
+        let named = upload(db, author, "支援范围").await;
+        db.publish_material(
+            author,
+            one,
+            Publication {
+                readers: Some(vec![staff.into_uuid()]),
+                ..publish(named)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.original(who, named).await.is_ok());
+        sqlx::query("UPDATE project_members SET support_until=now()-interval '1 minute' WHERE project_id=$1 AND employee=$2")
+            .bind(one).bind(staff.into_uuid()).execute(db.pool()).await.unwrap();
+        assert!(db.original(who, named).await.is_err());
+        db.change_project(
+            author,
+            one,
+            Change::Invite {
+                employee: staff.into_uuid(),
+                reports_to: None,
+                support_minutes: Some(15),
+            },
+        )
+        .await
+        .unwrap();
+        db.advance_plans().await.unwrap();
+        let pending = db.next_job(person.id).await.unwrap().unwrap();
+        sqlx::query("UPDATE project_members SET support_until=now()-interval '1 minute' WHERE project_id=$1 AND employee=$2")
+            .bind(one).bind(staff.into_uuid()).execute(db.pool()).await.unwrap();
+        assert!(db.next_job(person.id).await.unwrap().is_none());
+        assert!(db.checkpoint(&pending, &step(out, &body)).await.is_err());
+        assert!(db.change_project(who, one, Change::Accept).await.is_err());
+        db.advance_plans().await.unwrap();
+        assert!(db.project(who, one).await.is_err());
+        db.change_project(author, two, Change::Archive)
+            .await
+            .unwrap();
+        assert!(db.project(who, two).await.is_err());
+        assert_eq!(db.project(author, two).await.unwrap()["archived"], true);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn project_reporting_controls_kickoff_delegation_and_pinned_inputs() {
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let owner = owner(db).await;
+        let job = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (pm, manager) = org.hire(profile("负责人"), job).await.unwrap();
+        let manager = manager.snapshot().id;
+        let (_, excluded) = org
+            .hire(
+                profile("非项目直属员工"),
+                Assignment {
+                    manager_id: Some(manager),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let (staff, employee) = org.hire(profile("本部门成员"), job).await.unwrap();
+        let employee = employee.snapshot().id;
+        let source = Source::initial();
+        let project = db
+            .create_project(
+                owner,
+                NewProject {
+                    id: source.id,
+                    name: "项目".into(),
+                    lead: manager.into_uuid(),
+                    members: vec![employee.into_uuid()],
+                },
+            )
+            .await
+            .unwrap();
+        let version = upload(db, Human(owner), "指定的原版本").await;
+        let item = db
+            .publish_material(Human(owner), project, publish(version))
+            .await
+            .unwrap();
+        db.publish_requirement(
+            Human(owner),
+            source.clone(),
+            Requirement {
+                content: "交付报告".into(),
+                fragments: vec![Fragment {
+                    key: "a".into(),
+                    text: "交付报告".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let brief = TaskBrief {
+            source: Some(source),
+            refs: vec!["a".into()],
+            outputs: vec!["报告".into()],
+            checks: vec![],
+            spec_refs: vec![BriefRef {
+                kind: "project_material".into(),
+                id: version.to_string(),
+                sha256: None,
+                label: None,
+            }],
+        };
+        let proposal = |candidate| Proposal {
+            candidate,
+            parent: None,
+            objective: "报告".into(),
+            criteria: "完整".into(),
+            dependencies: vec![],
+        };
+        let service = TaskService::new(db, Human(owner));
+        assert!(service
+            .propose_delivery(None, proposal(boss), Some(brief.clone()), true)
+            .await
+            .is_err());
+        let mut invalid = brief.clone();
+        invalid.spec_refs[0].id = Uuid::new_v4().to_string();
+        assert!(service
+            .propose_delivery(None, proposal(manager), Some(invalid), true)
+            .await
+            .is_err());
+        let main = service
+            .propose_delivery(None, proposal(manager), Some(brief), true)
+            .await
+            .unwrap();
+        let tick = || async { db.advance_deliveries().await.unwrap() };
+        tick().await;
+        tick().await;
+        let people: Vec<Uuid> =
+            sqlx::query_scalar("SELECT participants FROM meetings WHERE task_id=$1")
+                .bind(main.id.into_uuid())
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(people, vec![employee.into_uuid(), manager.into_uuid()]);
+        assert!(!people.contains(&excluded.snapshot().id.into_uuid()));
+        for agent in [staff.id, pm.id] {
+            tick().await;
+            let j = db.next_job(agent).await.unwrap().unwrap();
+            assert_eq!(j.purpose, "kickoff");
+            db.checkpoint(&j, &step(Outcome::Done, "已讨论"))
+                .await
+                .unwrap();
+        }
+        tick().await;
+        let plan = db.next_job(pm.id).await.unwrap().unwrap();
+        let data: Value = serde_json::from_str(&plan.prompt).unwrap();
+        assert_eq!(data["direct_reports"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            data["direct_reports"][0]["id"],
+            employee.into_uuid().to_string()
+        );
+        assert_eq!(data["materials"][0]["revision"], 1);
+        let assign = json!({"packages":[{"owner":{"report":employee.into_uuid()}}]});
+        db.checkpoint(&plan, &step(Outcome::Done, &assign.to_string()))
+            .await
+            .unwrap();
+        tick().await;
+        tick().await;
+        let newer = upload(db, Human(owner), "新版另行查阅").await;
+        db.publish_material(
+            Human(owner),
+            project,
+            Publication {
+                document: Some(serde_json::from_value(item["document"].clone()).unwrap()),
+                expected: 1,
+                ..publish(newer)
+            },
+        )
+        .await
+        .unwrap();
+        let work = db.next_job(staff.id).await.unwrap().unwrap();
+        assert_eq!(work.purpose, "execute");
+        assert!(db
+            .change_project(
+                Human(owner),
+                project,
+                Change::Access {
+                    material: version,
+                    expected: 1,
+                    audience: Audience::Named {
+                        employees: vec![manager.into_uuid()]
+                    }
+                }
+            )
+            .await
+            .is_err());
+        assert!(work.prompt.contains("指定的原版本") && !work.prompt.contains("新版另行查阅"));
+        assert_eq!(
+            db.project_inputs(&work).await.unwrap(),
+            vec![("参考.txt".into(), b"abc".to_vec())]
+        );
+        assert!(db
+            .change_project(Employee(employee), project, Change::Leave)
+            .await
+            .is_err());
+        let read =
+            json!({"action":"read_material","progress":"查阅", "material":newer}).to_string();
+        let (out, raw) = action::decision(&work, &read).unwrap();
+        db.checkpoint(&work, &step(out, &raw)).await.unwrap();
+        let resumed = db.next_job(staff.id).await.unwrap().unwrap();
+        assert!(resumed.prompt.contains("指定的原版本") && resumed.prompt.contains("新版另行查阅"));
+        assert!(db.project_inputs(&work).await.unwrap().is_empty());
+        assert_eq!(db.project_inputs(&resumed).await.unwrap().len(), 2);
+        let company_manager: Uuid =
+            sqlx::query_scalar("SELECT manager_employment_id FROM employments WHERE id=$1")
+                .bind(employee.into_uuid())
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(company_manager, boss.into_uuid());
+
+        // A cooperating department receives only the question and the selected file.
+        let partner = org
+            .create_department(root.department_id, "独立核查", "")
+            .await
+            .unwrap();
+        let other = Assignment {
+            department_id: partner.id,
+            ..job
+        };
+        let (helper, h) = org.hire(profile("核查甲"), other).await.unwrap();
+        let (guest, g) = org.hire(profile("核查乙"), other).await.unwrap();
+        let recipient = h.snapshot().id;
+        let attachment = upload(db, Employee(employee), "公开核查样本").await;
+        let request=json!({"action":"request_support","recipients":[recipient.into_uuid(),g.snapshot().id.into_uuid()],
+            "topic":"复查样本","minutes":15,"materials":[attachment],"progress":"不向协助人透露的进度"}).to_string();
+        let (out, raw) = action::decision(&resumed, &request).unwrap();
+        db.checkpoint(&resumed, &step(out, &raw)).await.unwrap();
+        db.advance_plans().await.unwrap();
+        assert!(db.next_job(staff.id).await.unwrap().is_none());
+        assert!(db.resume_execution(employee, resumed.id).await.is_err());
+        let help = db.next_job(helper.id).await.unwrap().unwrap();
+        assert!(help.prompt.contains("公开核查样本") && !help.prompt.contains("不向协助人透露"));
+        assert!(!help.prompt.contains("指定的原版本"));
+        assert!(help.coordination.as_ref().unwrap()["project"].is_null());
+        assert!(db.project(Employee(recipient), project).await.is_err());
+        assert!(db.original(Employee(recipient), version).await.is_err());
+        assert!(db.project_inputs(&help).await.unwrap().is_empty());
+        assert!(!action::available(&help).contains(&"invite_project"));
+        let decide = |j: &ai_company_application::runtime::Job, raw: &str| {
+            let (o, text) = action::decision(j, raw).unwrap();
+            step(o, &text)
+        };
+        let decline = db.next_job(guest.id).await.unwrap().unwrap();
+        db.checkpoint(
+            &decline,
+            &decide(&decline, r#"{"action":"decline_support"}"#),
+        )
+        .await
+        .unwrap();
+        db.advance_plans().await.unwrap();
+        assert!(db.next_job(staff.id).await.unwrap().is_none());
+        db.checkpoint(&help, &decide(&help, r#"{"action":"check_support"}"#))
+            .await
+            .unwrap();
+        let checking = db.next_job(helper.id).await.unwrap().unwrap();
+        assert_eq!(
+            db.project_inputs(&checking).await.unwrap(),
+            vec![("参考.txt".into(), b"abc".to_vec())]
+        );
+        db.checkpoint(
+            &checking,
+            &decide(&checking, r#"{"action":"done","progress":"核查完成"}"#),
+        )
+        .await
+        .unwrap();
+        db.advance_plans().await.unwrap();
+        assert!(db.original(Employee(recipient), attachment).await.is_err());
+        let again = db.next_job(staff.id).await.unwrap().unwrap();
+        assert_eq!(again.id, resumed.id);
+        let answers = &again.coordination.as_ref().unwrap()["support"];
+        assert_eq!(answers.as_array().unwrap().len(), 2);
+        assert!(
+            answers.to_string().contains("核查完成") && answers.to_string().contains("cancelled")
+        );
+        let ownership:(Uuid,Uuid)=sqlx::query_as("SELECT assignee,project_department_id FROM tasks t JOIN runtime_jobs j ON j.task_id=t.id WHERE j.id=$1")
+            .bind(again.id).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            ownership,
+            (employee.into_uuid(), root.department_id.into_uuid())
+        );
+        db.checkpoint(&again, &decide(&again, &request))
+            .await
+            .unwrap();
+        db.advance_plans().await.unwrap();
+        let late = db.next_job(helper.id).await.unwrap().unwrap();
+        sqlx::query("UPDATE employee_plans SET support_until=now()-interval '1 minute' WHERE support_origin=$1 AND closed_at IS NULL")
+            .bind(again.id).execute(db.pool()).await.unwrap();
+        assert!(db.check_execution(&late).await.is_err());
+        db.advance_plans().await.unwrap();
+        let back = db.next_job(staff.id).await.unwrap().unwrap();
+        assert!(back.coordination.as_ref().unwrap()["support"]
+            .to_string()
+            .contains("obsolete"));
+        assert!(db
+            .change_project(Human(owner), project, Change::Archive)
+            .await
+            .is_err());
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn teams_are_local_and_only_official_department_orders_create_new_teams() {
+    use ai_company_domain::task::Action;
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        org.set_department_leader(root.department_id, 1, Some(boss))
+            .await
+            .unwrap();
+        let owner = owner(db).await;
+        let a = org
+            .create_department(root.department_id, "第一部", "")
+            .await
+            .unwrap();
+        let b = org
+            .create_department(root.department_id, "第二部", "")
+            .await
+            .unwrap();
+        let one = Assignment {
+            department_id: a.id,
+            manager_id: Some(boss),
+            ..root
+        };
+        let two = Assignment {
+            department_id: b.id,
+            ..one
+        };
+        let (_, left) = org.hire(profile("甲主管"), one).await.unwrap();
+        let (_, right) = org.hire(profile("乙主管"), two).await.unwrap();
+        let left = left.snapshot().id;
+        let right = right.snapshot().id;
+        org.set_department_leader(a.id, 1, Some(left))
+            .await
+            .unwrap();
+        org.set_department_leader(b.id, 1, Some(right))
+            .await
+            .unwrap();
+        // Even an explicit company reporting line does not allow direct reassignment.
+        let (_, person) = org.hire(profile("第二部专员"), two).await.unwrap();
+        let specialist = person.snapshot().id;
+        let source = Source::initial();
+        let pid = source.id;
+        let new = |members| NewProject {
+            id: pid,
+            name: "独立交付".into(),
+            lead: boss.into_uuid(),
+            members,
+        };
+        assert!(db
+            .create_project(owner, new(vec![left.into_uuid()]))
+            .await
+            .is_err());
+        db.create_project(owner, new(vec![])).await.unwrap();
+        for minutes in [None, Some(15)] {
+            for op in [
+                Change::Invite {
+                    employee: left.into_uuid(),
+                    reports_to: None,
+                    support_minutes: minutes,
+                },
+                Change::Assign {
+                    employee: left.into_uuid(),
+                    reports_to: None,
+                    support_minutes: minutes,
+                },
+            ] {
+                assert!(db.change_project(Human(owner), pid, op).await.is_err());
+            }
+        }
+        assert!(sqlx::query("INSERT INTO project_members(project_id,employee,reports_to,status) VALUES($1,$2,$3,'active')")
+            .bind(pid).bind(left.into_uuid()).bind(boss.into_uuid()).execute(db.pool()).await.is_err());
+        let proposal = |parent, candidate| Proposal {
+            parent,
+            candidate,
+            objective: "核查".into(),
+            criteria: "明确".into(),
+            dependencies: vec![],
+        };
+        db.publish_requirement(
+            Human(owner),
+            source.clone(),
+            Requirement {
+                content: "核对记录".into(),
+                fragments: vec![Fragment {
+                    key: "r".into(),
+                    text: "核对记录".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let brief = TaskBrief {
+            source: Some(source),
+            refs: vec!["r".into()],
+            outputs: vec!["记录".into()],
+            checks: vec![],
+            spec_refs: vec![],
+        };
+        let sub = || {
+            Some(TaskBrief {
+                source: None,
+                ..brief.clone()
+            })
+        };
+        let main = TaskService::new(db, Human(owner))
+            .propose_delivery(None, proposal(None, boss), Some(brief.clone()), false)
+            .await
+            .unwrap();
+        let top = TaskService::new(db, Employee(boss));
+        top.change(main.id, 1, Action::Accept).await.unwrap();
+        assert!(top
+            .propose_brief(None, proposal(Some(main.id), specialist), sub())
+            .await
+            .is_err());
+        let first = top
+            .propose_brief(None, proposal(Some(main.id), left), sub())
+            .await
+            .unwrap();
+        let second = top
+            .propose_brief(None, proposal(Some(main.id), right), sub())
+            .await
+            .unwrap();
+        let local = TaskService::new(db, Employee(left));
+        let accepted = local.change(first.id, 1, Action::Accept).await.unwrap();
+        assert!(top
+            .change(first.id, accepted.version, Action::OfferTransfer(right))
+            .await
+            .is_err());
+        assert!(local
+            .propose_brief(None, proposal(Some(first.id), specialist), sub())
+            .await
+            .is_err());
+        assert!(db
+            .change_project(
+                Employee(left),
+                pid,
+                Change::Invite {
+                    employee: specialist.into_uuid(),
+                    reports_to: Some(right.into_uuid()),
+                    support_minutes: None
+                }
+            )
+            .await
+            .is_err());
+        assert!(db
+            .change_project(
+                Employee(left),
+                pid,
+                Change::Invite {
+                    employee: specialist.into_uuid(),
+                    reports_to: None,
+                    support_minutes: Some(20)
+                }
+            )
+            .await
+            .is_err());
+        let peer = TaskService::new(db, Employee(right));
+        peer.change(second.id, 1, Action::Accept).await.unwrap();
+        db.change_project(
+            Employee(right),
+            pid,
+            Change::Invite {
+                employee: specialist.into_uuid(),
+                reports_to: None,
+                support_minutes: None,
+            },
+        )
+        .await
+        .unwrap();
+        db.change_project(Employee(specialist), pid, Change::Accept)
+            .await
+            .unwrap();
+        let local_members = |v: Value| v["members"].as_array().unwrap().len();
+        assert_eq!(
+            local_members(db.project(Employee(left), pid).await.unwrap()),
+            1
+        );
+        assert_eq!(
+            local_members(db.project(Employee(boss), pid).await.unwrap()),
+            1
+        );
+        assert_eq!(
+            local_members(db.project(Employee(right), pid).await.unwrap()),
+            2
+        );
+        assert!(db
+            .change_project(
+                Employee(left),
+                pid,
+                Change::Remove {
+                    employee: specialist.into_uuid()
+                }
+            )
+            .await
+            .is_err());
+        let work = peer
+            .propose_brief(None, proposal(Some(second.id), specialist), sub())
+            .await
+            .unwrap();
+        let dept: Uuid = sqlx::query_scalar("SELECT project_department_id FROM tasks WHERE id=$1")
+            .bind(work.id.into_uuid())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(dept, b.id.into_uuid());
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_versioned() {
+    use ai_company_application::project::{ExtraWork, Iteration::*};
+    use ai_company_domain::{identity::TaskId, task::Action::*};
+    async fn check(db: &Database) {
+        let (org, root, head) = setup(db).await;
+        let (_, member) = org
+            .hire(
+                profile("专员"),
+                Assignment {
+                    manager_id: Some(head),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let staff = member.snapshot().id;
+        let human = owner(db).await;
+        let h = Human(human);
+        let manager = Employee(head);
+        let boss = TaskService::new(db, manager);
+        let reviewer = TaskService::new(db, h);
+        let worker = TaskService::new(db, Employee(staff));
+        let source = Source::initial();
+        let pid = source.id;
+        db.create_project(
+            human,
+            NewProject {
+                id: pid,
+                name: "项目迭代".into(),
+                lead: head.into_uuid(),
+                members: vec![staff.into_uuid()],
+            },
+        )
+        .await
+        .unwrap();
+        let requirement = |text: &str| Requirement {
+            content: text.into(),
+            fragments: vec![Fragment {
+                key: "a".into(),
+                text: text.into(),
+            }],
+        };
+        let brief = |source| TaskBrief {
+            source,
+            refs: vec!["a".into()],
+            outputs: vec!["result".into()],
+            checks: vec![],
+            spec_refs: vec![],
+        };
+        db.publish_requirement(h, source.clone(), requirement("第一版"))
+            .await
+            .unwrap();
+        let main = reviewer
+            .propose_brief(
+                None,
+                Proposal {
+                    candidate: head,
+                    parent: None,
+                    objective: "报告".into(),
+                    criteria: "明确".into(),
+                    dependencies: vec![],
+                },
+                Some(brief(Some(source))),
+            )
+            .await
+            .unwrap()
+            .id;
+        let accept = |task| async move {
+            let boss = TaskService::new(db, manager);
+            let accepted = boss.change(task, 1, Accept).await.unwrap();
+            boss.change(task, accepted.version, RecordKickoff("决定分工".into()))
+                .await
+                .unwrap()
+                .version
+        };
+        let first = main.into_uuid();
+        let mut v = accept(main).await;
+        let revision = |root, expected| Revision {
+            root,
+            expected,
+            reason: "追加要求".into(),
+            objective: "更新报告".into(),
+            criteria: "完整".into(),
+            requirement: requirement("修订内容"),
+            brief: brief(None),
+        };
+        assert!(db
+            .iteration(manager, pid, revision(first, v))
+            .await
+            .is_err());
+        db.iteration(h, pid, revision(first, v)).await.unwrap();
+        assert!(db.iteration(h, pid, revision(first, v)).await.is_err());
+        v += 1;
+        let append = |expected, dependencies| Append {
+            parent: first,
+            expected,
+            work: Box::new(ExtraWork {
+                employee: staff.into_uuid(),
+                objective: "核对".into(),
+                criteria: "准确".into(),
+                brief: brief(None),
+                bindings: vec![],
+                dependencies,
+            }),
+        };
+        let mut ids = vec![];
+        let outputs = || [("result".into(), json!("完成"))].into_iter().collect();
+        for _ in 0..3 {
+            let deps = ids.last().copied().into_iter().collect();
+            let entry = db.iteration(manager, pid, append(v, deps)).await.unwrap();
+            assert!(db.iteration(manager, pid, append(v, vec![])).await.is_err());
+            v += 1;
+            let id: Uuid = serde_json::from_value(entry["id"].clone()).unwrap();
+            ids.push(id);
+            let task = TaskId::from_uuid(id);
+            worker.change(task, 1, Accept).await.unwrap();
+            assert!(worker
+                .submit(
+                    task,
+                    2,
+                    "无存储".into(),
+                    [(
+                        "result".into(),
+                        json!({"ref_type":"git_ref","commit":"a".repeat(40)})
+                    )]
+                    .into_iter()
+                    .collect()
+                )
+                .await
+                .is_err());
+            worker
+                .submit(task, 2, "已完成".into(), outputs())
+                .await
+                .unwrap();
+            boss.change(task, 3, Approve).await.unwrap();
+        }
+        // The new package can consume a value from an already approved sibling.
+        let mut extra = append(v, vec![]);
+        let Append { ref mut work, .. } = extra else {
+            unreachable!()
+        };
+        work.bindings
+            .push(ai_company_application::delivery::Binding {
+                expected: 1,
+                source: ids[2],
+                output: "result".into(),
+                input: "prior".into(),
+                kind: "text".into(),
+                required_at: "execute".into(),
+            });
+        let last = db.iteration(manager, pid, extra).await.unwrap();
+        v += 1;
+        let bound = TaskId::from_uuid(serde_json::from_value(last["id"].clone()).unwrap());
+        worker.change(bound, 2, Accept).await.unwrap();
+        worker
+            .submit(bound, 3, "核对".into(), outputs())
+            .await
+            .unwrap();
+        boss.change(bound, 4, Approve).await.unwrap();
+        let problem = db
+            .iteration(
+                manager,
+                pid,
+                Report {
+                    task_id: ids[0],
+                    description: "需补充依据".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let reopen = |affected| Reopen {
+            parent: first,
+            expected: v,
+            task_id: ids[0],
+            affected,
+            reason: "第一项须修订".into(),
+        };
+        assert!(db
+            .iteration(manager, pid, reopen(vec![ids[1]]))
+            .await
+            .is_err());
+        let mut affected = ids[1..].to_vec();
+        affected.push(bound.into_uuid());
+        let response = db.iteration(manager, pid, reopen(affected)).await.unwrap();
+        assert_eq!(response["reopened"].as_array().unwrap().len(), 4);
+        v += 1;
+        assert!(worker
+            .submit(TaskId::from_uuid(ids[2]), 5, "提前交付".into(), outputs())
+            .await
+            .is_err());
+        for id in ids {
+            let task = TaskId::from_uuid(id);
+            worker
+                .submit(task, 5, "修正".into(), outputs())
+                .await
+                .unwrap();
+            boss.change(task, 6, Approve).await.unwrap();
+        }
+        worker
+            .submit(bound, 6, "复核新版本".into(), outputs())
+            .await
+            .unwrap();
+        boss.change(bound, 7, Approve).await.unwrap();
+        let info = db.project(h, pid).await.unwrap();
+        assert_eq!(info["issues"][0]["id"], problem["id"]);
+        assert_eq!(info["issues"][0]["resolved_version"], 7);
+        boss.submit(main, v, "阶段一".into(), outputs())
+            .await
+            .unwrap();
+        reviewer.change(main, v + 1, Approve).await.unwrap();
+        let next = db.iteration(h, pid, revision(first, v + 2)).await.unwrap();
+        assert_eq!(next["revision"], 3);
+        let second: Uuid = serde_json::from_value(next["id"].clone()).unwrap();
+        let restore = || Restore {
+            current: second,
+            stage: first,
+            reason: "恢复上一阶段".into(),
+        };
+        assert!(db.iteration(h, pid, restore()).await.is_err());
+        let follow = TaskId::from_uuid(second);
+        let accepted = accept(follow).await;
+        boss.submit(follow, accepted, "阶段二".into(), outputs())
+            .await
+            .unwrap();
+        reviewer
+            .change(follow, accepted + 1, Approve)
+            .await
+            .unwrap();
+        assert!(db.iteration(manager, pid, restore()).await.is_err());
+        db.iteration(h, pid, restore()).await.unwrap();
+        let after = db.project(h, pid).await.unwrap();
+        assert_eq!(after["selected_stage"], first.to_string());
+        assert_eq!(after["stages"][1]["base"], first.to_string());
+        assert_eq!(after["stages"].as_array().unwrap().len(), 2);
+        assert!(db.iteration(h, pid, restore()).await.is_err());
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn folder_membership_is_stable_scoped_and_independent_from_attendance() {
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let assignment = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (_, leader) = org.hire(profile("一组"), assignment).await.unwrap();
+        let (_, other) = org.hire(profile("二组"), assignment).await.unwrap();
+        let (_, member) = org.hire(profile("成员"), assignment).await.unwrap();
+        let (_, peer) = org.hire(profile("同事"), assignment).await.unwrap();
+        let human = owner(db).await;
+        let lead = leader.snapshot().id;
+        let other = other.snapshot().id;
+        let member = member.snapshot().id;
+        let peer = peer.snapshot().id;
+        let dept = org
+            .create_department(root.department_id, "A/B:独立部门", "")
+            .await
+            .unwrap();
+        let pid = Uuid::new_v4();
+        db.create_project(
+            human,
+            NewProject {
+                id: pid,
+                name: "多目录".into(),
+                lead: boss.into_uuid(),
+                members: vec![lead.into_uuid(), other.into_uuid()],
+            },
+        )
+        .await
+        .unwrap();
+        let owner_dirs = db.project(Human(human), pid).await.unwrap();
+        let folders = owner_dirs["workspaces"].as_array().unwrap();
+        assert_eq!(folders.len(), 2);
+        assert!(folders.iter().any(|f| f["department"] == dept.name
+            && !f["department_dir"].as_str().unwrap().contains(['/', ':'])));
+        for (manager, employee) in [(lead, member), (other, peer)] {
+            db.change_project(
+                Human(human),
+                pid,
+                Change::Assign {
+                    employee: employee.into_uuid(),
+                    reports_to: Some(manager.into_uuid()),
+                    support_minutes: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let dirs =
+            async |person| db.project(Employee(person), pid).await.unwrap()["workspaces"].clone();
+        let first = dirs(lead).await;
+        assert_eq!(first, dirs(member).await);
+        assert_ne!(first, dirs(peer).await);
+        assert_eq!(first.as_array().unwrap().len(), 2);
+        assert_eq!(dirs(boss).await.as_array().unwrap().len(), 1);
+        db.change_project(Employee(member), pid, Change::Leave)
+            .await
+            .unwrap();
+        assert!(db.project(Employee(member), pid).await.is_err());
+        assert_eq!(first, dirs(lead).await);
+    }
+    with_db(check).await;
+}

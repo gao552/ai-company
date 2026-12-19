@@ -623,7 +623,8 @@ async fn main() -> Result<()> {
     let database = Arc::new(
         Database::connect(&config.database_url, config.database_max_connections)
             .await
-            .context("failed to connect to PostgreSQL")?,
+            .context("failed to connect to PostgreSQL")?
+            .with_output_store(Arc::new(runtime::Workspace)),
     );
 
     if args == ["seed-demo"] {

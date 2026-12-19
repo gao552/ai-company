@@ -31,7 +31,8 @@ SELECT json_build_object(
  CASE WHEN r.state='ready' AND r.purpose IN ('meeting','kickoff')
       AND NOT EXISTS (SELECT 1 FROM ready_runtime_jobs q WHERE q.id=r.id)
       THEN 'queued' ELSE r.state END AS state,r.steps,r.updated_at,r.queue_position,
- r.input_tokens,r.output_tokens, CASE WHEN r.purpose='agenda' OR r.owner_request IS NOT NULL THEN ''
+ r.input_tokens,r.output_tokens, CASE WHEN r.purpose='agenda' OR r.owner_request IS NOT NULL OR EXISTS(
+     SELECT FROM employee_plans help WHERE help.support_origin=r.id AND help.support_step=r.steps) THEN ''
  WHEN r.purpose='meeting' THEN r.progress
  WHEN r.purpose='plan' AND r.progress IS JSON OBJECT THEN (r.progress::jsonb-'follow_up')::text
  WHEN r.purpose IN ('execute','integrate') AND (r.state='done' OR EXISTS (
@@ -43,13 +44,18 @@ SELECT json_build_object(
  EXISTS(SELECT 1 FROM scoped_runtime_jobs s WHERE s.id=r.id) AS current
  FROM selected_jobs r) j),
  'tasks',(SELECT coalesce(json_agg(json_build_object('id',id,'parent',parent_id,'actor',coalesce(assignee,candidate),
- 'title',objective,'version',version,'state',state,'delivery',delivery)),'[]') FROM tasks WHERE id IN (SELECT * FROM selected)),
+ 'title',objective,'version',version,'state',state,'delivery',delivery,
+ 'criteria',criteria,'outputs',brief->'outputs','spec_refs',brief->'spec_refs','source',brief->'source')),'[]') FROM tasks WHERE id IN (SELECT * FROM selected)),
  'events',(SELECT coalesce(json_agg(json_build_object('time',occurred_at,'action',action,'task',task_id,
  'actor',actor_employment,'note',left(note,4000)) ORDER BY occurred_at),'[]') FROM task_events WHERE task_id IN (SELECT * FROM selected)),
  'requests',(SELECT coalesce(json_agg(json_build_object('id',id,'actor',requester_employment_id,
  'title',role_title,'reason',reason,'version',version,'skills',skills_required)),'[]') FROM hiring_requests WHERE status='pending' AND requester_employment_id IS NOT NULL AND (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))),
  'files',(SELECT coalesce(json_agg(json_build_object('task',s.task_id,'version',s.version,'keys',jsonb_object_keys_list.keys)),'[]')
  FROM scoped_submissions s CROSS JOIN LATERAL (SELECT json_agg(k) AS keys FROM jsonb_object_keys(s.outputs) k) jsonb_object_keys_list),
+ 'support',(SELECT coalesce(json_agg(json_build_object('actor',r.employment_id,'helper',h.employment_id,
+    'task',r.task_id,'until',h.support_until,'status',coalesce(h.outcome,
+        CASE WHEN h.support_tools THEN 'checking' ELSE 'pending' END)) ORDER BY h.created_at DESC),'[]')
+    FROM employee_plans h JOIN selected_jobs r ON r.id=h.support_origin),
  'plans',(SELECT coalesce(json_agg(json_build_object('actor',employment_id,'task',task_id,'created',created_at,
  'source',coalesce((SELECT CASE WHEN w.agent_id IS NULL THEN 'duty' ELSE 'initiative' END FROM work_patterns w WHERE w.id=employee_plans.pattern_id),'personal'),
  'due',due_at,'wake_on',wake_on,'ready',ready_at,'reason',reason,'closed',closed_at,'outcome',outcome)
@@ -115,6 +121,7 @@ class Lab(CompanyLifecycle):
         self.phase = "idle"
         self.people, self.rounds = {}, []
         self.materials = []
+        self.project_lead = None
         self.proc = self.folder = None
         self.project_id = self.project_dir = self.pgdata = self.server_exe = None
         self.company_dir = self.company_id = self.company_name = self.director = None
@@ -258,6 +265,8 @@ class Lab(CompanyLifecycle):
             NO_COLOR="1",
             AI_COMPANY_PROJECTS_ROOT=str(self.active_projects_root or self.projects_root()),
             AI_COMPANY_REPO_ROOT=str(project_dir / "repo"),
+            AI_COMPANY_TEAM_WORKSPACE=str(project_dir / "repo") if self.project_id else "",
+            AI_COMPANY_PROJECT_SOURCE=self.source if self.project_id else "",
             AI_COMPANY_ARTIFACTS_ROOT=str(project_dir / "artifacts"),
             RUNTIME_HARNESS=self.harness,
             RUNTIME_DSH_WORKSPACE_ROOT=str(project_dir / "worktrees"),
@@ -431,6 +440,10 @@ class Lab(CompanyLifecycle):
                     "companies": self.list_companies(), "projects": self.list_persisted_projects()}
         if self.proc.poll() is not None:
             raise RuntimeError("Rust 服务已退出，请查看 " + str(self.folder / "server.log"))
+        # The database is authoritative if a process stopped between a stage
+        # decision and saving the lab's small local session file.
+        if self.project_lead and self.phase == "running":
+            self.sync_stage()
         state = self.query(self.scoped(SNAPSHOT))
         with (self.folder / "server.log").open("rb") as log:
             log.seek(self.trace_offset)
@@ -468,34 +481,38 @@ class Lab(CompanyLifecycle):
         job_ids = {j["id"] for j in state["jobs"]}
         state["tools"] = [t for t in self.tools if t["job"] in job_ids]
         state["training"] = [dict(record) for record in self.onboarding.records.values()]
+        state["team"] = self.team()
+        state["shared_workspace"] = str(self.project_dir / "repo") if self.project_dir else None
+        lead = self.project_lead or self.director
         state["consultations"] = (self.api(f"/owner/v1/consultations/{self.source}", method="GET")
                                   if self.project_id else [])
         if self.phase == "meeting":
             jobs = {j["id"]: j for j in state["jobs"]}
             last = self.rounds[-1]["jobs"] if self.rounds else {}
             state["can_target"] = True
-            state["can_release"] = self.director in last and all(
+            state["can_release"] = lead in last and all(
                 jobs.get(jid, {}).get("state") == "done" for jid in last.values())
         state.update(phase=self.phase, people=self.people, rounds=self.rounds, materials=self.materials,
                      folder=str(self.folder),
                      company_id=self.company_id, company_name=self.company_name, company_root=str(self.company_dir),
                      staffing=self.staffing, ready=self.leaders_ready(), history=self.history,
                      project_id=self.project_id, project_root=str(self.project_dir) if self.project_dir else None,
-                     requirement=self.requirement, director=self.director,
+                     requirement=self.requirement, director=lead, company_director=self.director,
                      harness=self.harness, dsh_available=self.dsh_available, permission_mode=self.permission_mode)
         (self.folder / "activity.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return state
 
     def upload(self, prepared):
-        if self.phase not in ("company", "meeting"):
-            raise ValueError("请在发言前上传资料")
+        if self.phase not in ("company", "meeting", "running"):
+            raise ValueError("请先打开公司")
         item = self.api("/owner/v1/materials", prepared)
         self.materials.append(item)
         self.save_session_state()
         return item
 
     def material_path(self, key):
-        if not any(m["id"] == key for m in self.materials):
+        if (not any(m["id"] == key for m in self.materials)
+                and not any(m["id"] == key for m in (self.team() or {}).get("library", []))):
             raise ValueError("附件不属于本次项目")
         return f"/owner/v1/materials/{uuid.UUID(key)}"
 
@@ -521,7 +538,9 @@ class Lab(CompanyLifecycle):
             raise ValueError("请明确选择本次参与人员")
         self.check_dsh_gateway()
         if self.phase == "company":
-            self.begin_project(body.get("project_id"))
+            # Opening and consultation recipients never acquire membership.
+            initial = body.get("team_members", [])
+            self.begin_project(body.get("project_id"), body.get("project_lead"), initial)
         if consult:
             self.api("/owner/v1/consultations", dict(source=self.source, topic=text,
                      recipients=members, materials=ids, allow_sharing=body.get("allow_sharing") is True))
@@ -530,7 +549,8 @@ class Lab(CompanyLifecycle):
         jobs = {j["id"]: j for j in state["jobs"]}
         if any(j["state"] == "ready" and j["purpose"] == "meeting" and not j.get("meeting_id") for j in jobs.values()):
             raise ValueError("请等待本轮发言结束")
-        speakers = [emp for emp in members if emp != self.director] + [self.director]
+        lead = self.project_lead or self.director
+        speakers = [emp for emp in members if emp != lead] + [lead]
         turn = {"text": text, "jobs": {}, "materials": selected}
         previous = list(self.rounds)
         for emp in speakers:
@@ -548,7 +568,7 @@ class Lab(CompanyLifecycle):
                     history.append("本人此前的回复：" + opinion["response"])
             r = self.api("/owner/v1/meetings/turn", {
                 "speaker": emp, "source": self.source, "topic": text, "discussion": "\n".join(history),
-                "summarize": emp == self.director,
+                "summarize": emp == lead,
                 "prior_jobs": list(turn["jobs"].values()), "materials": ids,
             })
             if not turn["jobs"]:
@@ -558,10 +578,23 @@ class Lab(CompanyLifecycle):
             turn["jobs"][emp] = r["job_id"]
             self.save_session_state()
 
-    def release(self, b):
-        if self.phase != "meeting" or not self.rounds:
+    def sync_stage(self):
+        pid = uuid.UUID(self.source)
+        current = self.query(f"""SELECT json_build_object('id',t.id,'content',v.document->>'content')
+            FROM projects p JOIN tasks t ON t.project_id=p.id AND t.parent_id IS NULL
+            JOIN requirement_versions v ON v.id=p.id AND v.version=(t.brief->'source'->>'version')::int
+            WHERE p.id='{pid}' AND (t.state NOT IN ('completed','declined') OR t.id=p.selected_stage)
+            ORDER BY (t.state='completed') LIMIT 1""")
+        if current:
+            self.root, self.requirement = current["id"], current["content"]
+
+    def release(self, b, revision=False):
+        if revision:
+            if self.phase != "running" or not self.project_lead or b.get("root") != self.root:
+                raise ValueError("阶段已经改变，请刷新后重试。")
+        elif self.phase != "meeting" or not self.rounds:
             raise ValueError("请先召开启动会")
-        if not self.leaders_ready() or not self.snapshot()["can_release"]:
+        elif not self.leaders_ready() or not self.snapshot()["can_release"]:
             raise ValueError("请等待本轮受邀人员发言和项目负责人总结完成。发言失败时请重新发送。")
         self.check_dsh_gateway()
         goal, requirements = b["goal"].strip(), b["requirement"].strip()
@@ -575,11 +608,26 @@ class Lab(CompanyLifecycle):
         if len(outputs) > 256 or sum(map(len, outputs)) > 16384:
             raise ValueError("交付项数量最多 256 项且合计最多 16384 字，大型工程请改用目录清单交付。")
         fragments = [{"key": f"part{i}", "text": s.strip()} for i, s in enumerate(requirements.splitlines()) if s.strip()]
+        library = (self.team() or {}).get("library", [])
+        bound = materials.select_materials(b.get("materials", []), library)
+        lead = self.project_lead or self.director
+        if any(m["restricted"] and lead != m["publisher"] and lead not in m["readers"] for m in bound):
+            raise ValueError("项目负责人无权查阅选中的资料")
+        specs = [{"kind": "project_material", "id": m["id"], "sha256": m["sha256"],
+                  "label": m["title"][:180] + " v" + str(m["revision"])} for m in bound]
+        if revision:
+            result = self.api(self.team_path() + "/iterations", dict(action="revision", root=self.root,
+                expected=b["expected"], objective=goal, criteria=b["criteria"], reason=b["reason"],
+                requirement=dict(content=requirements, fragments=fragments),
+                brief=dict(outputs=outputs, spec_refs=specs, refs=[f["key"] for f in fragments])))
+            self.root, self.requirement = result["id"], requirements
+            self.save_session_state()
+            return
         source = {"id": self.source, "version": 1}
         self.api(f"/owner/v1/requirements/{source['id']}/versions/1",
                  {"content": requirements, "fragments": fragments}, "PUT")
-        self.root = self.api("/owner/v1/tasks", {"candidate": self.director, "autonomous": True,
-            "objective": goal, "criteria": b["criteria"], "brief": {"source": source, "outputs": outputs,
+        self.root = self.api("/owner/v1/tasks", {"candidate": lead, "autonomous": True,
+            "objective": goal, "criteria": b["criteria"], "brief": {"source": source, "outputs": outputs, "spec_refs": specs,
             "refs": [f["key"] for f in fragments]}})["id"]
         self.requirement = requirements
         self.phase = "running"
@@ -626,6 +674,24 @@ class Lab(CompanyLifecycle):
                 raise
         elif path == "/recruit":
             self.recruit()
+        elif path == "/new-project":
+            self.begin_project(body.get("project_id"), body.get("project_lead"), body.get("team_members"))
+        elif path == "/project-member":
+            if body.get("action") not in ("invite", "assign", "remove", "access"):
+                raise ValueError("无效的项目成员操作")
+            if body["action"] in ("invite", "assign"):
+                supervisor = body.get("reports_to") or self.project_lead
+                person = self.people.get(body.get("employee"))
+                if not person or person["dept"] != self.people.get(supervisor, {}).get("dept"):
+                    raise ValueError("只能在同部门内组队。跨部门请发起协助、会议或征询。")
+            try:
+                self.api(self.team_path(), body)
+            except ValueError as exc:
+                if "(409)" in str(exc):
+                    raise ValueError("成员或资料权限已变化，或仍有关联任务、下属或会议。请刷新并确认交接情况。") from None
+                raise
+        elif path == "/publish-material":
+            self.api(self.team_path() + "/library", body)
         elif path == "/archive":
             self.archive()
         elif path in ("/speak", "/consult"):
@@ -642,8 +708,15 @@ class Lab(CompanyLifecycle):
             if self.phase != "idle":
                 raise ValueError("运行中不能清理缓存")
             return self.clean_cache(body.get("project_id"))
-        elif path == "/release":
-            self.release(body)
+        elif path in ("/release", "/revision"):
+            self.release(body, revision=path == "/revision")
+        elif path == "/iteration":
+            if self.phase != "running" or body.get("action") not in ("restore", "report", "resolve"):
+                raise ValueError("无效的阶段操作")
+            self.api(self.team_path() + "/iterations", body)
+            if body["action"] == "restore":
+                self.sync_stage()
+                self.save_session_state()
         elif path == "/hire" and any(s["id"] == body["id"] for s in self.staffing):
             self.recruit(body["id"])
         elif path == "/hire":
@@ -739,7 +812,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(413, {"error": "文件或请求过大，单个附件最大 64 MiB"})
             if self.path == "/material":
                 with LOCK:
-                    if lab.phase not in ("company", "meeting"):
+                    if lab.phase not in ("company", "meeting", "running"):
                         raise ValueError("请先打开公司")
                     scope = (lab.company_dir, lab.source)
                     root = lab.projects_root()

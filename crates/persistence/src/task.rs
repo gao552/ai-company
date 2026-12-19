@@ -103,7 +103,10 @@ fn decode(row: PgRow) -> Task {
 const VISIBLE: &str = "SELECT t.*, p.assignee AS parent_owner,
     ARRAY(SELECT prerequisite FROM task_dependencies WHERE task_id=t.id ORDER BY prerequisite) deps
     FROM tasks t LEFT JOIN tasks p ON p.id=t.parent_id
-    WHERE (t.human_reviewer=$1 OR $2 IN (t.assignee,t.candidate,p.assignee))";
+    WHERE (t.human_reviewer=$1 OR ($2 IN (t.assignee,t.candidate,p.assignee)
+        AND (t.project_id IS NULL OR EXISTS(SELECT FROM active_project_members m
+            WHERE m.project_id=t.project_id AND m.employee=$2 AND m.support_until IS NULL
+            AND m.department_id=CASE WHEN p.assignee=$2 THEN p.project_department_id ELSE t.project_department_id END))))";
 
 pub(super) async fn visible(tx: &mut Tx<'_>, actor: Participant, id: TaskId) -> Result<Task> {
     let (human, employee) = ids(actor);
@@ -145,10 +148,11 @@ async fn authorize_candidate(
     tx: &mut Tx<'_>,
     reviewer: Participant,
     candidate: EmploymentId,
+    parent: Option<TaskId>,
 ) -> Result<()> {
     if let Participant::Employee(manager) = reviewer {
-        sqlx::query("SELECT id FROM employments WHERE id=$1 AND manager_employment_id=$2 AND status='active' FOR SHARE")
-            .bind(candidate.into_uuid()).bind(manager.into_uuid()).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(TaskError::Forbidden)?;
+        sqlx::query("SELECT id FROM employments WHERE id=$1 AND id IN (SELECT task_recipients($3,$2)) AND status='active' FOR SHARE")
+            .bind(candidate.into_uuid()).bind(manager.into_uuid()).bind(parent.map(TaskId::into_uuid)).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(TaskError::Forbidden)?;
         Ok(())
     } else {
         authorize(tx, Participant::Employee(candidate)).await
@@ -175,27 +179,141 @@ pub(super) async fn validate_scope(
         .map_err(|_| TaskError::Invalid)
 }
 
+pub(super) async fn check_resources(
+    tx: &mut Tx<'_>,
+    brief: &ResolvedBrief,
+    project: Option<Uuid>,
+    employee: EmploymentId,
+) -> Result<()> {
+    let refs: Vec<_> = brief
+        .spec_refs
+        .iter()
+        .filter(|r| r.kind == "project_material")
+        .collect();
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let ids = refs
+        .iter()
+        .map(|r| Uuid::parse_str(&r.id).map_err(|_| TaskError::Invalid))
+        .collect::<Result<Vec<_>>>()?;
+    if !ai_company_application::material::valid_ids(&ids) {
+        return Err(TaskError::Invalid);
+    }
+    let rows = sqlx::query(
+        "SELECT f.id,f.sha256,jsonb_array_length(f.previews) images,length(f.excerpt) chars
+        FROM meeting_materials f JOIN project_readers r ON r.material_id=f.id
+        WHERE r.project_id=$1 AND r.employee=$2 AND f.id=ANY($3)",
+    )
+    .bind(project)
+    .bind(employee.into_uuid())
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    if rows.len() != ids.len() {
+        return Err(TaskError::Forbidden);
+    }
+    if rows
+        .iter()
+        .map(|r| r.get::<i32, _>("images") as usize)
+        .sum::<usize>()
+        > ai_company_application::material::MAX_IMAGES
+        || rows
+            .iter()
+            .map(|r| r.get::<i32, _>("chars") as usize)
+            .sum::<usize>()
+            > ai_company_application::material::MAX_TEXT
+        || refs.iter().zip(ids).any(|(reference, id)| {
+            !rows.iter().any(|r| {
+                r.get::<Uuid, _>("id") == id
+                    && reference
+                        .sha256
+                        .as_deref()
+                        .is_none_or(|sha| sha == r.get::<&str, _>("sha256"))
+            })
+        })
+    {
+        return Err(TaskError::Invalid);
+    }
+    Ok(())
+}
+
 pub(super) async fn insert_proposal(
     id: TaskId,
     tx: &mut Tx<'_>,
     actor: Participant,
     p: Proposal,
-    brief: Option<ResolvedBrief>,
+    mut brief: Option<ResolvedBrief>,
     autonomous: bool,
 ) -> Result<Task> {
     let (human, _) = ids(actor);
-    authorize_candidate(tx, actor, p.candidate).await?;
     let parent = p.parent.map(TaskId::into_uuid);
+    let source = brief.as_ref().map(|b| b.source.id);
+    let project:Option<Uuid>=sqlx::query_scalar("SELECT p.id FROM projects p WHERE p.id=CASE
+        WHEN $1::uuid IS NULL THEN $2 ELSE (SELECT project_id FROM tasks WHERE id=$1) END FOR SHARE")
+        .bind(parent).bind(source).fetch_optional(&mut **tx).await.map_err(db_error)?;
+    if let Some(pid) = project {
+        if source != Some(pid) {
+            return Err(TaskError::Invalid);
+        }
+        if let Some(work) = parent {
+            // A formal order starts an independent department team. No employee
+            // joins the commissioning manager's roster, even temporarily.
+            let added = sqlx::query_scalar::<_,Uuid>(
+                "INSERT INTO project_members(project_id,employee,status,commission)
+                 SELECT $1,c.recipient,'active',$2 FROM department_commissions c
+                 JOIN tasks t ON t.id=$2 AND t.assignee=c.supervisor AND t.project_id=c.project_id
+                 WHERE c.project_id=$1 AND c.supervisor=$3 AND c.recipient=$4
+                 ON CONFLICT DO NOTHING RETURNING department_id")
+                .bind(pid).bind(work).bind(ids(actor).1).bind(p.candidate.into_uuid())
+                .fetch_optional(&mut **tx).await.map_err(db_error)?;
+            if let Some(department) = added {
+                sqlx::query("INSERT INTO audit_records(actor_type,action,target_type,target_id,after)
+                    VALUES('system','project.commission','project',$1,
+                    jsonb_build_object('task',$2::uuid,'department',$3::uuid,'lead',$4::uuid))")
+                    .bind(pid).bind(work).bind(department).bind(p.candidate.into_uuid())
+                    .execute(&mut **tx).await.map_err(db_error)?;
+            }
+        } else if !sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT FROM projects p JOIN active_project_members m ON p.id=m.project_id
+            WHERE p.id=$1 AND p.lead=$2 AND m.employee=p.lead AND p.owner_id=$3)")
+            .bind(pid).bind(p.candidate.into_uuid()).bind(human)
+            .fetch_one(&mut **tx).await.map_err(db_error)? {
+            return Err(TaskError::Forbidden);
+        }
+    }
+    authorize_candidate(tx, actor, p.candidate, p.parent).await?;
+    if let Some(b) = brief.as_mut() {
+        if parent.is_some() && project.is_some() {
+            // A parent can pin references, but cannot grant its own private access
+            // to an employee. Remove even the labels of non-readable revisions.
+            let allowed: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT material_id FROM project_readers
+                  WHERE project_id=$1 AND employee=$2",
+            )
+            .bind(project)
+            .bind(p.candidate.into_uuid())
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_error)?;
+            b.spec_refs.retain(|r| {
+                r.kind != "project_material"
+                    || r.id.parse::<Uuid>().is_ok_and(|id| allowed.contains(&id))
+            });
+        }
+        check_resources(tx, b, project, p.candidate).await?;
+    }
     sqlx::query(
-        "INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,brief,state,version,autonomous)
-            VALUES($1,$2,$3,$4,$5,$6,$7,'proposed',1,COALESCE((SELECT autonomous FROM tasks WHERE id=$2),$8))",
+        "INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,candidate,brief,state,version,autonomous,project_id)
+            VALUES($1,$2,$3,$4,$5,$6,$7,'proposed',1,COALESCE((SELECT autonomous FROM tasks WHERE id=$2),$8),$9)",
     )
     .bind(id.into_uuid())
     .bind(parent)
     .bind(human)
     .bind(p.objective)
     .bind(p.criteria)
-    .bind(p.candidate.into_uuid()).bind(brief.map(sqlx::types::Json)).bind(autonomous)
+    .bind(p.candidate.into_uuid()).bind(brief.map(sqlx::types::Json)).bind(autonomous).bind(project)
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
@@ -346,7 +464,28 @@ impl TaskStore for Database {
         if let Some(b) = &resolved {
             validate_scope(&mut tx, b, &p.objective, &p.criteria).await?;
         }
+        let parent = p.parent;
         let task = insert_proposal(id, &mut tx, actor, p, resolved, autonomous).await?;
+        if let Some(parent) = parent {
+            let invalidate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM tasks t JOIN runtime_jobs j ON j.task_id=t.id
+                WHERE t.id=$1 AND t.project_id IS NOT NULL AND t.version=j.task_version AND j.purpose IN ('plan','integrate','execute'))")
+                .bind(parent.into_uuid()).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if invalidate {
+                sqlx::query("UPDATE tasks SET version=version+1 WHERE id=$1")
+                    .bind(parent.into_uuid())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                record(
+                    &mut tx,
+                    actor,
+                    parent,
+                    "append_task",
+                    &id.into_uuid().to_string(),
+                )
+                .await?;
+            }
+        }
         tx.commit().await.map_err(db_error)?;
         Ok(task)
     }
@@ -421,11 +560,26 @@ impl TaskStore for Database {
             .candidate
             .filter(|c| revise || Some(*c) != original.candidate)
         {
-            authorize_candidate(&mut tx, task.reviewer, next).await?;
+            let in_scope:bool=sqlx::query_scalar("SELECT t.project_id IS NULL OR EXISTS(
+                SELECT FROM active_project_members m JOIN projects p ON p.id=m.project_id
+                WHERE m.project_id=t.project_id AND m.employee=$2 AND m.department_id=t.project_department_id
+                  AND m.support_until IS NULL AND (t.parent_id IS NOT NULL OR p.lead=m.employee))
+                FROM tasks t WHERE t.id=$1")
+                .bind(id.into_uuid()).bind(next.into_uuid()).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if !in_scope {
+                return Err(TaskError::Forbidden);
+            }
+            authorize_candidate(&mut tx, task.reviewer, next, task.parent).await?;
+            if let Some(b) = load_brief(&mut tx, id.into_uuid()).await? {
+                check_resources(&mut tx, &b, Some(b.source.id), next).await?;
+            }
         }
         if task.assignee != original.assignee {
             if let Some(next) = task.assignee {
-                authorize_candidate(&mut tx, task.reviewer, next).await?;
+                authorize_candidate(&mut tx, task.reviewer, next, task.parent).await?;
+                if let Some(b) = load_brief(&mut tx, id.into_uuid()).await? {
+                    check_resources(&mut tx, &b, Some(b.source.id), next).await?;
+                }
             }
             let conflict: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM tasks
@@ -439,11 +593,30 @@ impl TaskStore for Database {
             if conflict {
                 return Err(TaskError::Invalid);
             }
-            let (leader,reports):(bool,bool)=sqlx::query_as("SELECT
+            let (leader, reports): (bool, bool) = sqlx::query_as(
+                "SELECT
                 EXISTS(SELECT 1 FROM departments WHERE leader_employment_id=$1 AND status='active'),
-                EXISTS(SELECT 1 FROM employments WHERE manager_employment_id=$1 AND status='active')")
-                .bind(task.assignee.map(EmploymentId::into_uuid)).fetch_one(&mut *tx).await.map_err(db_error)?;
-            task.pending_kickoff = Kickoff::required(leader, reports);
+                task_manager($2,$1)",
+            )
+            .bind(task.assignee.map(EmploymentId::into_uuid))
+            .bind(id.into_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            let local_team: bool = sqlx::query_scalar(
+                "SELECT project_id IS NULL OR EXISTS(
+                SELECT FROM task_reports($1,$2)) FROM tasks WHERE id=$1",
+            )
+            .bind(id.into_uuid())
+            .bind(task.assignee.map(EmploymentId::into_uuid))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            task.pending_kickoff = if local_team {
+                Kickoff::required(leader, reports)
+            } else {
+                None
+            };
         }
         sqlx::query(
             "UPDATE tasks SET objective=$2,criteria=$3,candidate=$4,assignee=$5,state=$6,
@@ -486,7 +659,7 @@ impl TaskStore for Database {
             let minutes:Option<String>=sqlx::query_scalar(r#"
                 WITH team AS (
                     SELECT e.id,a.name,t.brief->'source'->>'id' AS source FROM tasks t
-                    JOIN employments e ON e.status='active' AND (e.id=t.assignee OR e.manager_employment_id=t.assignee)
+                    JOIN employments e ON e.status='active' AND (e.id=t.assignee OR e.id IN (SELECT task_reports(t.id,t.assignee)))
                     JOIN agents a ON a.id=e.agent_id
                     WHERE t.id=$1 AND t.autonomous AND t.brief->'source'->>'version'='1'
                 ), turns AS (
@@ -511,15 +684,19 @@ impl TaskStore for Database {
             }
         }
         if submitting {
+            let snapshots = self
+                .freeze_outputs(&mut tx, id.into_uuid(), &outputs)
+                .await?;
             use sha2::{Digest, Sha256};
             let bytes = serde_json::to_vec(&outputs).map_err(|_| TaskError::Invalid)?;
             sqlx::query(
-                "INSERT INTO task_submissions(task_id,version,outputs,sha256) VALUES($1,$2,$3,$4)",
+                "INSERT INTO task_submissions(task_id,version,outputs,sha256,snapshots) VALUES($1,$2,$3,$4,$5)",
             )
             .bind(id.into_uuid())
             .bind(task.version)
             .bind(sqlx::types::Json(outputs))
             .bind(hex::encode(Sha256::digest(bytes)))
+            .bind(snapshots)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;

@@ -1391,7 +1391,7 @@ impl ProjectGitRepo {
                 let s = self.temp_wt.to_string_lossy().into_owned();
                 let _ = run_git_raw(&self.repo_dir, &["worktree", "remove", "--force", &s]);
                 let _ = fs::remove_dir_all(&self.temp_wt);
-                let _ = run_git_raw(&self.repo_dir, &["worktree", "prune"]);
+                // Do not prune unrelated worktree registrations in a team-owned repository.
             }
         }
         let _guard = TempWorktreeGuard {

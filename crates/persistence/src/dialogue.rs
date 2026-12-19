@@ -3,14 +3,13 @@
 use crate::{
     meeting::{free_slot, notify},
     repository::db_error,
-    task::record,
 };
 use ai_company_application::{
     action::Coordination,
     ports::{StoreError, StoreResult},
     runtime::Job,
 };
-use ai_company_domain::{identity::TaskId, task::Participant};
+use ai_company_domain::task::Participant;
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use sqlx::{Postgres, Row, Transaction};
@@ -116,6 +115,104 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
         )
     };
     match Coordination::parse(raw, &job.purpose, host) {
+        Some(command @ (Coordination::AcceptProject | Coordination::DeclineProject)) => {
+            let id=sqlx::query_scalar("SELECT project_id FROM pending_project_invitations WHERE job_id=$1 AND employee=$2")
+                .bind(job.id).bind(host).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+            let op = if matches!(command, Coordination::AcceptProject) {
+                ai_company_application::project::Change::Accept
+            } else {
+                ai_company_application::project::Change::Decline
+            };
+            crate::project::change(tx, Participant::Employee(job.employment), id, op)
+                .await
+                .map_err(|_| StoreError::StaleVersion)
+        }
+        Some(Coordination::InviteProject {
+            employee,
+            support_minutes,
+            progress,
+        }) => {
+            let Some(pid)=sqlx::query_scalar("SELECT project_id FROM project_job_scope WHERE job_id=$1 AND employee=$2 AND support_until IS NULL")
+                .bind(job.id).bind(host).fetch_optional(&mut **tx).await.map_err(db_error)? else{return Err(StoreError::StaleVersion)};
+            let op = ai_company_application::project::Change::Invite {
+                employee,
+                support_minutes,
+                reports_to: Some(host),
+            };
+            let note =
+                match crate::project::change(tx, Participant::Employee(job.employment), pid, op)
+                    .await
+                {
+                    Ok(()) => "邀请已发送，接受后才加入项目。",
+                    Err(ai_company_application::employee::EmployeeToolError::Store(e)) => {
+                        return Err(e)
+                    }
+                    Err(_) => "未发送，请检查是否同部门、在职或已入组。跨部门可请求协助。",
+                };
+            resume(tx, job.id, &format!("{progress}\\n{note}")).await
+        }
+        Some(Coordination::ReadMaterial { material, progress }) => {
+            let note = if crate::project::read_for_job(tx, job.id, host, material).await? {
+                "本次查阅的资料已附在当前工作中，任务指定版本保持不变。"
+            } else {
+                "资料不可读或超过单次预览上限。"
+            };
+            resume(tx, job.id, &format!("{progress}\\n{note}")).await
+        }
+        Some(Coordination::RequestSupport {
+            recipients,
+            topic,
+            materials,
+            minutes,
+            progress,
+        }) => {
+            let sent =
+                crate::support::request(tx, job, &recipients, &topic, &materials, minutes).await?;
+            if !sent {
+                return resume(
+                    tx,
+                    job.id,
+                    &format!("{progress}\n请求未发出，请检查在职人员和附件共享权限。"),
+                )
+                .await;
+            }
+            sqlx::query("UPDATE runtime_jobs SET progress=$2 WHERE id=$1")
+                .bind(job.id)
+                .bind(progress)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
+            Ok(())
+        }
+        Some(Coordination::CheckSupport) => {
+            sqlx::query(
+                "UPDATE employee_plans SET support_tools=true WHERE job_id=$1
+                AND NOT support_tools AND id IN (SELECT id FROM live_support) RETURNING id",
+            )
+            .bind(job.id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?
+            .ok_or(StoreError::StaleVersion)?;
+            resume(tx, job.id, "已接下本次独立核查。").await
+        }
+        Some(Coordination::DeclineSupport) => {
+            sqlx::query(
+                "UPDATE employee_plans SET closed_at=now(),outcome='cancelled'
+                WHERE job_id=$1 AND id IN (SELECT id FROM live_support) RETURNING id",
+            )
+            .bind(job.id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?
+            .ok_or(StoreError::StaleVersion)?;
+            sqlx::query("UPDATE runtime_jobs SET state='done',progress='' WHERE id=$1")
+                .bind(job.id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
+            Ok(())
+        }
         Some(Coordination::RequestHelp { request, progress }) => {
             sqlx::query("UPDATE runtime_jobs SET owner_request=$2,progress=$3
                 WHERE id=$1 AND state='waiting' AND purpose IN ('execute','integrate') RETURNING id")
@@ -127,7 +224,8 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
             let changed = sqlx::query(
                 "UPDATE employee_plans SET closed_at=now(),outcome='cancelled'
                 WHERE id=$1 AND employment_id=$2 AND automatic AND task_id IS NOT DISTINCT FROM $3
-                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL AND consultation IS NULL",
+                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL AND consultation IS NULL
+                AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=employee_plans.id)",
             )
             .bind(plan_id)
             .bind(host)
@@ -230,47 +328,90 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
                 .map_err(db_error)?;
             Ok(())
         }
-        Some(Coordination::Iterate { task_id, progress }) => {
-            let task = task.ok_or(StoreError::StaleVersion)?;
-            // Do not silently invalidate a dependent's accepted inputs.
-            let changed = sqlx::query(
-                "UPDATE tasks c SET state='working',delivery=NULL,version=c.version+1
-                FROM tasks p,employments e WHERE p.id=$1 AND p.state='working' AND p.assignee=$2
-                AND c.id=$3 AND c.parent_id=p.id AND c.autonomous AND c.state='completed'
-                AND e.id=c.assignee AND e.manager_employment_id=$2 AND e.status='active'
-                AND NOT EXISTS(SELECT FROM task_dependencies WHERE prerequisite=c.id)
-                AND NOT EXISTS(SELECT FROM task_bindings WHERE source=c.id AND target<>p.id)",
-            )
-            .bind(task)
-            .bind(host)
-            .bind(task_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_error)?;
-            if changed.rows_affected() == 0 {
-                return resume(tx,job.id,"无法重开。仅可选择已完成且无其他下游依赖的在职直属子任务。请检查分工或报告阻塞。").await;
-            }
+        Some(
+            command @ (Coordination::Iterate { .. }
+            | Coordination::AppendTask { .. }
+            | Coordination::ReportIssue { .. }),
+        ) => {
+            use ai_company_application::{employee::EmployeeToolError, project::Iteration};
+            use sqlx::Acquire;
+            let (work,version,project):(Uuid,i32,Option<Uuid>)=sqlx::query_as(
+                "SELECT t.id,t.version,t.project_id FROM runtime_jobs j JOIN tasks t ON t.id=j.task_id
+                 WHERE j.id=$1 AND t.version=j.task_version FOR UPDATE OF t")
+                .bind(job.id).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
             let actor = Participant::Employee(job.employment);
-            record(tx, actor, TaskId::from_uuid(task_id), "iterate", &progress).await?;
-            sqlx::query("UPDATE tasks SET version=version+1 WHERE id=$1")
-                .bind(task)
-                .execute(&mut **tx)
-                .await
-                .map_err(db_error)?;
-            record(
-                tx,
-                actor,
-                TaskId::from_uuid(task),
-                "iteration_requested",
-                &format!("{task_id} {progress}"),
-            )
-            .await?;
-            sqlx::query("UPDATE runtime_jobs SET state='done' WHERE id=$1")
-                .bind(job.id)
-                .execute(&mut **tx)
-                .await
-                .map_err(db_error)?;
-            Ok(())
+            let mut save = tx.begin().await.map_err(db_error)?;
+            let report = matches!(command, Coordination::ReportIssue { .. });
+            let (op, note) = match command {
+                Coordination::Iterate {
+                    task_id,
+                    affected,
+                    progress,
+                } => (
+                    Iteration::Reopen {
+                        parent: work,
+                        expected: version,
+                        task_id,
+                        affected,
+                        reason: progress.clone(),
+                    },
+                    progress,
+                ),
+                Coordination::AppendTask {
+                    work: extra,
+                    progress,
+                } => (
+                    Iteration::Append {
+                        parent: work,
+                        expected: version,
+                        work: extra,
+                    },
+                    progress,
+                ),
+                Coordination::ReportIssue {
+                    description,
+                    progress,
+                } => (
+                    Iteration::Report {
+                        task_id: work,
+                        description,
+                    },
+                    progress,
+                ),
+                _ => unreachable!(),
+            };
+            let result = if let Some(pid) = project {
+                crate::iteration::apply(&mut save, actor, pid, op).await
+            } else if let Iteration::Reopen {
+                task_id,
+                affected,
+                reason,
+                ..
+            } = op
+            {
+                crate::iteration::reopen(&mut save, actor, work, task_id, affected, &reason).await
+            } else {
+                Err(EmployeeToolError::Forbidden)
+            };
+            match result {
+                Ok(info) => {
+                    save.commit().await.map_err(db_error)?;
+                    if report {
+                        return resume(tx, job.id, &format!("{note}\n已登记问题 {info}")).await;
+                    }
+                    sqlx::query("UPDATE runtime_jobs SET state='done' WHERE id=$1")
+                        .bind(job.id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(db_error)?;
+                    Ok(())
+                }
+                Err(EmployeeToolError::Store(err)) => Err(err),
+                Err(_) => {
+                    save.rollback().await.map_err(db_error)?;
+                    resume(tx,job.id,"无法重开或追加任务。请核对直属人员、需求片段及全部受影响的下游任务，确认后再操作。").await
+                }
+            }
         }
         None => {
             resume(

@@ -850,7 +850,11 @@ impl DshHarness {
         // If an initialized Git project repository with a baseline commit is
         // present and this job does not yet have a worktree, allocate an
         // isolated per-job branch & `git worktree` instead of a bare directory.
-        if req.workspace_dir.is_none() && session.workspace_dir.is_none() {
+        // A team-owned workspace can contain a Git repository without opting
+        // into managed branches, checkpoints or administrative merges.
+        let team_owned =
+            env::var_os("AI_COMPANY_TEAM_WORKSPACE").is_some_and(|dir| !dir.is_empty());
+        if !team_owned && req.workspace_dir.is_none() && session.workspace_dir.is_none() {
             if let Some(repo) = self.git_repo(Some(session)) {
                 if repo.require_baseline(None).is_ok() {
                     let short_id: String = req
@@ -938,7 +942,7 @@ impl DshHarness {
         // Materialize authorized upstream artifact/manifest bindings into `_inputs/<name>/`.
         let inputs_dir = ws_dir.join("_inputs");
         if inputs_dir.exists() {
-            let _ = fs::remove_dir_all(&inputs_dir);
+            fs::remove_dir_all(&inputs_dir).context("clear previous authorized inputs")?;
         }
         let mut mounted_inputs = Vec::new();
         if !req.input_mounts.is_empty() {
@@ -946,6 +950,16 @@ impl DshHarness {
             fs::create_dir_all(&inputs_dir).context("create _inputs directory")?;
             for (idx, mount) in req.input_mounts.iter().enumerate() {
                 match mount {
+                    InputMount::ProjectFile { name, bytes } => {
+                        let filename = format!("file_{}", sanitize_shared_name(name, idx));
+                        let slot = format!("reference_{idx}");
+                        let folder = inputs_dir.join(&slot);
+                        fs::create_dir(&folder).context("create project reference folder")?;
+                        fs::write(folder.join(&filename), bytes)
+                            .context("write authorized project reference")?;
+                        mounted_inputs
+                            .push(format!("_inputs/{slot}/{filename} ({} bytes)", bytes.len()));
+                    }
                     InputMount::Artifact {
                         input_name,
                         artifact,
@@ -1093,8 +1107,35 @@ impl DshHarness {
             let paths = env::split_paths(&inherited).chain(std::iter::once(root.join("bin")));
             cmd.env("PATH", env::join_paths(paths)?);
         }
+        let shared = req
+            .team_dir
+            .filter(|_| self.config.permission_mode == "danger-full-access");
+        // Use the shared directory as cwd only when host access includes the
+        // private task folder. Never clean, restore or auto-capture shared files.
+        cmd.env_remove("AI_COMPANY_TEAM_WORKSPACE")
+            .env_remove("AI_COMPANY_REPO_ROOT")
+            .env_remove("AI_COMPANY_SHARED_DIR")
+            .env_remove("AI_COMPANY_DEPARTMENT_DIR")
+            .env("AI_COMPANY_TASK_DIR", &ws_dir);
+        if let Some(dir) = shared {
+            let dept = if dir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("group-"))
+            {
+                dir.parent().context("missing department folder")?
+            } else {
+                dir
+            };
+            cmd.env("AI_COMPANY_SHARED_DIR", dir)
+                .env("AI_COMPANY_DEPARTMENT_DIR", dept)
+                .env(
+                    "AI_COMPANY_REPO_ROOT",
+                    dept.parent().context("missing project folder")?,
+                );
+            prompt.push_str(&format!("\n当前目录为本组共享工作区。AI_COMPANY_REPO_ROOT 是总目录，AI_COMPANY_DEPARTMENT_DIR 是部门目录。个人任务目录为 {}，上述 _inputs 和 _shared 路径相对于个人任务目录 AI_COMPANY_TASK_DIR。共享成果用 workspace 相对路径指定。",ws_dir.display()));
+        }
         cmd.args(["--input-type=module", "-e", &bootstrap])
-            .current_dir(&ws_dir)
+            .current_dir(shared.unwrap_or(&ws_dir))
             .env("ELECTRON_RUN_AS_NODE", "1")
             .env("DSH_HOME", &dsh_home_dir)
             .env("TEMP", &tmp_dir)
@@ -1263,6 +1304,16 @@ impl DshHarness {
             bail!("DSH headless failed: {detail}");
         }
 
+        // A caller-supplied, one-shot workspace holds a private check, not a delivery.
+        if req.workspace_dir.is_some() && req.close_session_on_finish {
+            return Ok(RuntimeOutcome {
+                text: final_text,
+                completed,
+                input_tokens: total_input,
+                output_tokens: total_output,
+            });
+        }
+
         // Capture the complete directory snapshot (all files, including binaries,
         // >128 files, >4 MiB single file, >16 MiB total) into the content-addressed
         // artifact store so NO project file is ever silently dropped.
@@ -1275,7 +1326,7 @@ impl DshHarness {
         session.latest_manifest = Some(manifest.to_ref());
         // If this job runs in a managed Git worktree, checkpoint its changes
         // onto the job's private draft branch under the repository policy.
-        if let Some(slot_id) = session.git_slot_id.as_deref() {
+        if let Some(slot_id) = session.git_slot_id.as_deref().filter(|_| !team_owned) {
             if let Some(repo) = self.git_repo(Some(session)) {
                 let commit_res = repo
                     .commit_worktree(
@@ -1864,7 +1915,7 @@ pub fn collect_workspace_files(root: &Path) -> Result<Files> {
             if ft.is_dir() {
                 if matches!(
                     name_str.as_ref(),
-                    "_shared" | "_tmp" | ".git" | "node_modules" | "__pycache__"
+                    "_shared" | "_inputs" | "_tmp" | ".git" | "node_modules" | "__pycache__"
                 ) || name_str.starts_with('.')
                 {
                     continue;
@@ -2117,6 +2168,7 @@ mod tests {
             user_prompt: "",
             followup_prompt: None,
             workspace_dir: None,
+            team_dir: None,
             shared_files: &[],
             input_mounts: &[],
             images: &[],

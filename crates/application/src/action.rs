@@ -9,6 +9,27 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
+    InviteProject {
+        employee: Uuid,
+        support_minutes: Option<u32>,
+        progress: String,
+    },
+    AcceptProject,
+    DeclineProject,
+    ReadMaterial {
+        material: Uuid,
+        progress: String,
+    },
+    RequestSupport {
+        recipients: Vec<Uuid>,
+        topic: String,
+        minutes: u32,
+        #[serde(default)]
+        materials: Vec<Uuid>,
+        progress: String,
+    },
+    CheckSupport,
+    DeclineSupport,
     RequestHelp {
         request: String,
         progress: String,
@@ -35,7 +56,17 @@ pub enum Coordination {
         #[serde(default)]
         materials: Vec<Uuid>,
     },
+    AppendTask {
+        work: Box<crate::project::ExtraWork>,
+        progress: String,
+    },
+    ReportIssue {
+        description: String,
+        progress: String,
+    },
     Iterate {
+        #[serde(default)]
+        affected: Vec<Uuid>,
         task_id: Uuid,
         progress: String,
     },
@@ -52,6 +83,37 @@ impl Coordination {
             return None;
         }
         match &command {
+            Self::InviteProject {
+                employee,
+                support_minutes,
+                progress,
+            } if *employee != host && *support_minutes != Some(0) && valid(progress) => {
+                Some(command)
+            }
+            Self::ReadMaterial { progress, .. } if valid(progress) => Some(command),
+            Self::AcceptProject | Self::DeclineProject if purpose == "agenda" => Some(command),
+            Self::RequestSupport {
+                topic,
+                recipients,
+                materials,
+                minutes,
+                progress,
+            } if purpose != "agenda"
+                && *minutes > 0
+                && !recipients.contains(&host)
+                && valid(progress)
+                && valid(topic)
+                && !recipients.is_empty()
+                && recipients
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == recipients.len()
+                && crate::material::valid_ids(materials) =>
+            {
+                Some(command)
+            }
+            Self::CheckSupport | Self::DeclineSupport if purpose == "agenda" => Some(command),
             Self::RequestHelp { request, progress }
                 if matches!(purpose, "execute" | "integrate")
                     && valid(progress)
@@ -86,6 +148,13 @@ impl Coordination {
             {
                 Some(command)
             }
+            Self::AppendTask { progress, .. } if purpose == "integrate" && valid(progress) => {
+                Some(command)
+            }
+            Self::ReportIssue {
+                description,
+                progress,
+            } if purpose != "agenda" && valid(description) && valid(progress) => Some(command),
             Self::Iterate { progress, .. } if purpose == "integrate" && valid(progress) => {
                 Some(command)
             }
@@ -96,7 +165,29 @@ impl Coordination {
 
 pub fn available(job: &Job) -> Vec<&'static str> {
     let mut result = Vec::new();
-    if job.coordination.is_some() {
+    if let Some(data) = &job.coordination {
+        if job.purpose == "agenda" && assignment(job)["source"] == "project_invitation" {
+            return vec!["accept_project", "decline_project"];
+        }
+        if job.purpose == "agenda" && assignment(job)["source"] == "support" {
+            let mut actions = vec!["done", "decline_support", "message", "meet"];
+            if assignment(job)["support_tools"] != true {
+                actions.push("check_support");
+            }
+            return actions;
+        }
+        if data["project"].is_object() {
+            if job.purpose != "agenda" {
+                result.extend(["request_support", "report_issue"]);
+                if job.purpose == "integrate" {
+                    result.push("append_task");
+                }
+            }
+            result.push("read_material");
+            if data["project"]["can_invite"] == true {
+                result.push("invite_project");
+            }
+        }
         result.extend(["meet", "schedule", "cancel_plan", "message"]);
         if matches!(job.purpose.as_str(), "execute" | "integrate") {
             result.push("request_help");
@@ -136,7 +227,23 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                 .ok()
                 .as_ref()
                 .and_then(|v| v["action"].as_str()),
-            Some("meet" | "iterate" | "schedule" | "cancel_plan" | "message" | "request_help")
+            Some(
+                "accept_project"
+                    | "decline_project"
+                    | "invite_project"
+                    | "read_material"
+                    | "meet"
+                    | "iterate"
+                    | "append_task"
+                    | "report_issue"
+                    | "schedule"
+                    | "cancel_plan"
+                    | "message"
+                    | "request_support"
+                    | "check_support"
+                    | "decline_support"
+                    | "request_help"
+            )
         )
 }
 

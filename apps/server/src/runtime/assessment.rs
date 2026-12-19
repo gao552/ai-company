@@ -19,6 +19,7 @@ impl Settings {
                 user_prompt: material,
                 followup_prompt: None,
                 workspace_dir: None,
+                team_dir: None,
                 shared_files: &[],
                 input_mounts: &[],
                 images,

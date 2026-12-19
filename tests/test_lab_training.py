@@ -117,7 +117,11 @@ class TrainingTest(unittest.TestCase):
             prepare_company(lab, "美术部")
             lab.speak({"text":"设计", "departments":"美术部", "harness":"off"})
             wait_for(lambda s: s["can_release"])
-            lab.release(dict(goal="设计", requirement="给出方案", outputs="answer", criteria="明确"))
+            reference=lab.upload(room.materials.prepare("通用参考.md","可交接资料".encode(),lab.projects_root()))
+            library=lab.command("/publish-material",dict(title="规范",category="参考",material=reference["id"]))
+            self.assertEqual(library["team"]["library"][0]["revision"],1)
+            lab.release(dict(goal="设计", requirement="给出方案", outputs="answer", criteria="明确",
+                             materials=[reference["id"]]))
             req = wait_for(lambda s: s["requests"])["requests"][0]
             approve = dict(id=req["id"],action="fulfill")
             with room.LOCK:
@@ -171,6 +175,14 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(len(lab.people),3)
             self.assertEqual(calls[4],("概念设计师","kickoff"))
             self.assertIn("核心知识",executions[0])
+            self.assertIn("可交接资料",executions[0])
+            self.assertEqual(len(state["team"]["members"]),3)
+            members = {m["employee"]: m for m in state["team"]["members"]}
+            self.assertEqual(set(members), set(lab.people))
+            self.assertEqual(sum(m["reports_to"] is None for m in members.values()), 2)
+            for m in members.values():
+                if m["reports_to"]:
+                    self.assertEqual(m["department_id"], members[m["reports_to"]]["department_id"])
             self.assertEqual(reviews[0]["evidence"]["outputs_summary"],{"answer":"示例结果"})
             self.assertEqual(len(reviews), 2)
             self.assertIn("所有者已确认完成", executions[1])
@@ -187,7 +199,28 @@ class TrainingTest(unittest.TestCase):
             with room.LOCK:
                 with self.assertRaisesRegex(ValueError, "验收"):
                     lab.command("/archive", {})
-                lab.command("/review", {"expected":root["version"],"decision":"approve"})
+                first = lab.command("/review", {"expected":root["version"],"decision":"approve"})
+                stage = first["team"]["stages"][0]
+                self.assertEqual(first["team"]["selected_stage"], root["id"])
+                issue = lab.command("/iteration", dict(action="report", task_id=root["id"], description="需要补充依据"))
+                self.assertEqual(len(issue["team"]["issues"]), 1)
+                lab.command("/iteration", dict(action="resolve", issue=issue["team"]["issues"][0]["id"], note="已确认范围"))
+                # Advance the fixture past the normal meeting gap, without
+                # changing the company's scheduling rules or the new booking.
+                lab.pg("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", sql="""
+                    UPDATE meetings SET starts_at=starts_at-interval '10 minutes', ends_at=ends_at-interval '10 minutes'
+                    WHERE ends_at<=now() AND task_id IS NOT NULL""")
+                lab.command("/revision", dict(root=root["id"], expected=stage["version"], reason="补充要求",
+                    goal="更新", requirement="补充方案", outputs="answer", criteria="明确", materials=[reference["id"]]))
+                self.assertNotEqual(lab.root, root["id"])
+            latest = wait_for(lambda s: any(t["id"]==lab.root and t["state"]=="submitted" for t in s["tasks"]))
+            next_root = next(t for t in latest["tasks"] if t["id"] == lab.root)
+            with room.LOCK:
+                lab.command("/review", {"expected":next_root["version"],"decision":"approve"})
+                restored = lab.command("/iteration", dict(action="restore", current=lab.root, stage=root["id"],reason="复核第一阶段"))
+                self.assertEqual(lab.root, root["id"])
+                self.assertEqual(restored["requirement"], "给出方案")
+                self.assertEqual(len(restored["team"]["stages"]), 2)
                 standing = lab.command("/archive", {})
             self.assertEqual(standing["phase"], "company")
             self.assertFalse(standing["tasks"] or standing["files"] or standing["rounds"])
@@ -202,11 +235,13 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(lab.pgdata, cluster)
             self.assertEqual(set(second["people"]),team)
             self.assertEqual(len(second["rounds"][0]["jobs"]),2)
+            self.assertFalse(second["team"]["library"])
+            self.assertEqual([m["employee"] for m in second["team"]["members"]], [lab.director])
             self.assertNotEqual(lab.project_dir, original)
             self.assertFalse(second["tasks"] or second["files"] or second["events"])
             self.assertTrue(all(j["purpose"]=="meeting" for j in second["jobs"]))
             self.assertEqual(len(second["training"]),3)
-            self.assertEqual(lab.query("SELECT to_json(count(*)) FROM tasks WHERE parent_id IS NULL"),1)
+            self.assertEqual(lab.query("SELECT to_json(count(*)) FROM tasks WHERE parent_id IS NULL"),2)
 
 
 if __name__ == "__main__":

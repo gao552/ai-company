@@ -9,12 +9,16 @@ mod delivery;
 mod dialogue;
 mod document;
 mod employee;
+mod handoff;
+mod iteration;
 mod material;
 mod meeting;
 mod memory;
 mod message;
+mod project;
 mod repository;
 mod runtime;
+mod support;
 mod task;
 mod work_profile;
 
@@ -29,6 +33,7 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
+    outputs: Option<std::sync::Arc<dyn ai_company_application::delivery::OutputStore>>,
 }
 
 impl Database {
@@ -38,7 +43,18 @@ impl Database {
             .connect(database_url)
             .await?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            outputs: None,
+        })
+    }
+
+    pub fn with_output_store(
+        mut self,
+        store: std::sync::Arc<dyn ai_company_application::delivery::OutputStore>,
+    ) -> Self {
+        self.outputs = Some(store);
+        self
     }
 
     pub fn pool(&self) -> &PgPool {

@@ -15,6 +15,7 @@ pub mod memory;
 pub mod message;
 pub mod organization;
 pub mod ports;
+pub mod project;
 pub mod request;
 pub mod runtime;
 pub mod task;

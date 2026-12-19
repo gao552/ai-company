@@ -126,7 +126,7 @@ class CompanyLifecycle:
         if self.project_dir:
             save_json(self.project_dir / "state" / "lab_session.json",
                       dict(project_id=self.project_id, phase=self.phase, harness=self.harness,
-                           director=self.director, source=self.source, root=self.root,
+                           director=self.director, project_lead=self.project_lead, source=self.source, root=self.root,
                            requirement=self.requirement, rounds=self.rounds,
                            materials=self.materials, updated_at=now))
         if self.company_id:
@@ -163,6 +163,7 @@ class CompanyLifecycle:
             raise ValueError("项目存档不匹配")
         self.project_dir, self.project_id = project, project.name
         self.director = saved["director"]
+        self.project_lead = saved.get("project_lead")
         self.source, self.root = saved["source"], saved.get("root")
         self.materials = saved.get("materials", [])
         self.requirement, self.rounds = saved.get("requirement"), saved.get("rounds", [])
@@ -198,17 +199,61 @@ class CompanyLifecycle:
             raise
         self.onboarding.restore()
 
-    def begin_project(self, project_id):
+    def team_path(self):
+        if not self.project_lead or not self.project_id:
+            raise ValueError("请先建立项目团队")
+        return f"/owner/v1/projects/{uuid.UUID(self.source)}"
+
+    def team(self):
+        if not self.project_lead:
+            return None
+        team = self.api(self.team_path(), method="GET")
+        root = self.project_dir / "repo"
+        if root.is_symlink() or root.resolve().parent != self.project_dir.resolve():
+            raise ValueError("项目共享目录不能重定向到其他位置")
+        for folder in team["workspaces"]:
+            directory = root
+            for key in ("department_dir", "group_dir"):
+                segment = folder.get(key)
+                if segment is None:
+                    continue
+                child = directory / segment
+                if (Path(segment).name != segment or segment in ("", ".", "..") or
+                        child.is_symlink() or child.resolve().parent != directory.resolve()):
+                    raise ValueError("共享工作区目录无效")
+                child.mkdir(exist_ok=True)
+                directory = child
+            folder["path"] = str(directory)
+        return team
+
+    def begin_project(self, project_id, lead=None, members=None):
         if self.phase != "company" or not self.leaders_ready():
             raise ValueError("公司负责人尚未全部到岗或已有当前项目")
+        lead = lead or self.director
+        if members is None:
+            members = []
+        if (lead not in self.people or not isinstance(members, list)
+                or not all(isinstance(emp, str) and emp in self.people for emp in members)
+                or len(set(members)) != len(members)):
+            raise ValueError("请选择当前在职员工组建项目团队")
+        if any(self.people[emp]["dept"] != self.people[lead]["dept"] for emp in members):
+            raise ValueError("初始成员必须与项目负责人同部门。跨部门协作可以征询、开会或请求协助。")
         pid = identifier(project_id, "proj")
         if (self.active_projects_root / pid).exists():
             raise ValueError("项目 ID 已使用，请更换 ID")
         directory, _ = self._init_project_layout(pid)
-        self._switch_workspace(pid, directory)
         self.source, self.rounds, self.root = str(uuid.uuid4()), [], None
+        self._switch_workspace(pid, directory)
+        try:
+            self.api("/owner/v1/projects", dict(id=self.source, name=pid, lead=lead,
+                                               members=[emp for emp in members if emp != lead]))
+        except Exception:
+            self._switch_workspace(None, None)
+            raise
+        self.project_lead = lead
         self.phase = "meeting"
         self.save_session_state()
+        self.team()
 
     def save_deliveries(self):
         outputs = self.query(self.scoped("SELECT coalesce(json_agg(s),'[]') FROM scoped_submissions s"))
@@ -229,10 +274,12 @@ class CompanyLifecycle:
                      status="completed" if self.root else "withdrawn",
                      path=str(self.project_dir), updated_at=datetime.now().isoformat(timespec="seconds"))
         self.api(f"/owner/v1/consultations/{self.source}", method="DELETE")
+        if self.project_lead and not self.team()["archived"]:
+            self.api(self.team_path(), {"action": "archive"})
         self._switch_workspace(None, None)
         self.history.append(entry)
         self.project_id = self.project_dir = self.requirement = self.root = None
-        self.materials = []
+        self.materials, self.project_lead = [], None
         self.phase, self.rounds, self.source = "company", [], str(uuid.uuid4())
         self.save_session_state()
 

@@ -24,11 +24,15 @@ pub(super) async fn validate_submission(
     id: Uuid,
     outputs: &Outputs,
 ) -> Result<()> {
-    let forbidden:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1 AND t.autonomous
+    let forbidden: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1 AND t.autonomous
         AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id=t.id)
-        AND (EXISTS(SELECT 1 FROM departments d WHERE d.leader_employment_id=t.assignee AND d.status='active')
-         OR EXISTS(SELECT 1 FROM employments e WHERE e.manager_employment_id=t.assignee AND e.status='active')))")
-        .bind(id).fetch_one(&mut **tx).await.map_err(db_error)?;
+        AND task_manager(t.id,t.assignee))",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
     if forbidden {
         return Err(TaskError::Forbidden);
     }

@@ -19,6 +19,7 @@ use ai_company_application::{
     memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
     message::{MessageService, MessageStore},
     ports::{CredentialStore, OrganizationStore, OrganizationTransaction, Page, Principal},
+    project::{Change, NewProject, ProjectStore, Publication},
     runtime::RuntimeStore,
     task::{Proposal, TaskService, TaskStore},
     work_profile::{ProfileStore, ProfileUpdate},
@@ -67,6 +68,75 @@ async fn authenticate_employee<S: EmployeeCredentialStore>(
         .insert(Participant::Employee(principal.employment));
     request.extensions_mut().insert(principal);
     next.run(request).await
+}
+
+fn project_routes<S: ProjectStore + 'static>() -> Router<Arc<S>> {
+    Router::new()
+        .route("/projects", get(projects::<S>))
+        .route(
+            "/projects/{id}",
+            get(project::<S>).post(change_project::<S>),
+        )
+        .route("/projects/{id}/iterations", post(project_iteration::<S>))
+        .route("/projects/{id}/library", post(publish_material::<S>))
+        .route(
+            "/projects/{id}/library/{material}/seen",
+            post(acknowledge_material::<S>),
+        )
+}
+
+async fn create_project<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<NewProject>,
+) -> Reply {
+    Ok(Json(json!({"id":s.create_project(p.human,input).await?})))
+}
+async fn projects<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+) -> Reply {
+    Ok(Json(s.projects(actor).await?))
+}
+async fn project<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    Ok(Json(s.project(actor, id).await?))
+}
+async fn change_project<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Change>,
+) -> Reply {
+    s.change_project(actor, id, input).await?;
+    Ok(Json(json!({"id":id})))
+}
+async fn project_iteration<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Path(id): Path<Uuid>,
+    Json(command): Json<ai_company_application::project::Iteration>,
+) -> Reply {
+    Ok(Json(s.iteration(actor, id, command).await?))
+}
+async fn publish_material<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Publication>,
+) -> Reply {
+    Ok(Json(s.publish_material(actor, id, input).await?))
+}
+async fn acknowledge_material<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Path((id, material)): Path<(Uuid, Uuid)>,
+) -> Reply {
+    s.acknowledge_material(actor, id, material).await?;
+    Ok(Json(json!({"seen":true})))
 }
 
 fn material_routes<S: MaterialStore + 'static>() -> Router<Arc<S>> {
@@ -1125,6 +1195,7 @@ where
         + AgendaStore
         + ProfileStore
         + MaterialStore
+        + ProjectStore
         + MeetingStore
         + MessageStore
         + DocumentStore
@@ -1132,6 +1203,7 @@ where
         + 'static,
 {
     let routes = Router::new()
+        .merge(project_routes::<S>())
         .merge(material_routes::<S>())
         .route("/meetings/{id}/materials", axum::routing::put(attach::<S>))
         .route("/me", get(me::<S>))
@@ -1542,6 +1614,7 @@ where
         + RuntimeStore
         + ProfileStore
         + MaterialStore
+        + ProjectStore
         + AgendaStore
         + FoundingStore
         + 'static,
@@ -1551,7 +1624,12 @@ where
             "/employments/{id}/work-profile",
             get(owner_profile::<S>).put(update_profile::<S>),
         )
-        .merge(material_routes::<S>().layer(from_fn(owner_material_actor)))
+        .merge(
+            project_routes::<S>()
+                .route("/projects", post(create_project::<S>))
+                .merge(material_routes::<S>())
+                .layer(from_fn(owner_material_actor)),
+        )
         .route("/consultations", post(consult::<S>))
         .route(
             "/consultations/{source}",

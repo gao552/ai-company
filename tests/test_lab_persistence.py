@@ -132,6 +132,7 @@ class LabPersistenceTest(unittest.TestCase):
             })
             wait_for(lambda: lab1.snapshot()["can_release"])
 
+            lab1.command("/publish-material", dict(title="会前说明",material=sheet["id"]))
             # 2. Release root task -> persists requirement, task tree & triggers plan/hiring request
             lab1.release({
                 "goal": "编写说明",
@@ -173,6 +174,9 @@ class LabPersistenceTest(unittest.TestCase):
             company_root = Path(snap_before["company_root"])
             company_id = lab1.company_id
 
+            shared = Path(snap_before["team"]["workspaces"][0]["path"])
+            self.assertEqual(shared.parent, project_root / "repo")
+            (shared / "team.txt").write_text("自主管理", encoding="utf8")
             # 3. Populate durable layers + rebuildable cache layers
             (project_root / "repo" / "notes.txt").write_text("config_version=5\n", encoding="utf-8")
             wt_dev = project_root / "worktrees" / "dev1"
@@ -210,6 +214,9 @@ class LabPersistenceTest(unittest.TestCase):
             self.assertEqual(snap_after["phase"], "running")
             self.assertEqual(snap_after["project_id"], pid)
             self.assertEqual(snap_after["people"], people_before)
+            self.assertEqual(snap_after["team"],snap_before["team"])
+            self.assertEqual((shared / "team.txt").read_text(encoding="utf8"), "自主管理")
+            self.assertEqual(snap_after["team"]["library"][0]["id"],sheet["id"])
             self.assertEqual(snap_after["tasks"][0]["id"], root_task_id)
             self.assertEqual(len(snap_after["rounds"]), 1)
             self.assertEqual(snap_after["rounds"][0]["materials"], [sheet])

@@ -56,7 +56,11 @@ async fn main() -> Result<()> {
             && url.contains("@127.0.0.1:")
             && url.ends_with("/svg_trial")
     );
-    let db = Arc::new(Database::connect(&url, 6).await?);
+    let db = Arc::new(
+        Database::connect(&url, 6)
+            .await?
+            .with_output_store(Arc::new(runtime::Workspace)),
+    );
     db.migrate("migrations").await?;
     let live = env::var("TRIAL_DELIVERY").as_deref() == Ok("1");
     let human: HumanId = if live {
