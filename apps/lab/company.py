@@ -127,12 +127,14 @@ class CompanyLifecycle:
             save_json(self.project_dir / "state" / "lab_session.json",
                       dict(project_id=self.project_id, phase=self.phase, harness=self.harness,
                            director=self.director, source=self.source, root=self.root,
-                           requirement=self.requirement, rounds=self.rounds, updated_at=now))
+                           requirement=self.requirement, rounds=self.rounds,
+                           materials=self.materials, updated_at=now))
         if self.company_id:
             save_json(self.company_dir / "state" / "company.json",
                       dict(company_id=self.company_id, company_name=self.company_name,
                            phase=self.phase, project_id=self.project_id, staffing=self.staffing,
-                           history=self.history, harness=self.harness, updated_at=now))
+                           history=self.history, harness=self.harness,
+                           drafts=[] if self.project_id else self.materials, updated_at=now))
 
     def open_company(self, key, harness=None):
         self._select_company(identifier(key))
@@ -141,6 +143,7 @@ class CompanyLifecycle:
             raise ValueError("公司存档不匹配")
         self.company_name, self.staffing = saved["company_name"], saved["staffing"]
         self.history = saved["history"]
+        self.materials = saved.get("drafts", [])
         self._configure(harness or saved.get("harness"))
         if saved["project_id"]:
             self._read_project(self.active_projects_root / identifier(saved["project_id"]))
@@ -161,6 +164,7 @@ class CompanyLifecycle:
         self.project_dir, self.project_id = project, project.name
         self.director = saved["director"]
         self.source, self.root = saved["source"], saved.get("root")
+        self.materials = saved.get("materials", [])
         self.requirement, self.rounds = saved.get("requirement"), saved.get("rounds", [])
         self.phase = saved["phase"]
 
@@ -224,9 +228,11 @@ class CompanyLifecycle:
         entry = dict(id=self.project_id, root=self.root, source=self.source,
                      status="completed" if self.root else "withdrawn",
                      path=str(self.project_dir), updated_at=datetime.now().isoformat(timespec="seconds"))
+        self.api(f"/owner/v1/consultations/{self.source}", method="DELETE")
         self._switch_workspace(None, None)
         self.history.append(entry)
         self.project_id = self.project_dir = self.requirement = self.root = None
+        self.materials = []
         self.phase, self.rounds, self.source = "company", [], str(uuid.uuid4())
         self.save_session_state()
 
@@ -236,10 +242,12 @@ class CompanyLifecycle:
         return f"""
         WITH selected AS (SELECT task_id FROM project_tasks WHERE root_id={root}),
         scoped_submissions AS (SELECT * FROM task_submissions WHERE task_id IN (SELECT * FROM selected)),
+        other_consultations AS (SELECT job_id FROM employee_plans
+            WHERE consultation<>'{source}' AND job_id IS NOT NULL),
         discussions AS (SELECT * FROM project_dialogues WHERE scope_task IN (SELECT * FROM selected)
-                         OR scope_task IS NULL),
+                         OR (scope_task IS NULL AND origin NOT IN (SELECT * FROM other_consultations))),
         selected_jobs AS (SELECT r.* FROM runtime_jobs r WHERE task_id IN (SELECT * FROM selected)
-            OR (task_id IS NULL AND purpose='agenda')
+            OR (task_id IS NULL AND purpose='agenda' AND r.id NOT IN (SELECT * FROM other_consultations))
             OR meeting_id IN (SELECT id FROM discussions)
             OR (purpose='meeting' AND CASE WHEN prompt IS JSON OBJECT THEN prompt::jsonb->>'opening' END='{source}'))
         """ + sql

@@ -32,6 +32,8 @@ pub enum Coordination {
         progress: String,
         #[serde(default)]
         after_minutes: u16,
+        #[serde(default)]
+        materials: Vec<Uuid>,
     },
     Iterate {
         task_id: Uuid,
@@ -68,10 +70,12 @@ impl Coordination {
             Self::Meet {
                 topic,
                 invitees,
+                materials,
                 progress,
                 ..
             } if valid(progress)
                 && valid(topic)
+                && crate::material::valid_ids(materials)
                 && !invitees.is_empty()
                 && !invitees.contains(&host)
                 && invitees
@@ -113,6 +117,7 @@ pub fn available(job: &Job) -> Vec<&'static str> {
             Some("invite") => result.extend(["accept", "decline"]),
             Some("chair") => result.extend(["done", "end", "continue"]),
             Some("speak") => result.extend(["done", "resolved"]),
+            _ if assignment(job)["opening"].is_string() => result.extend(["done", "follow_up"]),
             _ => result.push("done"),
         },
         _ => {}
@@ -155,5 +160,10 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
         }
     }
     let text = data["progress"].as_str()?.trim();
-    (!text.is_empty() && !text.contains('\0')).then(|| (Outcome::Done, text.to_owned()))
+    let outcome = if action == "follow_up" {
+        Outcome::FollowUp
+    } else {
+        Outcome::Done
+    };
+    (!text.is_empty() && !text.contains('\0')).then(|| (outcome, text.to_owned()))
 }

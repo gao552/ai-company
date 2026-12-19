@@ -11,3 +11,5 @@ uuid = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 serde.workspace = true
+base64 = "0.22"
+image = {version = "0.25.1", default-features = false, features = ["jpeg"]}

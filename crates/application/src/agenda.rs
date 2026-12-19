@@ -1,6 +1,6 @@
 //! Personal reminders and work sessions. No model or transport is required.
 use crate::employee::Result;
-use ai_company_domain::EmploymentId;
+use ai_company_domain::{EmploymentId, HumanId};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -91,8 +91,39 @@ pub enum PlanAction {
     Retry,
 }
 
+/// Request an opinion without creating a delivery task or reserving a meeting.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Consultation {
+    pub source: Uuid,
+    pub topic: String,
+    pub recipients: Vec<Uuid>,
+    #[serde(default)]
+    pub materials: Vec<Uuid>,
+    #[serde(default)]
+    pub allow_sharing: bool,
+}
+
+impl Consultation {
+    pub fn valid(&self) -> bool {
+        !self.topic.trim().is_empty()
+            && !self.topic.contains('\0')
+            && !self.recipients.is_empty()
+            && self
+                .recipients
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == self.recipients.len()
+            && crate::material::valid_ids(&self.materials)
+    }
+}
+
 #[async_trait]
 pub trait AgendaStore: Send + Sync {
+    async fn consult(&self, owner: HumanId, input: Consultation) -> Result<Vec<Uuid>>;
+    async fn consultations(&self, owner: HumanId, source: Uuid) -> Result<Value>;
+    async fn close_consultations(&self, owner: HumanId, source: Uuid) -> Result<()>;
     async fn create_plan(&self, actor: EmploymentId, plan: NewPlan) -> Result<Uuid>;
     async fn agenda(&self, actor: EmploymentId) -> Result<Value>;
     async fn act_on_plan(

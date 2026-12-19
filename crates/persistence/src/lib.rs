@@ -9,6 +9,7 @@ mod delivery;
 mod dialogue;
 mod document;
 mod employee;
+mod material;
 mod meeting;
 mod memory;
 mod message;

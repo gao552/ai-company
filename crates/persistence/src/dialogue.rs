@@ -30,10 +30,16 @@ struct Booking {
     guests: Vec<Uuid>,
     topic: String,
     delay: u16,
+    materials: Vec<Uuid>,
 }
 
 impl Booking {
     async fn reserve(mut self, tx: &mut Tx<'_>) -> StoreResult<Option<chrono::DateTime<Utc>>> {
+        if !crate::material::can_discuss(tx, Some(self.host), &self.materials, Some(self.origin))
+            .await?
+        {
+            return Ok(None);
+        }
         self.guests.push(self.host);
         let duration = Duration::minutes(15);
         let earliest = Utc::now() + Duration::minutes(self.delay.into());
@@ -46,12 +52,14 @@ impl Booking {
                 "SELECT m.starts_at FROM meetings m JOIN project_dialogues d ON d.id=m.id
                 WHERE d.scope_task IS NOT DISTINCT FROM $1 AND d.closed_at IS NULL AND NOT d.blocking AND NOT m.cancelled
                 AND m.host=$2 AND m.topic=$3 AND m.participants @> $4 AND m.participants <@ $4
+                AND ARRAY(SELECT material_id FROM material_shares WHERE meeting_id=m.id ORDER BY ordinal)=$5::uuid[]
                 AND m.starts_at>now() ORDER BY m.starts_at LIMIT 1",
             )
             .bind(self.scope)
             .bind(self.host)
             .bind(&self.topic)
             .bind(&self.guests)
+            .bind(&self.materials)
             .fetch_optional(&mut **tx)
             .await
             .map_err(db_error)?;
@@ -81,6 +89,7 @@ impl Booking {
         .execute(&mut **tx)
         .await
         .map_err(db_error)?;
+        crate::material::share(tx, Some(id), None, &self.materials).await?;
         notify(tx, id).await?;
         Ok(Some(start))
     }
@@ -118,7 +127,7 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
             let changed = sqlx::query(
                 "UPDATE employee_plans SET closed_at=now(),outcome='cancelled'
                 WHERE id=$1 AND employment_id=$2 AND automatic AND task_id IS NOT DISTINCT FROM $3
-                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL",
+                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL AND consultation IS NULL",
             )
             .bind(plan_id)
             .bind(host)
@@ -148,7 +157,9 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
             {
                 return resume(tx, job.id, "未能安排计划，请核对任职和任务状态。").await;
             }
-            if job.purpose == "agenda" {
+            if job.purpose == "agenda" && !sqlx::query_scalar::<_,bool>(
+                 "SELECT EXISTS(SELECT FROM employee_plans WHERE job_id=$1 AND consultation IS NOT NULL)")
+                 .bind(job.id).fetch_one(&mut **tx).await.map_err(db_error)? {
                 sqlx::query("UPDATE runtime_jobs SET state='done',progress=$2 WHERE id=$1")
                     .bind(job.id)
                     .bind(&progress)
@@ -184,6 +195,7 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
             invitees,
             progress,
             after_minutes,
+            materials,
         }) => {
             let request = Booking {
                 origin: job.id,
@@ -192,12 +204,13 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
                 guests: invitees,
                 topic,
                 delay: after_minutes,
+                materials,
             };
             let Some(start) = request.reserve(tx).await? else {
                 return resume(
                     tx,
                     job.id,
-                    &format!("{progress}\n邀请未发出，请检查在职名单。"),
+                    &format!("{progress}\n邀请未发出，请检查在职名单和会议材料。"),
                 )
                 .await;
             };

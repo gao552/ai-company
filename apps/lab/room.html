@@ -10,10 +10,13 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 [hidden]{display:none!important}#error{background:#fff2e9;color:#923b22;padding:12px 16px;border-radius:10px;margin-top:15px;word-break:break-word}.bubble{padding:14px 16px;background:#f4f7f6;border-radius:10px;margin:12px 0;overflow-wrap:anywhere}.mine{background:#eaf6ef;margin-left:8%}.body,pre{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:5px;font:inherit;line-height:1.8}.scroll{max-height:53vh;overflow:auto}.feed{border-left:1px solid #cfddd8;margin:13px 0 0 6px;padding-left:19px}.event{position:relative;padding:0 0 16px;overflow-wrap:anywhere}.event:before{content:"";position:absolute;left:-24px;top:8px;width:9px;height:9px;background:#459b83;border-radius:50%;box-shadow:0 0 0 4px white}.event small{margin-right:9px;font-variant-numeric:tabular-nums}.event p{font-size:13px;color:var(--muted)}.task{border-bottom:1px solid var(--line);padding:14px 0;overflow-wrap:anywhere}.task:last-child{border:none}.task.child{margin-left:18px;padding-left:13px;border-left:2px solid #d8e8e0}.task .label{font-weight:400}.warn{color:#975512;background:#fff1da}.approval{border-color:#ecd6a9;background:#fffdf8}.approval p{margin-top:10px;overflow-wrap:anywhere}summary{cursor:pointer}details{margin:8px 0}details .body{font-size:13px;max-height:330px;overflow:auto}.file{border:1px solid var(--line);border-radius:9px;margin-top:12px;padding:13px;overflow-wrap:anywhere}.file img{display:block;width:100%;max-height:460px;object-fit:contain}footer{margin-top:20px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}#watch h2{margin-bottom:5px}.bare{background:none;border:none;font-size:13px;padding:4px}.brand small{font-weight:400;border-left:1px solid var(--line);padding-left:13px}
 @media(max-width:850px){.grid{grid-template-columns:1fr;gap:16px}.intro{align-items:flex-start;gap:15px;flex-direction:column}.bar{height:62px}.brand small,.model,.actions small{display:none}.card{padding:17px}.compose textarea{min-height:200px}h1{font-size:24px}main{padding-top:21px}nav{gap:7px}nav b{width:13px}.actions{gap:8px}button,select{padding:8px 11px}.row{gap:6px;flex-wrap:wrap}.brand{font-size:16px}.brand svg{width:28px}}
 #usage{margin-top:12px;font-size:13px}#usage summary{cursor:pointer;color:var(--green)}#calls{max-height:380px;overflow:auto;overflow-wrap:anywhere}#calls article{padding:10px 0;border-top:1px solid var(--line)}#calls small{display:block}
+.materialBar,.materialRow{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:9px 0}.materialBar input{max-width:250px}.materialRow label{display:flex;align-items:center;gap:8px;margin:0;overflow-wrap:anywhere}.materialRow input{width:auto;flex:none}.materialRow small{overflow-wrap:anywhere}.materialRow button,.mine .materialLink{font-size:13px;overflow-wrap:anywhere;white-space:normal}.mine .materialLink{color:inherit;text-decoration:underline}
+#materialViewer{width:min(1000px,94vw);max-height:90vh;overflow:auto}#materialViewer img{display:block;width:100%;max-height:64vh;object-fit:contain;background:#101521;border-radius:8px}#materialViews figure{margin:16px 0}#materialViews figcaption{margin:6px 0;font-size:13px}#materialExcerpt{white-space:pre-wrap;overflow-wrap:anywhere}#materialTitle{overflow-wrap:anywhere}
+#audience{display:flex;flex-wrap:wrap;gap:5px 15px;margin:8px 0}#audience label,.materialBar label{display:inline-flex;gap:5px;align-items:center;margin:0}#audience input,.materialBar input[type=checkbox]{width:auto}.opinion{margin:12px 0;padding:12px;border:1px solid #dde2e6;border-radius:10px}.opinion .body{margin:6px 0}
 </style>
 <header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span id="modelBadge" class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>关闭公司</button></div></div></header>
 <main class="wrap">
-<div class="intro between"><div><h1 id="heading">主持启动会</h1><p id="subtitle">先和负责人讨论需求，由你决定何时开始执行。</p></div><nav id="stepsNav"><span id="n1" class="active"><i>1</i>启动会</span><b></b><span id="n2"><i>2</i>自主执行</span><b></b><span id="n3"><i>3</i>交付验收</span></nav></div>
+<div class="intro between"><div><h1 id="heading">主持启动会</h1><p id="subtitle">可以先分别征询意见、按需开会，再决定何时派工。</p></div><nav id="stepsNav"><span id="n1" class="active"><i>1</i>启动会</span><b></b><span id="n2"><i>2</i>自主执行</span><b></b><span id="n3"><i>3</i>交付验收</span></nav></div>
 <div id="error" hidden></div>
 <div class="grid">
 <section>
@@ -31,20 +34,29 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <div class="card" hidden id="formation"><div class="between"><h2>负责人到岗情况</h2><span id="qualified" class="label"></span></div>
 <div id="seats"></div><div class="actions" id="startHiring"><small>总负责人通过考核后，各部门负责人开始培训。将调用模型。</small><button id="recruit" class="primary">招聘并培训负责人</button></div></div>
 <div class="card" id="newProject" hidden><h2>新项目</h2><label for="projectId">项目 ID · 留空自动生成</label><input id="projectId" placeholder="项目独立保存，沿用本公司员工"></div>
+<div class="card" id="opinionCard" hidden><div class="between"><h2>独立征询</h2><small id="opinionCount"></small></div><div id="opinions"></div></div>
 <div class="card" id="chat" hidden><div class="between panelTitle"><h2>会议记录</h2><small id="turns"></small></div><div class="scroll" id="messages"></div></div>
 <div class="card compose" id="composer">
 <div class="between"><h2 id="composeTitle">你的开场发言</h2><button class="link" id="sample"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="12" height="12" rx="2"/><path d="M5 6h6M5 9h4"/></svg>载入 SVG 测试题</button></div>
 <textarea id="text" aria-label="主持人发言" placeholder="输入项目需求、交付目标，或你想和负责人讨论的问题…"></textarea>
-<div class="actions"><small id="hint">发送后将启动独立测试环境，并调用真实模型。</small><select id="speaker" hidden aria-label="发言对象"></select><button id="send" class="primary">发起启动会　↗</button></div>
+<div class="materialBar"><b>参与人员</b><button class="link" id="heads">全体负责人</button><button class="link" id="clearAudience">清空</button></div>
+<div id="audience"></div>
+<div class="materialBar"><button id="attach">添加资料</button><input type="file" id="materialFile" multiple hidden>
+<input id="times" aria-label="视频抽帧秒数" placeholder="视频秒数，如 0,8,15（默认均匀抽帧）"></div>
+<small>每份最多 64 MiB。本轮只共享勾选的文件。视频仅提供抽帧，音频仅供下载。</small>
+<div id="materialList"></div><small id="materialStatus" role="status"></small>
+<div class="materialBar"><label><input type="checkbox" id="allowSharing">允许受询人在本次征询的内部讨论中共享所选附件</label></div>
+<small id="hint"></small>
+<div class="actions"><button id="consult">分别征询意见</button><button id="send" class="primary">召集讨论　↗</button></div>
 </div>
-<div class="card empty" id="explain"><svg viewBox="0 0 48 48"><rect width="48" height="48" rx="14" fill="#eaf5ee"/><g fill="none" stroke="#247960" stroke-width="1.8"><path d="M12 14h24v17H24l-7 5v-5h-5z" stroke-linejoin="round"/><path d="M18 20h12m-12 5h8"/></g></svg><div><h3>开会和执行分开进行</h3><p>各部门先发表意见，项目负责人最后总结。你可以继续追问，确认下达任务后才开始分工。</p></div></div>
+<div class="card empty" id="explain"><svg viewBox="0 0 48 48"><rect width="48" height="48" rx="14" fill="#eaf5ee"/><g fill="none" stroke="#247960" stroke-width="1.8"><path d="M12 14h24v17H24l-7 5v-5h-5z" stroke-linejoin="round"/><path d="M18 20h12m-12 5h8"/></g></svg><div><h3>先听意见，再决定是否派工</h3><p>可以只请相关员工分别研究，也可召集讨论。正式交付要等你确认后才开始。</p></div></div>
 <div id="todo" hidden></div>
 <div id="training" hidden></div>
 <div id="tasks" class="card" hidden></div>
 <div id="watch" class="card" hidden><div class="between"><h2>执行动态</h2><small id="updated"></small></div><div class="feed" id="events"></div></div>
 </section>
 <aside>
-<div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">听完总结后，确认最终需求和交付要求，再由项目负责人安排任务。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
+<div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">方案未定时可以继续征询或讨论。正式派工需先听取本轮总结，再由你确认交付要求。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
 <div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
 <div class="card" id="companiesCard" hidden><h2>打开公司</h2><div id="companies"></div></div>
 <div class="card" id="archiveCard" hidden><h2>项目归档</h2><div id="history"></div><button id="archive" class="bare">归档并返回公司</button></div>
@@ -71,6 +83,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <p role="alert" id="styleError"></p>
 <div class="actions"><button class="primary" id="saveStyle">保存工作安排</button></div>
 </dialog>
+<dialog id="materialViewer" aria-labelledby="materialTitle"><div class="between panelTitle"><h2 id="materialTitle">会议资料</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div><div id="materialExcerpt"></div><div id="materialViews"></div></dialog>
 <dialog id="viewer"><div class="between panelTitle"><h2>交付快照</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div><div id="files"></div></dialog>
 <script>
 const $=id=>document.getElementById(id), show=(id,b)=>$(id).hidden=!b, txt=(id,t)=>$(id).textContent=t;
@@ -90,7 +103,9 @@ async function act(action,payload={}){
  txt('live',action=='speak'&&state.phase=='idle'?'正在初始化…':'处理中…');
  try{
   const next=await api(action,payload);
-  if(action=='speak')$('text').value='';
+  if(['consult','speak','archive'].includes(action)){selectedMaterials.clear();$('allowSharing').checked=false}
+  if(action=='archive')$('audience')._last=null;
+  if(action=='speak'||action=='consult')$('text').value='';
   if(action=='archive'){for(const id of ['text','projectId','req','goal'])$(id).value='';$('outputs').value='成果';$('criteria').value='满足原始需求，交付内容完整可用'}
   if(action=='release')$('form').close();
   if(action=='stop'){location.reload();return}
@@ -117,7 +132,11 @@ function people(){
  render('people',list.map(([id,p],i)=>{
   const j=state.jobs?.find(j=>j.employment_id===id&&j.current&&['ready','queued','failed'].includes(j.state));
   return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'拟招聘':j?.state==='queued'?'等待发言':j?esc(title(j.purpose))+(j.state==='failed'?'失败':''):'空闲')+'</small>'+(!preview&&i?'<button class="link" data-work="'+esc(id)+'" aria-label="'+esc(p.name)+'的工作安排">安排</button>':'')+'</div>'}).join(''));
- if(!preview)render('speaker','<option value="">全体负责人</option>'+roster.filter(([id,p])=>p.head).map(([id,p])=>'<option value="'+id+'">'+esc(p.name)+'</option>').join(''));
+ if(!preview){
+  const ids=(state.staffing||[]).map(s=>s.employment).filter(id=>state.people[id]);
+  for(const [id] of roster)if(!ids.includes(id))ids.push(id);
+  render('audience',ids.map(id=>'<label><input type="checkbox" value="'+esc(id)+'">'+name(id)+'</label>').join(''));
+ }
 }
 function info(t){return '<div class="body">'+esc(t)+'</div>'}
 const countTokens=n=>n==null?'未上报':n.toLocaleString();
@@ -162,6 +181,76 @@ function drawTraining(records,jobs){
  panel.querySelectorAll('details').forEach(d=>{if(expanded.has(d.dataset.key))d.open=true});
  show('training',!!records.length);
 }
+const selectedMaterials=new Set();
+function materialButtons(m,label){
+ const view=m.chars||m.labels.length?'<button class="link materialLink" data-preview="'+esc(m.id)+'">预览</button>':'';
+ return view+' <button class="link materialLink" data-download="'+esc(m.id)+'">'+esc(label)+' ↓</button>';
+}
+const previewUrls=[];
+$('materialViewer').onclose=()=>{
+ previewUrls.splice(0).forEach(u=>URL.revokeObjectURL(u));
+ $('materialViews').replaceChildren();txt('materialExcerpt','');
+};
+async function previewMaterial(id){
+ const file=state.materials.find(m=>m.id===id);if(!file)return;
+ const {excerpt,previews}=await api('material-preview',{id});
+ if(!state.materials?.some(m=>m.id===id)||$('materialViewer').open)return;
+ txt('materialTitle',file.name+' · 共享预览');txt('materialExcerpt',excerpt);
+ for(const frame of previews){
+  const fig=document.createElement('figure'),img=document.createElement('img'),caption=document.createElement('figcaption');
+  const bytes=Uint8Array.from(atob(frame.jpeg),c=>c.charCodeAt(0));
+  const url=URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}));
+  previewUrls.push(url);img.src=url;img.alt=frame.label;caption.textContent=frame.label;
+  fig.append(img,caption);$('materialViews').append(fig);
+ }
+ $('materialViewer').showModal();$('materialViewer').scrollTop=0;
+}
+function drawMaterials(){
+ const files=state.materials||[];
+ let n=0, chars=0, images=0;
+ render('materialList',files.map(m=>{
+  const chosen=selectedMaterials.has(m.id);
+  if(chosen){n++;chars+=m.chars;images+=m.labels.length}
+  const detail=[(m.size/1024).toFixed(1)+' KiB',m.chars?m.chars+' 字节选':'',m.labels.join(' · '),!m.chars&&!m.labels.length?'仅原件':''].filter(Boolean);
+  return '<div class="materialRow"><label><input type="checkbox" value="'+esc(m.id)+'" '+(chosen?'checked':'')+'>'+esc(m.name)+'</label><small>'+esc(detail.join(' · '))+'</small>'+materialButtons(m,'原件')+'</div>'
+ }).join(''));
+ txt('materialStatus',files.length?'本轮已选 '+n+'/8 份 · '+images+'/12 张图 · '+chars+'/16000 字':'');
+ return n>8||images>12||chars>16000;
+}
+$('materialList').onchange=e=>{
+ const c=e.target;
+ if(c.checked)selectedMaterials.add(c.value);else selectedMaterials.delete(c.value);
+ draw();
+};
+$('attach').onclick=()=>$('materialFile').click();
+$('materialFile').onchange=async e=>{
+ const files=Array.from(e.target.files);e.target.value='';
+ if(busy||!files.length)return;
+ busy=true;show('error',false);
+ document.querySelectorAll('button').forEach(b=>b.disabled=true);
+ try{
+  for(const f of files){
+   if(!f.size||f.size>64*1024*1024)throw Error('请选择非空文件，每份最大 64 MiB');
+   txt('materialStatus','准备资料中… '+f.name);
+   const r=await fetch('/material',{method:'POST',body:f,headers:{'X-Room':'__SESSION__','X-Material-Name':encodeURIComponent(f.name),'X-Sample-Times':encodeURIComponent($('times').value)}});
+   const data=await r.json();if(!r.ok)throw Error(data.error||'上传失败');
+   (state.materials??=[]).push(data);selectedMaterials.add(data.id);
+  }
+  $('times').value='';
+ }catch(err){error(err)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);draw()}
+};
+document.addEventListener('click',async e=>{
+ if(busy)return;
+ if(e.target.dataset.preview){try{await previewMaterial(e.target.dataset.preview)}catch(err){error(err)}return}
+ const id=e.target.dataset.download;if(!id)return;
+ try{
+  const m=state.materials.find(m=>m.id===id);
+  const r=await fetch('/material-file',{method:'POST',headers:{'X-Room':'__SESSION__','Content-Type':'application/json'},body:JSON.stringify({id})});
+  if(!r.ok)throw Error('原件下载失败');
+  const a=document.createElement('a');a.download=m.name;a.href=URL.createObjectURL(await r.blob());
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+ }catch(err){error(err)}
+});
 function draw(){
  const idle=state.phase=='idle', company=state.phase==='company', meeting=state.phase=='meeting', running=state.phase=='running';
  const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current&&j.purpose==='meeting'&&!j.meeting_id);
@@ -172,18 +261,25 @@ function draw(){
  if(state.harness&&!harnessSynced){$('harness').value=state.harness;harnessSynced=true}
  if(state.dsh_available===false){const opt=$('harness').querySelector('option[value="dsh"]');if(opt){opt.disabled=true;opt.textContent='DeepSeek Harness（未检测到本地 DSH Desktop）'}}
  txt('modelBadge','DeepSeek V4.1 Flash · 高思考 · '+(($('harness').value||state.harness)==='dsh'?'DSH Desktop（全阶段）':'Rust files'));
- txt('heading',idle?'组建或打开公司':company?state.company_name:running?(done?'交付完成':review?'验收交付':'观察执行'):'主持启动会');
- txt('subtitle',idle?'公司独立保存组织、人员和培训记录，可持续承接项目。':company?(state.ready?'负责人已到岗，可以发起新项目。':'完成招聘与考核后方可召开首次会议。'):running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
+ txt('heading',idle?'组建或打开公司':company?state.company_name:running?(done?'交付完成':review?'验收交付':'观察执行'):'征询与讨论');
+ txt('subtitle',idle?'公司独立保存组织、人员和培训记录，可持续承接项目。':company?(state.ready?'负责人已到岗，勾选人员后即可征询意见或发起讨论。':'完成招聘与考核后方可召开首次会议。'):running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
  const host=(idle?$('harness').value:state.harness)==='dsh'&&state.permission_mode==='danger-full-access';
  show('hostNotice',host);
  txt('hostRoot',(idle?'工作目录　':company?'当前公司　':'当前项目　')+(state.project_root||state.company_root||state.projects_root||''));
- txt('live',idle?'未启动':company?(state.ready?'公司运行中':'筹建中'):done?'已完成':review?'待你验收':assistance.length?'待你协助':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
+ txt('live',idle?'未启动':company?(state.ready?'公司运行中':'筹建中'):done?'已完成':review?'待你验收':assistance.length?'待你协助':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'征询与讨论':'实验中');
  ['n1','n2','n3'].forEach((id,i)=>$(id).classList.toggle('active',i===(running?(done||review?2:1):0)));
  const canStart=company&&state.ready;
  show('setup',idle);show('formation',company);show('stepsNav',meeting||running);
  show('org',idle);show('sample',canStart);show('explain',canStart);show('newProject',canStart);
- show('composer',canStart||meeting);show('stop',!idle);show('speaker',meeting);
- show('decision',meeting);show('chat',meeting||running);
+ show('composer',canStart||meeting);show('stop',!idle);
+ show('decision',meeting&&!!state.rounds?.length);show('chat',(meeting||running)&&!!(state.rounds?.length||state.dialogues?.length));
+ const opinions=state.consultations||[];
+ show('opinionCard',!!opinions.length);
+ txt('opinionCount',opinions.filter(i=>i.response).length+' / '+opinions.length+' 已回复');
+ render('opinions',opinions.map(i=>{
+  const linked=i.materials.map(id=>state.materials.find(m=>m.id===id)).filter(Boolean);
+  return '<div class="opinion"><b>'+name(i.actor)+'</b> · '+(i.response?'已回复':esc(({scheduled:'待处理',ready:'研究中',waiting:'等待讨论',failed:'处理失败',cancelled:'已取消',obsolete:'已失效'})[i.state]||i.state))+info(i.topic)+linked.map(m=>materialButtons(m,m.name)).join(' ')+(i.response?info(i.response):'')+'</div>'
+ }).join(''));
  show('todo',false);show('training',false);show('companiesCard',idle&&!!state.companies?.length);
  show('archiveCard',!!state.company_id&&((company&&state.history?.length)||done||meeting));
  show('archive',done||meeting);
@@ -199,12 +295,13 @@ function draw(){
   show('startHiring',!state.ready&&!records.some(t=>t.leader&&t.state==='training'));
  }
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
- txt('peopleTitle',idle?'拟设岗位':company?'在职员工':running?'项目团队':'参会人员');
- txt('composeTitle',canStart?'你的开场发言':'继续主持');txt('send',canStart?'发起启动会　↗':pending?'等待回复…':'发送发言　↗');
- $('send').disabled=meeting&&pending;
- $('speaker').disabled=meeting&&(!state.can_target||pending);
+ txt('peopleTitle',idle?'拟设岗位':company?'在职员工':running?'项目团队':'在职员工');
+ txt('composeTitle',canStart?'发起征询或讨论':'补充议题');txt('send',pending?'等待回复…':'召集讨论　↗');
+ const over=drawMaterials();
+ $('send').disabled=over||(meeting&&pending);
+ $('consult').disabled=over;
  $('release').disabled=meeting&&(!state.can_release||pending);
- txt('hint',canStart?'发送后创建项目，负责人按顺序讨论。':'点名部门后，由该部门发言，项目负责人最后总结。');
+ txt('hint','征询只交给勾选人员，各自研究后回复。开会时按名单顺序发言，总负责人自动参加并最后总结。发送将调用模型，正式派工另行确认。');
  $('text').style.minHeight=meeting?'108px':'';if(meeting)$('text').placeholder='输入追问、补充要求或会议决定…';
  people();
  let liveSteps=0,liveIn=0,liveOut=0,liveCache=0;
@@ -234,7 +331,7 @@ function draw(){
  txt('foot',(state.company_name||'旧版项目')+'　·　'+(state.project_root||state.company_root||state.folder)+'　·　关闭后可恢复');
  if(company){drawTraining(records.filter(t=>t.leader),jobs);return}
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
- const messages=state.rounds.map(r=>'<div class="bubble mine"><h3>你 · 主持人</h3>'+info(r.text)+'</div>'+Object.entries(r.jobs).map(([id,j])=>{
+ const messages=state.rounds.map(r=>'<div class="bubble mine"><h3>你 · 主持人</h3>'+info(r.text)+(r.materials||[]).map(m=>materialButtons(m,m.name)).join(' ')+'</div>'+Object.entries(r.jobs).map(([id,j])=>{
   const m=byId[j];return '<div class="bubble"><h3>'+name(id)+(id===state.director?' · 总结':'')+'</h3>'+info(m?.state==='failed'?'本轮发言失败，请检查本地服务日志。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
  const dialogues=state.dialogues||[];
  const discussions=dialogues.map(d=>{
@@ -247,7 +344,7 @@ function draw(){
   return '<details><summary>自主会议 · '+esc(d.topic)+' · '+(d.closed?'已结束':stamp(d.start))+'</summary><p>'+name(d.host)+' 召集</p>'+speeches+'</details>'+(d.closed?info(d.conclusion):'');
  }).join('');
  txt('turns','启动会 '+state.rounds.length+' 轮'+(dialogues.length?' · 自主会议 '+dialogues.length+' 场':''));
- render('messages',running?'<details><summary>展开启动会发言</summary>'+messages+'</details>'+discussions:messages);
+ render('messages',running?'<details><summary>展开启动会发言</summary>'+messages+'</details>'+discussions:messages+discussions);
  if(!running)return;
  const files=state.files||[];
  const lookup=id=>tasks.find(t=>t.id===id)?.title||'';
@@ -302,10 +399,19 @@ $('planFile').onchange=async()=>{
 $('createCompany').onclick=()=>act('company',{company_name:$('companyName').value,company_id:$('companyId').value,
  director:{title:$('chief').value,name:$('chiefName').value,skills:$('chiefSkills').value},departments:departmentList(),harness:$('harness').value});
 $('recruit').onclick=()=>act('recruit');
-$('archive').onclick=()=>{if(confirm(state.phase==='meeting'?'保留会议记录并撤回本项目？':'归档已验收项目并返回公司？'))act('archive')};
+$('archive').onclick=()=>{if(confirm(state.phase==='meeting'?'保留会议记录，结束未完成的征询并撤回本项目？':'归档已验收项目，结束未完成的征询并返回公司？'))act('archive')};
 $('harness').onchange=draw;
 $('sample').onclick=async()=>{try{const d=await api('sample');$('text').value=d.text;$('goal').value='制作 SVG 插画并交付答案说明';$('outputs').value='result.svg，答案说明'}catch(e){error(e)}};
-$('send').onclick=()=>act('speak',{text:$('text').value,departments:$('departments').value,speaker:$('speaker').value,harness:$('harness').value,project_id:$('projectId').value});
+$('heads').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=state.people[c.value].head};
+$('clearAudience').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=false};
+function submitTopic(action){
+ const recipients=Array.from($('audience').querySelectorAll('input:checked'),c=>c.value);
+ if(!recipients.length){error(Error('请先勾选本次参与人员'));return}
+ act(action,{materials:[...selectedMaterials],recipients,text:$('text').value,project_id:$('projectId').value,
+  allow_sharing:action==='consult'&&$('allowSharing').checked});
+}
+$('consult').onclick=()=>submitTopic('consult');
+$('send').onclick=()=>submitTopic('speak');
 $('release').onclick=()=>{if(!$('req').value)$('req').value=state.requirement;if(!$('goal').value)$('goal').value='完成启动会确认的项目';$('form').showModal()};
 $('confirm').onclick=()=>act('release',{goal:$('goal').value,requirement:$('req').value,outputs:$('outputs').value,criteria:$('criteria').value});
 $('stop').onclick=()=>{if(confirm('暂停并关闭公司？公司与项目存档均保留，未完成的培训可在下次打开后重试。'))act('stop')};

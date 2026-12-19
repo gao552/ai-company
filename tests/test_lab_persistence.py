@@ -122,7 +122,9 @@ class LabPersistenceTest(unittest.TestCase):
 
             # 1. Start persistent project & run opening meeting
             prepare_company(lab1, "程序部，美术部")
+            sheet = lab1.upload(room.materials.prepare("会前说明.md", b"private excerpt", projects_tmp))
             lab1.speak({
+                "materials": [sheet["id"]],
                 "text": "完成协作演示",
                 "departments": "程序部，美术部",
                 "harness": "off",
@@ -210,6 +212,9 @@ class LabPersistenceTest(unittest.TestCase):
             self.assertEqual(snap_after["people"], people_before)
             self.assertEqual(snap_after["tasks"][0]["id"], root_task_id)
             self.assertEqual(len(snap_after["rounds"]), 1)
+            self.assertEqual(snap_after["rounds"][0]["materials"], [sheet])
+            self.assertEqual(lab2.download(sheet["id"]), b"private excerpt")
+            self.assertNotIn("private excerpt", json.dumps(snap_after))
             self.assertEqual(snap_after["plans"], snap_before["plans"])
             self.assertEqual(snap_after["dialogues"], [dialogue])
             self.assertEqual(snap_after["meetings"], [])

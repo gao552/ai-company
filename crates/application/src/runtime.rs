@@ -182,6 +182,7 @@ pub enum Work<'a> {
     Opening {
         summarize: bool,
         prior_jobs: &'a [Uuid],
+        materials: &'a [Uuid],
         source: Uuid,
         topic: &'a str,
         discussion: &'a str,
@@ -211,6 +212,7 @@ impl Work<'_> {
 }
 
 pub struct Job {
+    pub images: Vec<crate::material::Preview>,
     /// Public directory and project-scoped decisions. Never a source of file permissions.
     pub coordination: Option<serde_json::Value>,
     pub id: Uuid,
@@ -225,6 +227,7 @@ pub struct Job {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
+    FollowUp,
     Coordinate,
     Continue,
     Wait,

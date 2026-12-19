@@ -18,7 +18,7 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 /// Capability boundary enforced at the harness/tool layer per job stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityTier {
-    /// Pure text / structured JSON decision (meeting, kickoff, plan, unblock, reflect).
+    /// Structured decision with optional inline previews (meeting, kickoff, plan, unblock, reflect).
     /// No filesystem write or shell execution tools are exposed.
     NoTools,
     /// Read-only inspection over a materialized delivery snapshot (review).

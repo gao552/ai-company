@@ -5,7 +5,7 @@ use crate::{
     request::{Context, Version},
 };
 use ai_company_application::{
-    agenda::{AgendaStore, NewPlan, PlanAction},
+    agenda::{AgendaStore, Consultation, NewPlan, PlanAction},
     context::{Requirement, Source, TaskBrief},
     delivery::{Binding, DeliveryStore, FileDraft, Outputs},
     document::{DocumentService, DocumentStore, Reader},
@@ -14,6 +14,7 @@ use ai_company_application::{
         FoundingStore, HiringRequest, HiringRequestDraft, HiringRequestService,
         HiringRequestStatus, HiringRequestStore, RosterStore,
     },
+    material::{MaterialStore, Upload},
     meeting::{Booking, MeetingStore, Response as MeetingResponse},
     memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
     message::{MessageService, MessageStore},
@@ -61,7 +62,80 @@ async fn authenticate_employee<S: EmployeeCredentialStore>(
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    request
+        .extensions_mut()
+        .insert(Participant::Employee(principal.employment));
     request.extensions_mut().insert(principal);
+    next.run(request).await
+}
+
+fn material_routes<S: MaterialStore + 'static>() -> Router<Arc<S>> {
+    Router::new()
+        .route(
+            "/materials",
+            get(list_materials::<S>).post(upload_material::<S>),
+        )
+        .route("/materials/{id}", get(download_material::<S>))
+        .route("/materials/{id}/preview", get(preview_material::<S>))
+        .layer(axum::extract::DefaultBodyLimit::max(92 * 1024 * 1024))
+}
+
+async fn list_materials<S: MaterialStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+) -> Reply {
+    Ok(Json(s.materials(actor).await?))
+}
+async fn preview_material<S: MaterialStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    Ok((
+        [("cache-control", "no-store")],
+        Json(s.preview(actor, id).await?),
+    )
+        .into_response())
+}
+async fn upload_material<S: MaterialStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Json(upload): Json<Upload>,
+) -> Reply {
+    Ok(Json(s.upload(actor, upload).await?))
+}
+async fn download_material<S: MaterialStore>(
+    State(s): State<Arc<S>>,
+    Extension(actor): Extension<Participant>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let bytes = s.original(actor, id).await?;
+    Ok((
+        [
+            ("content-type", "application/octet-stream"),
+            ("content-disposition", "attachment"),
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+async fn attach<S: MaterialStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(ids): Json<Vec<Uuid>>,
+) -> Reply {
+    s.attach(p.employment, id, &ids).await?;
+    Ok(Json(json!({"id":id})))
+}
+async fn owner_material_actor(
+    Extension(p): Extension<Principal>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request.extensions_mut().insert(Participant::Human(p.human));
     next.run(request).await
 }
 
@@ -1050,6 +1124,7 @@ where
         + TaskStore
         + AgendaStore
         + ProfileStore
+        + MaterialStore
         + MeetingStore
         + MessageStore
         + DocumentStore
@@ -1057,6 +1132,8 @@ where
         + 'static,
 {
     let routes = Router::new()
+        .merge(material_routes::<S>())
+        .route("/meetings/{id}/materials", axum::routing::put(attach::<S>))
         .route("/me", get(me::<S>))
         .route("/work", get(current_work::<S>))
         .route("/work/{id}", post(work_reply::<S>))
@@ -1366,6 +1443,8 @@ struct OpeningTurn {
     summarize: bool,
     #[serde(default)]
     prior_jobs: Vec<Uuid>,
+    #[serde(default)]
+    materials: Vec<Uuid>,
     source: Uuid,
     speaker: Uuid,
     topic: String,
@@ -1389,6 +1468,7 @@ async fn opening_turn<S: RuntimeStore>(
                 topic: &turn.topic,
                 discussion: &turn.discussion,
                 prior_jobs: &turn.prior_jobs,
+                materials: &turn.materials,
             },
         )
         .await
@@ -1431,6 +1511,29 @@ async fn reserve_leadership<S: FoundingStore>(
     Ok(Json(json!({"reserved":true})))
 }
 
+async fn consult<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<Consultation>,
+) -> Reply {
+    Ok(Json(json!({"plans":store.consult(p.human,input).await?})))
+}
+async fn consultations<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(source): Path<Uuid>,
+) -> Reply {
+    Ok(Json(store.consultations(p.human, source).await?))
+}
+async fn close_consultations<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(source): Path<Uuid>,
+) -> Reply {
+    store.close_consultations(p.human, source).await?;
+    Ok(Json(json!({"closed":true})))
+}
+
 pub fn owner_tasks<S>(store: Arc<S>) -> Router
 where
     S: CredentialStore
@@ -1438,6 +1541,8 @@ where
         + TaskStore
         + RuntimeStore
         + ProfileStore
+        + MaterialStore
+        + AgendaStore
         + FoundingStore
         + 'static,
 {
@@ -1445,6 +1550,12 @@ where
         .route(
             "/employments/{id}/work-profile",
             get(owner_profile::<S>).put(update_profile::<S>),
+        )
+        .merge(material_routes::<S>().layer(from_fn(owner_material_actor)))
+        .route("/consultations", post(consult::<S>))
+        .route(
+            "/consultations/{source}",
+            get(consultations::<S>).delete(close_consultations::<S>),
         )
         .route("/assistance", get(assistance_requests::<S>))
         .route("/leadership", post(reserve_leadership::<S>))

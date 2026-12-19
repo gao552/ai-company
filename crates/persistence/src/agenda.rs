@@ -1,10 +1,10 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
-    agenda::{AgendaStore, NewPlan, PlanAction},
+    agenda::{AgendaStore, Consultation, NewPlan, PlanAction},
     employee::{EmployeeToolError as Error, Result},
     ports::{StoreError, StoreResult},
 };
-use ai_company_domain::EmploymentId;
+use ai_company_domain::{EmploymentId, HumanId};
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::{Postgres, Row, Transaction};
@@ -38,8 +38,100 @@ pub(super) async fn insert(
     Ok(id)
 }
 
+/// Finish the public speaking turn and register separate work in one transaction.
+pub(super) async fn follow_up(tx: &mut Tx<'_>, job: Uuid, speech: &str) -> StoreResult<()> {
+    let id:Uuid=sqlx::query_scalar("INSERT INTO employee_plans(employment_id,request_id,title,due_at,automatic,consultation)
+        SELECT employment_id,id,concat(prompt::jsonb->>'topic', E'\\n本人发言：',$2::text),now(),true,(prompt::jsonb->>'opening')::uuid
+        FROM runtime_jobs WHERE id=$1 AND purpose='meeting' AND meeting_id IS NULL
+        AND prompt IS JSON OBJECT AND prompt::jsonb ? 'opening' RETURNING id")
+        .bind(job).bind(speech).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+    sqlx::query(
+        "INSERT INTO material_shares(plan_id,material_id,ordinal)
+        SELECT $1,material_id,ordinal FROM material_shares WHERE opening_job=$2",
+    )
+    .bind(id)
+    .bind(job)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
 #[async_trait]
 impl AgendaStore for Database {
+    async fn consult(&self, owner: HumanId, input: Consultation) -> Result<Vec<Uuid>> {
+        if !input.valid() {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        crate::employee::require_owner(&mut tx, owner).await?;
+        if !crate::material::can_share(&mut tx, None, &input.materials).await? {
+            return Err(Error::Invalid);
+        }
+        let ids:Vec<Uuid>=sqlx::query_scalar("INSERT INTO employee_plans(employment_id,request_id,title,due_at,automatic,consultation,allow_sharing)
+            SELECT e.id,gen_random_uuid(),$1,now(),true,$2,$3 FROM employments e
+            WHERE e.id=ANY($4) AND e.status='active' ORDER BY e.id FOR SHARE OF e RETURNING id")
+            .bind(input.topic.trim()).bind(input.source).bind(input.allow_sharing).bind(&input.recipients)
+            .fetch_all(&mut *tx).await.map_err(db_error)?;
+        if ids.len() != input.recipients.len() {
+            return Err(Error::Invalid);
+        }
+        sqlx::query(
+            "INSERT INTO material_shares(plan_id,material_id,ordinal)
+             SELECT plan_id,file_id,n FROM unnest($1::uuid[]) AS p(plan_id)
+             CROSS JOIN unnest($2::uuid[]) WITH ORDINALITY AS f(file_id,n)",
+        )
+        .bind(&ids)
+        .bind(input.materials)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(ids)
+    }
+
+    async fn consultations(&self, owner: HumanId, source: Uuid) -> Result<Value> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        crate::employee::require_owner(&mut tx, owner).await?;
+        let items=sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object(
+            'id',p.id,'actor',p.employment_id,'topic',p.title,'state',coalesce(p.outcome,j.state,'scheduled'),
+            'response',p.response,'allow_sharing',p.allow_sharing,'materials',ARRAY(
+            SELECT material_id FROM material_shares WHERE plan_id=p.id ORDER BY ordinal))
+            ORDER BY p.created_at),'[]') FROM employee_plans p LEFT JOIN runtime_jobs j ON p.job_id=j.id
+            WHERE p.consultation=$1").bind(source).fetch_one(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(items)
+    }
+
+    async fn close_consultations(&self, owner: HumanId, source: Uuid) -> Result<()> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        crate::employee::require_owner(&mut tx, owner).await?;
+        let origins: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT job_id FROM employee_plans WHERE consultation=$1
+            AND job_id IS NOT NULL ORDER BY id FOR UPDATE",
+        )
+        .bind(source)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "UPDATE employee_plans SET closed_at=now(),outcome='cancelled'
+            WHERE consultation=$1 AND closed_at IS NULL",
+        )
+        .bind(source)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        for job in origins {
+            crate::dialogue::advance_origin(&mut tx, job).await?;
+        }
+        sqlx::query("UPDATE runtime_jobs SET state='done',steps=steps+1,updated_at=now()
+            WHERE id IN (SELECT job_id FROM employee_plans WHERE consultation=$1 AND outcome='cancelled') AND state<>'done'")
+            .bind(source).execute(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
+
     async fn create_plan(&self, actor: EmploymentId, plan: NewPlan) -> Result<Uuid> {
         if !plan.valid() {
             return Err(Error::Invalid);
@@ -62,8 +154,8 @@ impl AgendaStore for Database {
     async fn agenda(&self, actor: EmploymentId) -> Result<Value> {
         sqlx::query_scalar("SELECT coalesce((SELECT jsonb_agg(to_jsonb(rows) ORDER BY rows.created_at DESC) FROM (
            SELECT p.id,p.request_id,p.title,p.task_id,p.automatic,p.created_at,p.due_at,p.wake_on,p.ready_at,
-             CASE WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END AS source,
-             p.reason,p.message_id,p.closed_at,p.note,
+             CASE WHEN p.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END AS source,
+             p.reason,p.message_id,p.closed_at,p.note,p.response,
              coalesce(p.outcome,j.state,CASE WHEN p.ready_at IS NULL THEN 'scheduled' ELSE 'due' END) AS state
            FROM employee_plans p LEFT JOIN runtime_jobs j ON j.id=p.job_id LEFT JOIN work_patterns w ON w.id=p.pattern_id
            WHERE p.employment_id=e.id ORDER BY p.closed_at NULLS FIRST,p.created_at DESC LIMIT 200
@@ -83,7 +175,7 @@ impl AgendaStore for Database {
         }
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let row = sqlx::query(
-            "SELECT p.job_id,p.closed_at IS NULL AS open,
+            "SELECT p.job_id,p.closed_at IS NULL AS open,p.consultation IS NOT NULL AS consultation,
                   w.position_id IS NOT NULL AS duty,w.agent_id IS NOT NULL AS optional
            FROM employee_plans p LEFT JOIN work_patterns w ON w.id=p.pattern_id
            JOIN employments e ON e.id=p.employment_id AND e.status='active'
@@ -110,7 +202,7 @@ impl AgendaStore for Database {
             }
             PlanAction::Idle | PlanAction::Cancel | PlanAction::Complete => {
                 let outcome = match action {
-                    PlanAction::Complete => "done",
+                    PlanAction::Complete if !row.get::<bool, _>("consultation") => "done",
                     PlanAction::Idle if row.get("optional") => "idle",
                     PlanAction::Cancel if !row.get::<bool, _>("duty") => "cancelled",
                     _ => return Err(Error::Forbidden),

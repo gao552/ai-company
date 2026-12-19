@@ -330,6 +330,21 @@ pub struct ModelInput {
 }
 
 impl ContextBuilder {
+    /// Resolve professional knowledge at dispatch time, including old queued
+    /// executions. Private material never becomes part of the shared minutes.
+    pub fn with_handbook(raw: String, handbook: Option<Value>) -> String {
+        let Ok(Value::Object(mut assignment)) = serde_json::from_str(&raw) else {
+            return raw;
+        };
+        let old = assignment.remove("training");
+        if let Some(book) = handbook {
+            assignment.insert("training".into(), book);
+        } else if old.is_none() {
+            return raw;
+        }
+        Value::Object(assignment).to_string()
+    }
+
     pub fn model_input(job: &crate::runtime::Job) -> Option<ModelInput> {
         if job.purpose != "execute" {
             return None;

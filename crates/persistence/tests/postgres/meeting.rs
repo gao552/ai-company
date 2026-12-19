@@ -3,12 +3,31 @@ use super::{
     with_db,
 };
 use ai_company_application::{
+    material::{MaterialStore, Upload},
     meeting::{Booking, MeetingError, MeetingStore, Response},
     message::MessageService,
     organization::Assignment,
     runtime::{Outcome, RuntimeStore, Step},
 };
+use ai_company_domain::task::Participant;
 use ai_company_persistence::Database;
+
+async fn sample(db: &Database, who: ai_company_domain::EmploymentId) -> uuid::Uuid {
+    let item = db
+        .upload(
+            Participant::Employee(who),
+            Upload {
+                name: "资料.txt".into(),
+                kind: "text".into(),
+                content: "YWJj".into(),
+                excerpt: "abc".into(),
+                previews: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    item["id"].as_str().unwrap().parse().unwrap()
+}
 use chrono::{Duration, Utc};
 
 #[tokio::test]
@@ -49,7 +68,35 @@ async fn meeting_reservations() {
         let next = db.book(other, booking(15)).await.unwrap();
         db.respond(b, next, Response::Decline).await.unwrap();
         assert_eq!(db.meetings(b).await.unwrap().as_array().unwrap().len(), 1);
+        let doc = sample(db, host).await;
+        let guest_doc = sample(db, b).await;
+        assert!(db.attach(b, id, &[guest_doc]).await.is_err());
+        db.attach(host, id, &[doc]).await.unwrap();
+        assert!(db.attach(host, id, &[doc, doc]).await.is_err());
+        assert!(db.attach(host, id, &[guest_doc]).await.is_err());
+        assert!(db.original(Participant::Employee(b), doc).await.is_err());
+        assert!(db.preview(Participant::Employee(b), doc).await.is_err());
         db.respond(b, id, Response::Accept).await.unwrap();
+        assert_eq!(
+            db.preview(Participant::Employee(b), doc).await.unwrap()["excerpt"],
+            "abc"
+        );
+        assert_eq!(
+            db.original(Participant::Employee(b), doc).await.unwrap(),
+            b"abc"
+        );
+        assert!(db
+            .original(Participant::Employee(other), doc)
+            .await
+            .is_err());
+        assert!(db
+            .materials(Participant::Employee(b))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == doc.to_string() && m["can_share"] == false));
         db.advance_deliveries().await.unwrap();
         assert!(db.ready_agents().await.unwrap().is_empty());
         // Advance this booking into its active window without sleeping.
@@ -61,6 +108,8 @@ async fn meeting_reservations() {
         assert_eq!(ready.len(), 1);
         let turn = db.next_job(ready[0]).await.unwrap().unwrap();
         assert_eq!(turn.employment, host);
+        assert!(db.attach(host, id, &[]).await.is_err());
+        assert!(turn.prompt.contains("资料.txt"));
         db.checkpoint(
             &turn,
             &Step {
@@ -77,6 +126,7 @@ async fn meeting_reservations() {
         let guest = db.next_job(ready[0]).await.unwrap().unwrap();
         assert_eq!(guest.employment, b);
         assert!(guest.prompt.contains("主持人发言"));
+        assert!(guest.prompt.contains("资料.txt"));
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM runtime_jobs WHERE meeting_id=$1")
                 .bind(id)
@@ -165,6 +215,7 @@ async fn autonomous_discussion_resumes_work_and_reopens_only_own_delivery() {
         tick().await;
         let work = db.next_job(person.id).await.unwrap().unwrap();
         let invite = guest.snapshot().id.into_uuid();
+        let doc = sample(db, worker.snapshot().id).await;
         let owner = ai_company_domain::HumanId::from_uuid(
             sqlx::query_scalar("SELECT owner_id FROM companies")
                 .fetch_one(db.pool())
@@ -215,7 +266,7 @@ async fn autonomous_discussion_resumes_work_and_reopens_only_own_delivery() {
             .contains(&invite.to_string()));
         let meet = step(
             Outcome::Coordinate,
-            json!({"action":"meet","topic":"统计口径","invitees":[invite,lead.into_uuid()],"progress":"私有草稿"}),
+            json!({"action":"meet","topic":"统计口径","materials":[doc],"invitees":[invite,lead.into_uuid()],"progress":"私有草稿"}),
         );
         db.checkpoint_session(&work, &meet, Some(b"saved"))
             .await
@@ -236,12 +287,21 @@ async fn autonomous_discussion_resumes_work_and_reopens_only_own_delivery() {
             assert_eq!(db.ready_agents().await.unwrap(), vec![agent]);
             let turn = db.next_job(agent).await.unwrap().unwrap();
             assert_eq!(turn.purpose, "meeting");
+            let speaking = action != "accept";
+            assert_eq!(turn.prompt.contains("资料.txt"), speaking);
+            assert_eq!(
+                db.original(Participant::Employee(turn.employment), doc)
+                    .await
+                    .is_ok(),
+                speaking
+            );
             assert!(turn.prompt.contains(prior) && !turn.prompt.contains("私有草稿"));
             db.checkpoint(&turn,&step(Outcome::Done,json!({"action":action,"progress":text,"question":if action=="continue"{text}else{""}}))).await.unwrap();
         }
         // The last response commits the minutes and releases the caller immediately.
         let resumed = db.next_job(person.id).await.unwrap().unwrap();
         assert_eq!(work.id, resumed.id);
+        assert!(!resumed.prompt.contains("资料.txt"));
         assert!(resumed.progress.contains("按发生日归月") && resumed.progress.contains("私有草稿"));
         assert_eq!(db.tool_session(&resumed).await.unwrap().unwrap(), b"saved");
         // A later booking can be declined without resubmitting the work.
@@ -408,6 +468,127 @@ async fn autonomous_discussion_resumes_work_and_reopens_only_own_delivery() {
                 assert_eq!(unrelated.coordination.unwrap()["decisions"], json!([]));
             }
         }
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn consultation_keeps_drafts_private_and_delegates_only_named_materials() {
+    use ai_company_application::agenda::{AgendaStore, Consultation};
+    use ai_company_domain::HumanId;
+    use serde_json::json;
+    use uuid::Uuid;
+    async fn check(db: &Database) {
+        let (org, root, lead) = setup(db).await;
+        let job = Assignment {
+            manager_id: Some(lead),
+            ..root
+        };
+        let (a, first) = org.hire(profile("顾问"), job).await.unwrap();
+        let (b, second) = org.hire(profile("同事"), job).await.unwrap();
+        let (author, guest) = (first.snapshot().id, second.snapshot().id);
+        let owner = HumanId::from_uuid(
+            sqlx::query_scalar("SELECT owner_id FROM companies")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+        );
+        let item = db
+            .upload(
+                Participant::Human(owner),
+                Upload {
+                    name: "方案.md".into(),
+                    kind: "text".into(),
+                    content: "YWJj".into(),
+                    excerpt: "原始资料".into(),
+                    previews: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let doc: Uuid = item["id"].as_str().unwrap().parse().unwrap();
+        let source = Uuid::new_v4();
+        let ask = |share| Consultation {
+            source,
+            topic: "请先看".into(),
+            recipients: vec![author.into_uuid()],
+            materials: vec![doc],
+            allow_sharing: share,
+        };
+        let mut bad = ask(true);
+        bad.recipients.push(Uuid::new_v4());
+        assert!(db.consult(owner, bad).await.is_err());
+        assert_eq!(db.consultations(owner, source).await.unwrap(), json!([]));
+        let step = |outcome, progress: String| Step {
+            outcome,
+            progress,
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let meet = step(
+            Outcome::Coordinate,
+            json!({"action":"meet","topic":"讨论样品","materials":[doc],
+            "invitees":[guest.into_uuid()],"progress":"私人草稿"})
+            .to_string(),
+        );
+        for share in [false, true] {
+            db.consult(owner, ask(share)).await.unwrap();
+            db.advance_plans().await.unwrap();
+            let initial = db.next_job(a.id).await.unwrap().unwrap();
+            assert!(initial.prompt.contains("原始资料"));
+            assert!(db.next_job(b.id).await.unwrap().is_none());
+            db.checkpoint(&initial, &meet).await.unwrap();
+            db.advance_deliveries().await.unwrap();
+            assert!(!db
+                .consultations(owner, source)
+                .await
+                .unwrap()
+                .to_string()
+                .contains("私人草稿"));
+            assert!(db
+                .original(Participant::Employee(guest), doc)
+                .await
+                .is_err());
+            if share {
+                for action in ["accept", "resolved"] {
+                    db.advance_deliveries().await.unwrap();
+                    let turn = db.next_job(b.id).await.unwrap().unwrap();
+                    assert_eq!(turn.prompt.contains("原始资料"), action == "resolved");
+                    assert!(!turn.prompt.contains("私人草稿"));
+                    db.checkpoint(
+                        &turn,
+                        &step(
+                            Outcome::Done,
+                            json!({"action":action,"progress":"意见已明确"}).to_string(),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                }
+            } else {
+                assert!(db.next_job(b.id).await.unwrap().is_none());
+            }
+            let resumed = db.next_job(a.id).await.unwrap().unwrap();
+            assert_eq!(initial.id, resumed.id);
+            assert_eq!(resumed.progress.contains("意见已明确"), share);
+            db.checkpoint(&resumed, &step(Outcome::Done, "最终意见".into()))
+                .await
+                .unwrap();
+        }
+        db.consult(owner, ask(false)).await.unwrap();
+        db.advance_plans().await.unwrap();
+        let pending = db.next_job(a.id).await.unwrap().unwrap();
+        db.close_consultations(owner, source).await.unwrap();
+        assert!(db.checkpoint(&pending, &meet).await.is_err());
+        let rows = db.consultations(owner, source).await.unwrap();
+        assert_eq!(rows[0]["response"], "最终意见");
+        assert_eq!(rows[1]["response"], "最终意见");
+        assert_eq!(rows[2]["state"], "cancelled");
+        assert!(rows[2]["response"].is_null());
+        assert_eq!(
+            db.consultations(owner, Uuid::new_v4()).await.unwrap(),
+            json!([])
+        );
     }
     with_db(check).await;
 }

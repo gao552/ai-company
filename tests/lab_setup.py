@@ -14,7 +14,7 @@ def lesson(exe, env, stop, instruction, material):
     elif "handbook" in material:
         answer = {"cases": [dict(good="合格案例", bad="缺陷案例", reason="遗漏验证") for _ in range(3)]}
     elif "readings" in material:
-        answer = dict(purpose="管理团队", concepts="协作与验收", standards=[
+        answer = dict(purpose="管理团队", concepts="协作与验收·" + material["role"]["title"], standards=[
             dict(name=f"标准{i}", good="正确示例", bad="错误示例", check="核对产出", source=1+i%2)
             for i in range(3)])
     else:

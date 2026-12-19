@@ -40,7 +40,7 @@ class TrainingTest(unittest.TestCase):
     def test_wait_exam_retry_and_review(self):
         lab = room.Lab()
         started, proceed = threading.Event(), threading.Event()
-        calls, executions, reviews = [], [], []
+        calls, executions, reviews, knowledge = [], [], [], []
 
         def respond(text):
             try:
@@ -65,6 +65,7 @@ class TrainingTest(unittest.TestCase):
                 return {"topics": ["Concept art", "Visual hierarchy"]}
             data = json.loads(x["assignment"])
             calls.append((x["employee"], x["purpose"]))
+            knowledge.append((x["employee"], x["purpose"], data.get("training", {})))
             if x["purpose"] == "plan":
                 reports = data["direct_reports"]
                 owner = {"report": reports[0]["id"]} if reports else {"vacancy": "概念设计师"}
@@ -177,6 +178,10 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(len(executions), 3)
             # Finishing the first project must leave the company and the new hire intact.
             state = wait_for(lambda s:any(t["id"]==lab.root and t["state"]=="submitted" for t in s["tasks"]))
+            self.assertTrue({"meeting","plan","kickoff","review"} <= {phase for _,phase,_ in knowledge})
+            for person, phase, book in knowledge:
+                self.assertEqual(book["concepts"], "核心知识" if person=="概念设计师" else "协作与验收·"+person, phase)
+                self.assertNotIn("exam", book)
             root = next(t for t in state["tasks"] if t["id"] == lab.root)
             original, cluster, team = lab.project_dir, lab.pgdata, set(lab.people)
             with room.LOCK:

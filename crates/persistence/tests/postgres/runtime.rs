@@ -29,6 +29,7 @@ async fn opening_passes_all_prior_speeches_in_order() {
                         topic: "主持人原话",
                         discussion: "上一轮讨论",
                         prior_jobs: &ids,
+                        materials: &[],
                     },
                 )
                 .await

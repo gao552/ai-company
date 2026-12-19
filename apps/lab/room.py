@@ -4,11 +4,13 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import unquote
 from urllib.request import Request, build_opener, ProxyHandler
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "tests"), str(ROOT / "dsh-poc")]
+import materials
 from training import Onboarding
 from company import CompanyLifecycle
 from e2e import build_server, free_port
@@ -51,7 +53,7 @@ SELECT json_build_object(
  'plans',(SELECT coalesce(json_agg(json_build_object('actor',employment_id,'task',task_id,'created',created_at,
  'source',coalesce((SELECT CASE WHEN w.agent_id IS NULL THEN 'duty' ELSE 'initiative' END FROM work_patterns w WHERE w.id=employee_plans.pattern_id),'personal'),
  'due',due_at,'wake_on',wake_on,'ready',ready_at,'reason',reason,'closed',closed_at,'outcome',outcome)
- ORDER BY created_at),'[]') FROM employee_plans WHERE task_id IS NULL OR task_id IN (SELECT * FROM selected)),
+ ORDER BY created_at),'[]') FROM employee_plans WHERE consultation IS NULL AND (task_id IS NULL OR task_id IN (SELECT * FROM selected))),
  'dialogues',(SELECT coalesce(json_agg(json_build_object('id',m.id,'host',m.host,'topic',m.topic,
  'start',m.starts_at,'closed',d.closed_at,'conclusion',d.conclusion)
  ORDER BY m.starts_at),'[]') FROM meetings m JOIN discussions d ON d.id=m.id),
@@ -74,7 +76,7 @@ def load_lab_settings(path=ROOT / ".env.lab.local.json"):
     settings = json.loads(path.read_text(encoding="utf-8-sig"))
     allowed = {"AI_COMPANY_PROJECTS_ROOT", "LAB_HARNESS", "LAB_DSH_DESKTOP",
                "RUNTIME_DSH_EXE", "RUNTIME_DSH_BIN_JS", "RUNTIME_DSH_PERMISSION_MODE",
-               "LAB_CHROME_GOOGLE_LOGIN"}
+               "LAB_CHROME_GOOGLE_LOGIN", "LAB_FFMPEG"}
     if not isinstance(settings, dict) or any(
             k not in allowed or not isinstance(v, str) or "\0" in v for k, v in settings.items()):
         raise ValueError(f"测试台配置项无效，请检查 {path}")
@@ -112,6 +114,7 @@ class Lab(CompanyLifecycle):
     def __init__(self):
         self.phase = "idle"
         self.people, self.rounds = {}, []
+        self.materials = []
         self.proc = self.folder = None
         self.project_id = self.project_dir = self.pgdata = self.server_exe = None
         self.company_dir = self.company_id = self.company_name = self.director = None
@@ -465,12 +468,16 @@ class Lab(CompanyLifecycle):
         job_ids = {j["id"] for j in state["jobs"]}
         state["tools"] = [t for t in self.tools if t["job"] in job_ids]
         state["training"] = [dict(record) for record in self.onboarding.records.values()]
+        state["consultations"] = (self.api(f"/owner/v1/consultations/{self.source}", method="GET")
+                                  if self.project_id else [])
         if self.phase == "meeting":
             jobs = {j["id"]: j for j in state["jobs"]}
-            state["can_target"] = self.has_full_round(jobs)
-            summary = self.rounds[-1]["jobs"].get(self.director) if self.rounds else None
-            state["can_release"] = state["can_target"] and jobs.get(summary, {}).get("state") == "done"
-        state.update(phase=self.phase, people=self.people, rounds=self.rounds, folder=str(self.folder),
+            last = self.rounds[-1]["jobs"] if self.rounds else {}
+            state["can_target"] = True
+            state["can_release"] = self.director in last and all(
+                jobs.get(jid, {}).get("state") == "done" for jid in last.values())
+        state.update(phase=self.phase, people=self.people, rounds=self.rounds, materials=self.materials,
+                     folder=str(self.folder),
                      company_id=self.company_id, company_name=self.company_name, company_root=str(self.company_dir),
                      staffing=self.staffing, ready=self.leaders_ready(), history=self.history,
                      project_id=self.project_id, project_root=str(self.project_dir) if self.project_dir else None,
@@ -479,56 +486,83 @@ class Lab(CompanyLifecycle):
         (self.folder / "activity.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return state
 
-    def speak(self, body):
+    def upload(self, prepared):
+        if self.phase not in ("company", "meeting"):
+            raise ValueError("请在发言前上传资料")
+        item = self.api("/owner/v1/materials", prepared)
+        self.materials.append(item)
+        self.save_session_state()
+        return item
+
+    def material_path(self, key):
+        if not any(m["id"] == key for m in self.materials):
+            raise ValueError("附件不属于本次项目")
+        return f"/owner/v1/materials/{uuid.UUID(key)}"
+
+    def download(self, key):
+        req = Request(self.base + self.material_path(key),
+                      headers={"Authorization": "Bearer " + self.token})
+        with HTTP.open(req, timeout=30) as response:
+            return response.read()
+
+    def speak(self, body, *, consult=False):
         text = body["text"].strip()
-        if not text or self.phase not in ("company", "meeting"):
-            raise ValueError("请先成立或打开公司，待负责人到岗后再发言")
+        if not text or "\0" in text or self.phase not in ("company", "meeting"):
+            raise ValueError("请先打开公司并填写议题或征询内容")
         if not self.leaders_ready():
             raise ValueError("请等待全部负责人培训合格并正式到岗")
+        ids = body.get("materials", [])
+        selected = materials.select_materials(ids, self.materials)
+        target = body.get("speaker")
+        members = body.get("recipients", [target] if target else [] if consult else self.leaders())
+        if (not isinstance(members, list) or not members
+                or not all(isinstance(emp, str) and emp in self.people for emp in members)
+                or len(members) != len(set(members))):
+            raise ValueError("请明确选择本次参与人员")
         self.check_dsh_gateway()
         if self.phase == "company":
             self.begin_project(body.get("project_id"))
-            self.requirement = text
+        if consult:
+            self.api("/owner/v1/consultations", dict(source=self.source, topic=text,
+                     recipients=members, materials=ids, allow_sharing=body.get("allow_sharing") is True))
+            return
         state = self.snapshot()
         jobs = {j["id"]: j for j in state["jobs"]}
         if any(j["state"] == "ready" and j["purpose"] == "meeting" and not j.get("meeting_id") for j in jobs.values()):
             raise ValueError("请等待本轮发言结束")
-        history = []
-        for turn in self.rounds:
-            history.append("主持人：" + turn["text"])
-            for emp, jid in turn["jobs"].items():
-                if jobs[jid]["state"] == "done":
-                    history.append(self.people[emp]["name"] + "：" + jobs[jid]["progress"])
-        members = [emp for emp in self.leaders() if emp != self.director]
-        target = body.get("speaker")
-        if target and target not in self.leaders():
-            raise ValueError("请选择参会人员")
-        # A failed opening must be retried as a full round before directed questions.
-        if target and not self.has_full_round(jobs):
-            raise ValueError("请先让全体负责人完成一轮讨论和总结")
-        speakers = [emp for emp in members if not target or emp == target]
-        speakers.append(self.director)
-        turn = {"text": text, "jobs": {}}
-        self.rounds.append(turn)
+        speakers = [emp for emp in members if emp != self.director] + [self.director]
+        turn = {"text": text, "jobs": {}, "materials": selected}
+        previous = list(self.rounds)
         for emp in speakers:
+            # A newly invited colleague never receives earlier private rounds.
+            history = []
+            for prior in previous:
+                if emp not in prior["jobs"]:
+                    continue
+                history.append("主持人：" + prior["text"])
+                for speaker, jid in prior["jobs"].items():
+                    if jobs.get(jid, {}).get("state") == "done":
+                        history.append(self.people.get(speaker, {}).get("name", "原参会人") + "：" + jobs[jid]["progress"])
+            for opinion in state["consultations"]:
+                if opinion["actor"] == emp and opinion["response"]:
+                    history.append("本人此前的回复：" + opinion["response"])
             r = self.api("/owner/v1/meetings/turn", {
                 "speaker": emp, "source": self.source, "topic": text, "discussion": "\n".join(history),
                 "summarize": emp == self.director,
-                "prior_jobs": list(turn["jobs"].values()),
+                "prior_jobs": list(turn["jobs"].values()), "materials": ids,
             })
+            if not turn["jobs"]:
+                if not self.rounds:
+                    self.requirement = text
+                self.rounds.append(turn)
             turn["jobs"][emp] = r["job_id"]
-        self.save_session_state()
-
-    def has_full_round(self, jobs):
-        return any(turn["jobs"].keys() == set(self.leaders())
-                   and all(jobs[jid]["state"] == "done" for jid in turn["jobs"].values())
-                   for turn in self.rounds)
+            self.save_session_state()
 
     def release(self, b):
         if self.phase != "meeting" or not self.rounds:
             raise ValueError("请先召开启动会")
         if not self.leaders_ready() or not self.snapshot()["can_release"]:
-            raise ValueError("请等全体发言和项目负责人总结完成。发言失败时请重新发送。")
+            raise ValueError("请等待本轮受邀人员发言和项目负责人总结完成。发言失败时请重新发送。")
         self.check_dsh_gateway()
         goal, requirements = b["goal"].strip(), b["requirement"].strip()
         outputs = [s.strip() for s in b["outputs"].replace("，", ",").split(",") if s.strip()]
@@ -552,6 +586,8 @@ class Lab(CompanyLifecycle):
         self.save_session_state()
 
     def command(self, path, body):
+        if path == "/material-preview":
+            return self.api(self.material_path(body["id"]) + "/preview", method="GET")
         if path == "/assistance":
             if body:
                 if self.phase != "running" or set(body) != {"id", "step", "completed"}:
@@ -592,8 +628,8 @@ class Lab(CompanyLifecycle):
             self.recruit()
         elif path == "/archive":
             self.archive()
-        elif path == "/speak":
-            self.speak(body)
+        elif path in ("/speak", "/consult"):
+            self.speak(body, consult=path == "/consult")
         elif path == "/open":
             if self.phase != "idle":
                 raise ValueError("请先关闭当前公司")
@@ -698,8 +734,41 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get("Origin") != "http://" + self.server.address):
             return self.reply(403, {})
         try:
-            with LOCK:
-                data = lab.command(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            length = int(self.headers["Content-Length"])
+            if length < 0 or length > (materials.MAX_ORIGINAL if self.path == "/material" else 2 * 1024 * 1024):
+                return self.reply(413, {"error": "文件或请求过大，单个附件最大 64 MiB"})
+            if self.path == "/material":
+                with LOCK:
+                    if lab.phase not in ("company", "meeting"):
+                        raise ValueError("请先打开公司")
+                    scope = (lab.company_dir, lab.source)
+                    root = lab.projects_root()
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError("文件上传不完整")
+                prepared = materials.prepare(unquote(self.headers["X-Material-Name"]), raw, root,
+                                             unquote(self.headers.get("X-Sample-Times", "")))
+                with LOCK:
+                    if scope != (lab.company_dir, lab.source):
+                        raise ValueError("公司或项目已切换，请重新上传")
+                    data = lab.upload(prepared)
+            elif self.path == "/material-file":
+                key = json.loads(self.rfile.read(length))["id"]
+                with LOCK:
+                    raw = lab.download(key)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", "attachment")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            else:
+                body = json.loads(self.rfile.read(length))
+                with LOCK:
+                    data = lab.command(self.path, body)
         except Exception as e:
             return self.reply(400, {"error": str(e)[:450]})
         self.reply(200, data)

@@ -41,7 +41,9 @@ version = "0.1.0"
 dependencies = [
  "ai-company-domain",
  "async-trait",
+ "base64",
  "chrono",
+ "image",
  "serde",
  "serde_json",
  "thiserror",
@@ -104,6 +106,7 @@ dependencies = [
  "ai-company-harness",
  "ai-company-persistence",
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "dotenvy",

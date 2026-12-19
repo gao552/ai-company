@@ -14,12 +14,17 @@ use uuid::Uuid;
 #[async_trait]
 impl ProfileStore for Database {
     async fn work_profile(&self, actor: EmploymentId) -> Result<Value> {
-        sqlx::query_scalar("SELECT profile FROM employee_work_profiles WHERE employment_id=$1")
-            .bind(actor.into_uuid())
-            .fetch_optional(self.pool())
-            .await
-            .map_err(db_error)?
-            .ok_or(Error::Forbidden)
+        sqlx::query_scalar(
+            "SELECT profile || CASE WHEN h.handbook IS NULL THEN '{}'::jsonb
+                ELSE jsonb_build_object('training',h.handbook) END
+            FROM employee_work_profiles p LEFT JOIN current_handbooks h USING(employment_id)
+            WHERE p.employment_id=$1",
+        )
+        .bind(actor.into_uuid())
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_error)?
+        .ok_or(Error::Forbidden)
     }
 
     async fn update_work_profile(
