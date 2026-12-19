@@ -228,6 +228,7 @@ class Lab:
             RUST_LOG="warn,company_lab=debug",
             NO_COLOR="1",
             AI_COMPANY_PROJECTS_ROOT=str(self.projects_root()),
+            AI_COMPANY_REPO_ROOT=str(project_dir / "repo"),
             AI_COMPANY_ARTIFACTS_ROOT=str(project_dir / "artifacts"),
             RUNTIME_HARNESS=self.harness,
             RUNTIME_DSH_WORKSPACE_ROOT=str(project_dir / "worktrees"),

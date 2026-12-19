@@ -14,6 +14,7 @@
 use crate::{
     acp::{AcpLaunchSpec, AcpPool},
     artifact_store::{ArtifactStore, CaptureOptions},
+    git_repo::{CommitWorktreeOptions, ProjectGitRepo, ReconstructionAuth, WorktreeCreateOptions},
     godot,
     process_guard::ProcessTreeGuard,
     runtime::{
@@ -417,6 +418,46 @@ impl DshHarness {
         } else {
             ArtifactStore::for_workspace_root(&self.config.workspace_root)
         }
+    }
+
+    pub fn git_repo(&self, session: Option<&RuntimeSession>) -> Option<ProjectGitRepo> {
+        let artifacts = self
+            .config
+            .artifacts_root
+            .clone()
+            .or_else(|| self.artifact_store().ok().map(|s| s.root().to_path_buf()));
+        if let Some(root) = session.and_then(|s| s.git_repo_root.as_deref()) {
+            let p = PathBuf::from(root);
+            if p.join(".git").exists() {
+                if let Ok(repo) = ProjectGitRepo::new(
+                    p,
+                    self.config.workspace_root.clone(),
+                    self.config.temp_root.clone(),
+                    artifacts.clone(),
+                ) {
+                    return Some(repo);
+                }
+            }
+        }
+        if let Ok(explicit) = env::var("AI_COMPANY_REPO_ROOT") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.join(".git").exists() {
+                    if let Ok(repo) = ProjectGitRepo::new(
+                        p,
+                        self.config.workspace_root.clone(),
+                        self.config.temp_root.clone(),
+                        artifacts.clone(),
+                    ) {
+                        if repo.head_commit().ok().flatten().is_some() {
+                            return Some(repo);
+                        }
+                    }
+                }
+            }
+        }
+        ProjectGitRepo::discover_initialized_for_worktrees(&self.config.workspace_root)
     }
 
     /// Lazily discover and cache verified local tools (e.g. Godot) for employee
@@ -834,6 +875,43 @@ impl DshHarness {
         req: RuntimeRequest<'_>,
         on_event: EventCallback<'_>,
     ) -> Result<RuntimeOutcome> {
+        // If an initialized Git project repository with a baseline skeleton is
+        // present and this job does not yet have a worktree, allocate an
+        // isolated per-job branch & `git worktree` instead of a bare directory.
+        if req.workspace_dir.is_none() && session.workspace_dir.is_none() {
+            if let Some(repo) = self.git_repo(Some(session)) {
+                if repo.require_baseline_skeleton(None).is_ok() {
+                    let short_id: String = req
+                        .job_id
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(12)
+                        .collect();
+                    let slot = if short_id.is_empty() {
+                        "job_wt".to_owned()
+                    } else {
+                        format!("wt_{short_id}")
+                    };
+                    let branch = format!("task/{slot}");
+                    let rec = match repo.get_worktree(&slot)? {
+                        Some(existing) if existing.worktree_dir.is_dir() => existing,
+                        _ => repo.create_worktree(&WorktreeCreateOptions {
+                            slot_id: slot.clone(),
+                            branch,
+                            owner_id: slot.clone(),
+                            base_ref: None,
+                            allowed_prefixes: Vec::new(),
+                            allow_protected_paths: false,
+                        })?,
+                    };
+                    session.git_repo_root = Some(repo.repo_dir().to_string_lossy().into_owned());
+                    session.git_slot_id = Some(rec.slot_id);
+                    session.git_branch = Some(rec.branch);
+                    session.workspace_dir = Some(rec.worktree_dir.to_string_lossy().into_owned());
+                }
+            }
+        }
+
         let (base_dir, ws_dir, tmp_dir, dsh_home_dir) = self.prepare_exec_dirs(session, &req)?;
         let toolchain = self.resolve_toolchain().await?;
         session.backend = "dsh".into();
@@ -933,6 +1011,35 @@ impl DshHarness {
                         mounted_inputs.push(format!(
                             "_inputs/{safe_slot}/ (manifest {}, {} files, {} bytes)",
                             manifest.manifest_id, manifest.file_count, manifest.total_bytes
+                        ));
+                    }
+                    InputMount::GitRef {
+                        input_name,
+                        git_ref,
+                    } => {
+                        let repo = self.git_repo(Some(session)).ok_or_else(|| {
+                            anyhow!(
+                                "物化上游 git_ref 输入 {input_name}（{}）失败：未配置已初始化的项目 Git 主仓库",
+                                git_ref.commit
+                            )
+                        })?;
+                        let safe_slot = sanitize_shared_name(input_name, idx);
+                        let slot_dir = inputs_dir.join(&safe_slot);
+                        let rec = repo
+                            .reconstruct_commit(
+                                &git_ref.commit,
+                                &slot_dir,
+                                &ReconstructionAuth::PublishedOnly,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "物化上游已发布 git_ref 输入 {input_name}（{}）失败",
+                                    git_ref.commit
+                                )
+                            })?;
+                        mounted_inputs.push(format!(
+                            "_inputs/{safe_slot}/ (git_ref {}, {} files)",
+                            rec.commit, rec.file_count
                         ));
                     }
                 }
@@ -1184,6 +1291,27 @@ impl DshHarness {
         session.artifact_store_root = Some(store.root().to_string_lossy().into_owned());
         session.latest_manifest_id = Some(manifest.manifest_id.clone());
         session.latest_manifest = Some(manifest.to_ref());
+        // If this job runs in a managed Git worktree, checkpoint its changes
+        // onto the job's private draft branch (enforcing `.godot/` hygiene &
+        // `project.godot` skeleton ownership).
+        if let Some(slot_id) = session.git_slot_id.as_deref() {
+            if let Some(repo) = self.git_repo(Some(session)) {
+                let commit_res = repo
+                    .commit_worktree(
+                        slot_id,
+                        &CommitWorktreeOptions {
+                            message: format!("chore(job): checkpoint {}", req.job_id),
+                            author_name: None,
+                            author_email: None,
+                            allow_empty: false,
+                            enforce_ownership: true,
+                            enforce_godot_hygiene: true,
+                        },
+                    )
+                    .context("提交工作副本分支检查点失败")?;
+                session.latest_git_ref = Some(commit_res.git_ref);
+            }
+        }
         // Retain small UTF-8 text files inline for backward compatibility with
         // inline text/SVG workflows; authoritative complete delivery uses the manifest.
         session.files = collect_workspace_files(&ws_dir)?;

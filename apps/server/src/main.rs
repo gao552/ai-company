@@ -205,6 +205,449 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("repo") {
+        let pstore = ai_company_harness::project_store::ProjectStore::from_env()?;
+        let load_repo = |project_id: &str| -> Result<ai_company_harness::git_repo::ProjectGitRepo> {
+            let (layout, _) = pstore.load_metadata(project_id)?;
+            ai_company_harness::git_repo::ProjectGitRepo::from_layout(&layout)
+        };
+        match args.get(1).map(String::as_str) {
+            Some("init-godot") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let mut spec = ai_company_harness::git_repo::GodotSkeletonSpec::default();
+                let mut i = 3;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--name" => {
+                            spec.project_name = args
+                                .get(i + 1)
+                                .context("--name requires a value")?
+                                .clone();
+                            i += 2;
+                        }
+                        "--engine-lock" => {
+                            spec.godot_version_lock = args
+                                .get(i + 1)
+                                .context("--engine-lock requires a value")?
+                                .clone();
+                            i += 2;
+                        }
+                        "--owner" => {
+                            spec.skeleton_owner = args
+                                .get(i + 1)
+                                .context("--owner requires a value")?
+                                .clone();
+                            i += 2;
+                        }
+                        "--lfs-required" => {
+                            spec.large_asset_policy.mode =
+                                ai_company_harness::git_repo::LargeAssetMode::GitLfsRequired;
+                            i += 1;
+                        }
+                        "--artifact-pointers" => {
+                            spec.large_asset_policy.mode =
+                                ai_company_harness::git_repo::LargeAssetMode::ArtifactPointers;
+                            i += 1;
+                        }
+                        "--direct" => {
+                            spec.large_asset_policy.mode =
+                                ai_company_harness::git_repo::LargeAssetMode::Direct;
+                            i += 1;
+                        }
+                        other => anyhow::bail!("unknown repo init-godot option: {other}"),
+                    }
+                }
+                let (layout, _, _) = pstore.init_or_open(
+                    &id,
+                    Some(&spec.project_name),
+                    Some(&spec.godot_version_lock),
+                )?;
+                let repo = ai_company_harness::git_repo::ProjectGitRepo::from_layout(&layout)?;
+                let baseline = repo.init_godot_skeleton(&spec)?;
+                println!("{}", serde_json::to_string_pretty(&baseline)?);
+            }
+            Some("status") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let status = load_repo(&id)?.status()?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
+            Some("worktree-create") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let slot_id = args
+                    .get(3)
+                    .context("usage: repo worktree-create <project_id> <slot_id> <branch> --owner <id>")?
+                    .clone();
+                let branch = args
+                    .get(4)
+                    .context("usage: repo worktree-create <project_id> <slot_id> <branch> --owner <id>")?
+                    .clone();
+                let mut owner_id = slot_id.clone();
+                let mut base_ref: Option<String> = None;
+                let mut allowed_prefixes: Vec<String> = Vec::new();
+                let mut allow_protected_paths = false;
+                let mut i = 5;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--owner" => {
+                            owner_id = args
+                                .get(i + 1)
+                                .context("--owner requires a value")?
+                                .clone();
+                            i += 2;
+                        }
+                        "--base" => {
+                            base_ref = Some(
+                                args.get(i + 1)
+                                    .context("--base requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--allow-path" => {
+                            allowed_prefixes.push(
+                                args.get(i + 1)
+                                    .context("--allow-path requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--allow-protected" => {
+                            allow_protected_paths = true;
+                            i += 1;
+                        }
+                        other => anyhow::bail!("unknown repo worktree-create option: {other}"),
+                    }
+                }
+                let rec = load_repo(&id)?.create_worktree(
+                    &ai_company_harness::git_repo::WorktreeCreateOptions {
+                        slot_id,
+                        branch,
+                        owner_id,
+                        base_ref,
+                        allowed_prefixes,
+                        allow_protected_paths,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            }
+            Some("commit") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let slot_id = args
+                    .get(3)
+                    .context("usage: repo commit <project_id> <slot_id> --message <msg> [--sync-godot]")?
+                    .clone();
+                let mut opts = ai_company_harness::git_repo::CommitWorktreeOptions::default();
+                let mut sync_godot = false;
+                let mut i = 4;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--message" | "-m" => {
+                            opts.message = args
+                                .get(i + 1)
+                                .context("--message requires a value")?
+                                .clone();
+                            i += 2;
+                        }
+                        "--sync-godot" => {
+                            sync_godot = true;
+                            i += 1;
+                        }
+                        "--allow-empty" => {
+                            opts.allow_empty = true;
+                            i += 1;
+                        }
+                        other => anyhow::bail!("unknown repo commit option: {other}"),
+                    }
+                }
+                let repo = load_repo(&id)?;
+                let mut sync_report = None;
+                if sync_godot {
+                    let rec = repo
+                        .get_worktree(&slot_id)?
+                        .context("worktree slot not found")?;
+                    let meta_lock =
+                        ai_company_harness::godot::parse_project_godot_meta(&rec.worktree_dir)
+                            .ok()
+                            .and_then(|m| m.version_lock);
+                    let godot = ai_company_harness::godot::discover_godot(
+                        None,
+                        &[],
+                        meta_lock.as_deref(),
+                    )
+                    .await?;
+                    let rep = ai_company_harness::godot::sync_godot_imports(
+                        &godot,
+                        &rec.worktree_dir,
+                        &ai_company_harness::godot::GodotExecutionMode::Direct,
+                        std::time::Duration::from_secs(60),
+                    )
+                    .await?;
+                    anyhow::ensure!(
+                        rep.passed,
+                        "Godot 无头导入同步或 UID 校验失败：{}",
+                        rep.audit.errors.join("；")
+                    );
+                    sync_report = Some(rep);
+                }
+                let committed = repo.commit_worktree(&slot_id, &opts)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "commit": committed,
+                        "godot_sync": sync_report,
+                    }))?
+                );
+            }
+            Some("merge-check") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let branch = args
+                    .get(3)
+                    .context("usage: repo merge-check <project_id> <branch> [--target main]")?;
+                let mut target: Option<String> = None;
+                let mut i = 4;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--target" => {
+                            target = Some(
+                                args.get(i + 1)
+                                    .context("--target requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        other => anyhow::bail!("unknown repo merge-check option: {other}"),
+                    }
+                }
+                let report = load_repo(&id)?.check_merge_conflicts(branch, target.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Some("merge") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let branch = args
+                    .get(3)
+                    .context("usage: repo merge <project_id> <branch> [--target main] [--strategy abort|keep|ours|theirs]")?;
+                let mut opts = ai_company_harness::git_repo::MergeOptions::into_main(branch);
+                let mut i = 4;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--target" => {
+                            opts.target_branch = Some(
+                                args.get(i + 1)
+                                    .context("--target requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--strategy" => {
+                            let s = args
+                                .get(i + 1)
+                                .context("--strategy requires abort|keep|ours|theirs")?;
+                            opts.strategy = match s.as_str() {
+                                "abort" => {
+                                    ai_company_harness::git_repo::ConflictStrategy::AbortAndReport
+                                }
+                                "keep" => {
+                                    ai_company_harness::git_repo::ConflictStrategy::KeepForResolution
+                                }
+                                "ours" => ai_company_harness::git_repo::ConflictStrategy::Ours,
+                                "theirs" => ai_company_harness::git_repo::ConflictStrategy::Theirs,
+                                _ => anyhow::bail!("invalid strategy: {s}"),
+                            };
+                            i += 2;
+                        }
+                        "--publish-as" => {
+                            opts.publish_as = Some(
+                                args.get(i + 1)
+                                    .context("--publish-as requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--published-by" => {
+                            opts.published_by = Some(
+                                args.get(i + 1)
+                                    .context("--published-by requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        other => anyhow::bail!("unknown repo merge option: {other}"),
+                    }
+                }
+                let report = load_repo(&id)?.merge_branch(&opts)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Some("rollback") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let commit = args
+                    .get(3)
+                    .context("usage: repo rollback <project_id> <commit> [--branch main] [--mode revert|reset]")?;
+                let mut branch: Option<String> = None;
+                let mut mode = ai_company_harness::git_repo::RollbackMode::RevertCommit;
+                let mut i = 4;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--branch" => {
+                            branch = Some(
+                                args.get(i + 1)
+                                    .context("--branch requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--mode" => {
+                            let m = args.get(i + 1).context("--mode requires revert|reset")?;
+                            mode = match m.as_str() {
+                                "revert" => ai_company_harness::git_repo::RollbackMode::RevertCommit,
+                                "reset" => ai_company_harness::git_repo::RollbackMode::ResetToCommit,
+                                _ => anyhow::bail!("invalid rollback mode: {m}"),
+                            };
+                            i += 2;
+                        }
+                        other => anyhow::bail!("unknown repo rollback option: {other}"),
+                    }
+                }
+                let report = load_repo(&id)?.rollback_branch(branch.as_deref(), commit, mode)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Some("publish") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let commit = args
+                    .get(3)
+                    .context("usage: repo publish <project_id> <commit> --name <ref_name>")?;
+                let mut name: Option<String> = None;
+                let mut branch: Option<String> = None;
+                let mut by = "owner".to_owned();
+                let mut note: Option<String> = None;
+                let mut i = 4;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--name" => {
+                            name = Some(
+                                args.get(i + 1)
+                                    .context("--name requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--branch" => {
+                            branch = Some(
+                                args.get(i + 1)
+                                    .context("--branch requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--by" => {
+                            by = args.get(i + 1).context("--by requires a value")?.clone();
+                            i += 2;
+                        }
+                        "--note" => {
+                            note = Some(
+                                args.get(i + 1)
+                                    .context("--note requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        other => anyhow::bail!("unknown repo publish option: {other}"),
+                    }
+                }
+                let ref_name = name.context("--name is required")?;
+                let rec = load_repo(&id)?.publish_commit(&ref_name, commit, branch, &by, note)?;
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            }
+            Some("reconstruct") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let commit = args
+                    .get(3)
+                    .context("usage: repo reconstruct <project_id> <commit_or_ref> <dest_dir> [--caller <id>] [--verify-godot]")?;
+                let dest = args
+                    .get(4)
+                    .map(std::path::PathBuf::from)
+                    .context("usage: repo reconstruct <project_id> <commit_or_ref> <dest_dir>")?;
+                let mut caller: Option<String> = None;
+                let mut verify_godot = false;
+                let mut i = 5;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--caller" => {
+                            caller = Some(
+                                args.get(i + 1)
+                                    .context("--caller requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--verify-godot" => {
+                            verify_godot = true;
+                            i += 1;
+                        }
+                        other => anyhow::bail!("unknown repo reconstruct option: {other}"),
+                    }
+                }
+                let auth = match caller {
+                    Some(caller_id) => {
+                        ai_company_harness::git_repo::ReconstructionAuth::OwnerOrPublished {
+                            caller_id,
+                        }
+                    }
+                    None => ai_company_harness::git_repo::ReconstructionAuth::PublishedOnly,
+                };
+                let rec = load_repo(&id)?.reconstruct_commit(commit, &dest, &auth)?;
+                let mut verify_report = None;
+                if verify_godot {
+                    let meta_lock = ai_company_harness::godot::parse_project_godot_meta(&dest)
+                        .ok()
+                        .and_then(|m| m.version_lock);
+                    let godot = ai_company_harness::godot::discover_godot(
+                        None,
+                        &[],
+                        meta_lock.as_deref(),
+                    )
+                    .await?;
+                    let rep = ai_company_harness::godot::verify_godot_project(
+                        &godot,
+                        &dest,
+                        &ai_company_harness::godot::GodotExecutionMode::Direct,
+                        &ai_company_harness::godot::GodotVerifyOptions::default(),
+                    )
+                    .await?;
+                    anyhow::ensure!(rep.passed, "{}", rep.summary);
+                    verify_report = Some(rep);
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "reconstruct": rec,
+                        "godot_verify": verify_report,
+                    }))?
+                );
+            }
+            _ => anyhow::bail!(
+                "usage: repo <init-godot | status | worktree-create | commit | merge-check | merge | rollback | publish | reconstruct> ..."
+            ),
+        }
+        return Ok(());
+    }
     if args == ["probe-tools"] {
         let all_godot = ai_company_harness::godot::discover_all_godot(None, &[]).await;
         let selected = ai_company_harness::godot::discover_godot(None, &[], None).await;
@@ -274,6 +717,10 @@ async fn main() -> Result<()> {
                 }
                 "--no-check-scripts" => {
                     options.check_all_gd_scripts = false;
+                    i += 1;
+                }
+                "--no-uid-audit" => {
+                    options.check_uid_integrity = false;
                     i += 1;
                 }
                 other => anyhow::bail!("unknown verify-godot option: {other}"),

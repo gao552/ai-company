@@ -5,6 +5,7 @@
 //! interface without leaking vendor details into `apps/server`.
 use crate::{
     artifact_store::{ArtifactRef, ManifestRef},
+    git_repo::GitRef,
     Files,
 };
 use anyhow::Result;
@@ -42,6 +43,10 @@ pub enum InputMount {
     Manifest {
         input_name: String,
         manifest: ManifestRef,
+    },
+    GitRef {
+        input_name: String,
+        git_ref: GitRef,
     },
 }
 
@@ -81,6 +86,14 @@ pub struct RuntimeSession {
     pub latest_manifest: Option<ManifestRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_store_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_repo_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_git_ref: Option<GitRef>,
 }
 
 impl RuntimeSession {
@@ -107,6 +120,18 @@ impl RuntimeSession {
             }
             if let Some(root) = val["artifact_store_root"].as_str() {
                 s.artifact_store_root = Some(root.to_owned());
+            }
+            if let Some(root) = val["git_repo_root"].as_str() {
+                s.git_repo_root = Some(root.to_owned());
+            }
+            if let Some(slot) = val["git_slot_id"].as_str() {
+                s.git_slot_id = Some(slot.to_owned());
+            }
+            if let Some(branch) = val["git_branch"].as_str() {
+                s.git_branch = Some(branch.to_owned());
+            }
+            if let Ok(gref) = serde_json::from_value(val["latest_git_ref"].clone()) {
+                s.latest_git_ref = Some(gref);
             }
         }
         s

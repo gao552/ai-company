@@ -6,6 +6,7 @@ use ai_company_domain::AgentId;
 use ai_company_harness::{
     artifact_store::{ArtifactRef, ArtifactStore, CaptureOptions, ManifestRef},
     dsh::{self, DshHarness},
+    git_repo::{GitRef, ProjectGitRepo, ReconstructionAuth},
     runtime::{
         prompt_digest, AgentRuntime, CapabilityTier, InputMount, RuntimeEvent, RuntimeImage,
         RuntimeRequest, RuntimeRouter, RuntimeSession, SharedFile,
@@ -491,6 +492,7 @@ impl Settings {
         let mut images = Vec::new();
 
         let artifact_store = resolve_artifact_store(None);
+        let git_repo = resolve_git_repo(None);
         if let Some(outputs) = assignment["outputs"].as_object() {
             for (idx, (key, value)) in outputs.iter().enumerate() {
                 let safe_name = sanitize_snapshot_name(key, idx);
@@ -559,6 +561,39 @@ impl Settings {
                                     preview_files.push(format!("submitted/{safe_name}"));
                                 }
                             }
+                        }
+                    }
+                    continue;
+                }
+                if matches_kind(value, "git_ref") {
+                    let meta_name = format!("{safe_name}.git_ref.json");
+                    std::fs::write(
+                        submitted_dir.join(&meta_name),
+                        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+                    )
+                    .context("write review git_ref summary")?;
+                    written_files.push(format!("submitted/{meta_name}"));
+                    if let (Some(repo), Ok(gref)) = (
+                        git_repo.as_ref(),
+                        serde_json::from_value::<GitRef>(value.clone()),
+                    ) {
+                        if let Ok(diff_stat) = repo.commit_diff_summary(&gref.commit) {
+                            let stat_name = format!("{safe_name}.diff_stat.txt");
+                            let _ = std::fs::write(submitted_dir.join(&stat_name), diff_stat);
+                            written_files.push(format!("submitted/{stat_name}"));
+                        }
+                        let mat_dir = submitted_dir.join(&safe_name);
+                        if let Ok(rec) = repo.reconstruct_commit(
+                            &gref.commit,
+                            &mat_dir,
+                            &ReconstructionAuth::AuthorizedReviewer {
+                                expected_commit: gref.commit.clone(),
+                            },
+                        ) {
+                            written_files.push(format!(
+                                "submitted/{safe_name}/ (git_ref {}, {} files)",
+                                rec.commit, rec.file_count
+                            ));
                         }
                     }
                     continue;
@@ -733,12 +768,15 @@ impl Settings {
         db.check_execution(job).await?;
 
         let artifact_store = resolve_artifact_store(Some(&session));
+        let git_repo = resolve_git_repo(Some(&session));
         let ws_path = session.workspace_dir.as_deref().map(PathBuf::from);
         let delivery_ctx = DeliveryContext {
             files: &session.files,
             workspace_dir: ws_path.as_deref(),
             artifact_store: artifact_store.as_ref(),
             latest_manifest: session.latest_manifest.as_ref(),
+            git_repo: git_repo.as_ref(),
+            latest_git_ref: session.latest_git_ref.as_ref(),
         };
         let mut step = if !output.completed || output.text.trim().is_empty() {
             Step {
@@ -850,6 +888,8 @@ struct DeliveryContext<'a> {
     workspace_dir: Option<&'a std::path::Path>,
     artifact_store: Option<&'a ArtifactStore>,
     latest_manifest: Option<&'a ManifestRef>,
+    git_repo: Option<&'a ProjectGitRepo>,
+    latest_git_ref: Option<&'a GitRef>,
 }
 
 impl<'a> DeliveryContext<'a> {
@@ -859,8 +899,62 @@ impl<'a> DeliveryContext<'a> {
             workspace_dir: None,
             artifact_store: None,
             latest_manifest: None,
+            git_repo: None,
+            latest_git_ref: None,
         }
     }
+}
+
+fn resolve_git_repo(session: Option<&RuntimeSession>) -> Option<ProjectGitRepo> {
+    let worktrees = env::var("RUNTIME_DSH_WORKSPACE_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()));
+    let artifacts = env::var("AI_COMPANY_ARTIFACTS_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()));
+    let temp = env::var("RUNTIME_DSH_TEMP_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()));
+
+    if let Some(root) = session.and_then(|s| s.git_repo_root.as_deref()) {
+        let repo_dir = PathBuf::from(root);
+        if repo_dir.join(".git").exists() {
+            let wt = worktrees.clone().unwrap_or_else(|| {
+                repo_dir
+                    .parent()
+                    .map(|p| p.join("worktrees"))
+                    .unwrap_or_else(|| repo_dir.join("worktrees"))
+            });
+            if let Ok(repo) = ProjectGitRepo::new(repo_dir, wt, temp.clone(), artifacts.clone()) {
+                return Some(repo);
+            }
+        }
+    }
+    if let Ok(explicit) = env::var("AI_COMPANY_REPO_ROOT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let repo_dir = PathBuf::from(trimmed);
+            if repo_dir.join(".git").exists() {
+                let wt = worktrees.clone().unwrap_or_else(|| {
+                    repo_dir
+                        .parent()
+                        .map(|p| p.join("worktrees"))
+                        .unwrap_or_else(|| repo_dir.join("worktrees"))
+                });
+                if let Ok(repo) = ProjectGitRepo::new(repo_dir, wt, temp, artifacts) {
+                    if repo.head_commit().ok().flatten().is_some() {
+                        return Some(repo);
+                    }
+                }
+            }
+        }
+    }
+    worktrees
+        .as_deref()
+        .and_then(ProjectGitRepo::discover_initialized_for_worktrees)
 }
 
 fn resolve_artifact_store(session: Option<&RuntimeSession>) -> Option<ArtifactStore> {
@@ -911,6 +1005,13 @@ fn collect_input_mounts(job: &Job) -> Vec<InputMount> {
                     manifest,
                 });
             }
+        } else if matches_kind(value, "git_ref") {
+            if let Ok(git_ref) = serde_json::from_value::<GitRef>(value.clone()) {
+                mounts.push(InputMount::GitRef {
+                    input_name: input_name.clone(),
+                    git_ref,
+                });
+            }
         }
     }
     mounts
@@ -929,7 +1030,20 @@ fn rework_manifest_id(job: &Job) -> Option<String> {
     None
 }
 
-fn verify_reference_with_store(value: &Value, store: Option<&ArtifactStore>) -> bool {
+fn verify_reference_with_store(
+    value: &Value,
+    store: Option<&ArtifactStore>,
+    git_repo: Option<&ProjectGitRepo>,
+) -> bool {
+    if matches_kind(value, "git_ref") {
+        let Some(repo) = git_repo else {
+            return true;
+        };
+        return value
+            .get("commit")
+            .and_then(Value::as_str)
+            .is_some_and(|c| repo.commit_exists(c));
+    }
     let Some(store) = store else {
         return true;
     };
@@ -996,7 +1110,11 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
                 match candidate {
                     Some(v)
                         if matches_kind(&v, "manifest")
-                            && verify_reference_with_store(&v, ctx.artifact_store) =>
+                            && verify_reference_with_store(
+                                &v,
+                                ctx.artifact_store,
+                                ctx.git_repo,
+                            ) =>
                     {
                         (v, true, "")
                     }
@@ -1008,14 +1126,29 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
                 }
             }
             Some("git_ref") => {
-                if matches_kind(supplied, "git_ref") {
-                    (supplied.clone(), true, "")
+                let candidate = if matches_kind(supplied, "git_ref") {
+                    Some(supplied.clone())
+                } else if let Some(gref) = ctx.latest_git_ref {
+                    serde_json::to_value(gref).ok()
                 } else {
-                    (
+                    None
+                };
+                match candidate {
+                    Some(v)
+                        if matches_kind(&v, "git_ref")
+                            && verify_reference_with_store(
+                                &v,
+                                ctx.artifact_store,
+                                ctx.git_repo,
+                            ) =>
+                    {
+                        (v, true, "")
+                    }
+                    _ => (
                         Value::Null,
                         false,
-                        r#"该交付项契约类型为 git_ref，请在 outputs 中提交 {"ref_type":"git_ref","commit":"<提交哈希>","branch":"<分支名>"}。"#,
-                    )
+                        r#"该交付项契约类型为 git_ref，请提交在项目 Git 仓库中真实存在的 {"ref_type":"git_ref","commit":"<提交哈希>","branch":"<分支名>"}。"#,
+                    ),
                 }
             }
             Some("artifact") => {
@@ -1038,7 +1171,11 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
                 match candidate {
                     Some(v)
                         if matches_kind(&v, "artifact")
-                            && verify_reference_with_store(&v, ctx.artifact_store) =>
+                            && verify_reference_with_store(
+                                &v,
+                                ctx.artifact_store,
+                                ctx.git_repo,
+                            ) =>
                     {
                         (v, true, "")
                     }
@@ -1056,11 +1193,12 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
                         || matches_kind(supplied, "manifest")
                         || matches_kind(supplied, "git_ref"))
                 {
-                    let ok = verify_reference_with_store(supplied, ctx.artifact_store);
+                    let ok =
+                        verify_reference_with_store(supplied, ctx.artifact_store, ctx.git_repo);
                     (
                         supplied.clone(),
                         ok,
-                        "所引用的制品或目录清单在本地制品库中不存在或校验不通过。",
+                        "所引用的制品、目录清单或 Git 提交在本地存储中不存在或校验不通过。",
                     )
                 } else {
                     // An explicit file reference may use a field alias (e.g. result_svg).
@@ -1254,12 +1392,15 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
                 step.outcome = Outcome::Done;
                 step.progress = result.to_string();
                 let store = resolve_artifact_store(None);
+                let git_repo = resolve_git_repo(None);
                 let empty = ai_company_harness::Files::new();
                 let ctx = DeliveryContext {
                     files: &empty,
                     workspace_dir: None,
                     artifact_store: store.as_ref(),
                     latest_manifest: None,
+                    git_repo: git_repo.as_ref(),
+                    latest_git_ref: None,
                 };
                 finish_delivery(job, &mut step, &ctx);
                 return step;
@@ -1555,6 +1696,8 @@ mod context_tests {
             workspace_dir: Some(&ws),
             artifact_store: Some(&store),
             latest_manifest: Some(&mf_ref),
+            git_repo: None,
+            latest_git_ref: None,
         };
 
         let employee = EmploymentId::generate();
@@ -1657,6 +1800,112 @@ mod context_tests {
         finish_delivery(&job, &mut forged, &ctx);
         assert_eq!(forged.outcome, Outcome::Continue);
         assert!(forged.progress.contains("manifest"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_delivery_verifies_real_git_ref_and_collects_git_input_mounts() {
+        use ai_company_harness::git_repo::{GodotSkeletonSpec, LargeAssetMode, LargeAssetPolicy};
+
+        let root = env::temp_dir().join(format!(
+            "ai-company-finish-git-{}",
+            EmploymentId::generate().into_uuid().simple()
+        ));
+        let repo = ProjectGitRepo::new(
+            root.join("repo"),
+            root.join("worktrees"),
+            Some(root.join("cache_tmp")),
+            Some(root.join("artifacts")),
+        )
+        .unwrap();
+        let skeleton = GodotSkeletonSpec {
+            large_asset_policy: LargeAssetPolicy {
+                mode: LargeAssetMode::Direct,
+                ..LargeAssetPolicy::default()
+            },
+            ..GodotSkeletonSpec::default()
+        };
+        let baseline = repo.init_godot_skeleton(&skeleton).unwrap();
+
+        let employee = EmploymentId::generate();
+        let job = Job {
+            id: employee.into_uuid(),
+            employment: employee,
+            name: String::new(),
+            position: String::new(),
+            purpose: "execute".into(),
+            prompt: json!({
+                "work_prompt": "提交分支引用",
+                "delivery_keys": ["module_branch"],
+                "output_kinds": {"module_branch": "git_ref"},
+                "resolved_inputs": {
+                    "base_repo": baseline
+                }
+            })
+            .to_string(),
+            progress: String::new(),
+            steps: 0,
+        };
+
+        // collect_input_mounts picks up upstream git_ref bindings.
+        let mounts = collect_input_mounts(&job);
+        assert_eq!(mounts.len(), 1);
+        assert!(matches!(
+            &mounts[0],
+            InputMount::GitRef { input_name, git_ref }
+                if input_name == "base_repo" && git_ref.commit == baseline.commit
+        ));
+
+        let empty = ai_company_harness::Files::new();
+        let ctx = DeliveryContext {
+            files: &empty,
+            workspace_dir: None,
+            artifact_store: None,
+            latest_manifest: None,
+            git_repo: Some(&repo),
+            latest_git_ref: Some(&baseline),
+        };
+
+        // Hallucinated commit hash MUST fail closed against the real Git repo.
+        let mut forged = Step {
+            outcome: Outcome::Done,
+            progress: json!({
+                "progress": "提交伪造哈希",
+                "outputs": {
+                    "module_branch": {
+                        "ref_type": "git_ref",
+                        "commit": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                        "branch": "feat/fake"
+                    }
+                }
+            })
+            .to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        finish_delivery(&job, &mut forged, &ctx);
+        assert_eq!(forged.outcome, Outcome::Continue);
+        assert!(forged.progress.contains("git_ref"));
+
+        // Auto-resolves from latest_git_ref when valid real commit exists in repo.
+        let mut auto_bound = Step {
+            outcome: Outcome::Done,
+            progress: json!({
+                "progress": "已完成模块分支提交",
+                "outputs": {"module_branch": "current_branch"}
+            })
+            .to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        finish_delivery(&job, &mut auto_bound, &ctx);
+        assert_eq!(auto_bound.outcome, Outcome::Done);
+        let parsed: Value = serde_json::from_str(&auto_bound.progress).unwrap();
+        assert_eq!(
+            parsed["outputs"]["module_branch"]["commit"],
+            baseline.commit
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

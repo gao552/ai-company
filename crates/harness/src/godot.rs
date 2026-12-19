@@ -88,6 +88,7 @@ pub struct GodotVerificationReport {
 #[derive(Clone, Debug)]
 pub struct GodotVerifyOptions {
     pub version_lock: Option<String>,
+    pub check_uid_integrity: bool,
     pub check_all_gd_scripts: bool,
     pub logic_scripts: Vec<String>,
     pub run_main_scene: bool,
@@ -99,6 +100,7 @@ impl Default for GodotVerifyOptions {
     fn default() -> Self {
         Self {
             version_lock: None,
+            check_uid_integrity: true,
             check_all_gd_scripts: true,
             logic_scripts: Vec::new(),
             run_main_scene: true,
@@ -106,6 +108,30 @@ impl Default for GodotVerifyOptions {
             step_timeout: Duration::from_secs(60),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GodotReferenceAuditReport {
+    pub passed: bool,
+    pub uid_count: usize,
+    pub import_sidecar_count: usize,
+    pub uid_sidecar_count: usize,
+    pub duplicate_uids: Vec<String>,
+    pub broken_uid_refs: Vec<String>,
+    pub mismatched_uid_refs: Vec<String>,
+    pub broken_res_refs: Vec<String>,
+    pub missing_import_sidecars: Vec<String>,
+    pub orphan_sidecars: Vec<String>,
+    pub hygiene_errors: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GodotImportSyncReport {
+    pub import_step: GodotStepReport,
+    pub audit: GodotReferenceAuditReport,
+    pub created_or_updated_sidecars: Vec<String>,
+    pub passed: bool,
 }
 
 /// Prefer the `_console.exe` twin on Windows when a GUI `Godot_*.exe` path is
@@ -471,6 +497,8 @@ pub fn extract_fatal_godot_errors(stdout: &str, stderr: &str, log: &str) -> Vec<
         "ERROR: Error parsing",
         "ERROR: Invalid ",
         "ERROR: Unrecognized UID",
+        "UID duplicate",
+        "ERROR: Resource file not found:",
         "ERROR: Scene file",
         "ERROR: Failed to instantiate",
         "ERROR: Parameter \"",
@@ -798,6 +826,26 @@ pub async fn verify_godot_project(
     }
     steps.push(import_res);
 
+    // Step 1b: Static + post-import `.import` / `uid://` / `res://` integrity audit
+    if options.check_uid_integrity {
+        let audit_started = Instant::now();
+        let audit = audit_godot_project_references(&project_dir, None)?;
+        steps.push(GodotStepReport {
+            step: "uid_and_res_audit".into(),
+            args: Vec::new(),
+            exit_code: Some(if audit.passed { 0 } else { 1 }),
+            duration_ms: audit_started.elapsed().as_millis(),
+            passed: audit.passed,
+            fatal_errors: audit.errors.clone(),
+            stdout_tail: format!(
+                "uids={} .import={} .uid={}",
+                audit.uid_count, audit.import_sidecar_count, audit.uid_sidecar_count
+            ),
+            stderr_tail: audit.errors.join("\n"),
+            log_tail: String::new(),
+        });
+    }
+
     // Step 2: Static GDScript syntax/type check for every .gd file
     if options.check_all_gd_scripts {
         for script in collect_gd_scripts(&project_dir)? {
@@ -984,6 +1032,7 @@ pub async fn run_minimal_godot_preflight(
         &mode,
         &GodotVerifyOptions {
             version_lock: Some(feature_ver.clone()),
+            check_uid_integrity: true,
             check_all_gd_scripts: true,
             logic_scripts: vec!["res://test_logic.gd".into()],
             run_main_scene: true,
@@ -1023,6 +1072,7 @@ pub async fn run_minimal_godot_preflight(
         &mode,
         &GodotVerifyOptions {
             version_lock: Some(feature_ver),
+            check_uid_integrity: true,
             check_all_gd_scripts: true,
             logic_scripts: Vec::new(),
             run_main_scene: true,
@@ -1062,6 +1112,457 @@ pub async fn run_minimal_godot_preflight(
         positive_verification: positive,
         negative_syntax_error_detected: true,
         negative_error_sample: sample,
+    })
+}
+
+const IMPORTABLE_ASSET_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "tga", "svg", "wav", "ogg", "mp3", "glb", "gltf", "ttf",
+    "otf",
+];
+
+fn is_importable_asset_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        let lower = e.to_ascii_lowercase();
+        IMPORTABLE_ASSET_EXTS.contains(&lower.as_str())
+    })
+}
+
+fn collect_project_files_respecting_gdignore(project_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![project_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if dir != project_dir && dir.join(".gdignore").is_file() {
+            continue;
+        }
+        let mut entries: Vec<_> = fs::read_dir(&dir)?.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if matches!(
+                    name_str.as_ref(),
+                    ".godot"
+                        | ".git"
+                        | "_shared"
+                        | "_inputs"
+                        | "_tmp"
+                        | "node_modules"
+                        | "__pycache__"
+                        | ".ai-company"
+                ) || name_str.starts_with('.')
+                {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(project_dir) {
+                    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                    out.push((rel_posix, path));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn extract_quoted_attr(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let idx = line.find(&needle)?;
+    let rest = &line[idx + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn extract_all_quoted_scheme(line: &str, scheme: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut rest = line;
+    let needle = format!("\"{scheme}");
+    while let Some(idx) = rest.find(&needle) {
+        let after = &rest[idx + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let candidate = &after[..end];
+        if candidate.starts_with(scheme) && !candidate.chars().any(char::is_whitespace) {
+            results.push(candidate.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    results
+}
+
+fn is_valid_uid_literal(uid: &str) -> bool {
+    let Some(body) = uid.strip_prefix("uid://") else {
+        return false;
+    };
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Audit a Godot 4 project directory for `.import`/`uid://`/`res://` integrity
+/// and Git `.godot/` hygiene.
+///
+/// Detects:
+/// 1. Duplicate `uid://` declarations across `.import`, `.uid`, `.tscn`, `.tres`.
+/// 2. Broken `uid://` references and `uid://` <-> `res://` path mismatches.
+/// 3. Missing `res://` targets referenced from `project.godot`, `.tscn`, `.tres`,
+///    or GDScript `preload(...)` / `load(...)` / `ResourceLoader.load(...)`.
+/// 4. Missing `.import` sidecars for importable binary assets (after import) and
+///    orphan `.import`/`.uid` sidecars whose source file was deleted.
+/// 5. Tracked `.godot/` leaks and missing `.godot/` ignore rule (when
+///    `tracked_files` is supplied).
+pub fn audit_godot_project_references(
+    project_dir: &Path,
+    tracked_files: Option<&[String]>,
+) -> Result<GodotReferenceAuditReport> {
+    let project_dir = win_acl::normalize_dir_path(project_dir)?;
+    let files = collect_project_files_respecting_gdignore(&project_dir)?;
+
+    let mut report = GodotReferenceAuditReport::default();
+    let mut uid_to_targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut existing_res_paths: HashSet<String> = HashSet::new();
+    for (rel, _) in &files {
+        existing_res_paths.insert(format!("res://{rel}"));
+    }
+
+    // Pass 1: Build UID registry & check missing/orphan sidecars.
+    for (rel, abs) in &files {
+        if let Some(source_rel) = rel.strip_suffix(".import") {
+            report.import_sidecar_count += 1;
+            let target_res = format!("res://{source_rel}");
+            if !existing_res_paths.contains(&target_res) {
+                report
+                    .orphan_sidecars
+                    .push(format!("{rel} -> 缺少源文件 {source_rel}"));
+            }
+            if let Ok(content) = fs::read_to_string(abs) {
+                for line in content.lines() {
+                    if let Some(uid) = extract_quoted_attr(line.trim(), "uid") {
+                        if is_valid_uid_literal(&uid) {
+                            uid_to_targets
+                                .entry(uid)
+                                .or_default()
+                                .push(target_res.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if let Some(source_rel) = rel.strip_suffix(".uid") {
+            report.uid_sidecar_count += 1;
+            let target_res = format!("res://{source_rel}");
+            if !existing_res_paths.contains(&target_res) {
+                report
+                    .orphan_sidecars
+                    .push(format!("{rel} -> 缺少源文件 {source_rel}"));
+            }
+            if let Ok(content) = fs::read_to_string(abs) {
+                if let Some(uid) = content
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && l.starts_with("uid://"))
+                {
+                    if is_valid_uid_literal(uid) {
+                        uid_to_targets
+                            .entry(uid.to_owned())
+                            .or_default()
+                            .push(target_res);
+                    }
+                }
+            }
+        } else if rel.ends_with(".tscn") || rel.ends_with(".tres") {
+            if let Ok(content) = fs::read_to_string(abs) {
+                if let Some(header) = content
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| l.starts_with("[gd_scene") || l.starts_with("[gd_resource"))
+                {
+                    if let Some(uid) = extract_quoted_attr(header, "uid") {
+                        if is_valid_uid_literal(&uid) {
+                            uid_to_targets
+                                .entry(uid)
+                                .or_default()
+                                .push(format!("res://{rel}"));
+                        }
+                    }
+                }
+            }
+        } else if is_importable_asset_ext(abs) {
+            let sidecar = format!("res://{rel}.import");
+            if !existing_res_paths.contains(&sidecar) {
+                report
+                    .missing_import_sidecars
+                    .push(format!("res://{rel} 缺少 .import 伴随文件"));
+            }
+        }
+    }
+
+    // Deduplicate identical target registrations (e.g. a scene that declares its own
+    // uid in header and also has no conflict) and flag genuine duplicate UIDs.
+    for (uid, targets) in &mut uid_to_targets {
+        targets.sort();
+        targets.dedup();
+        if targets.len() > 1 {
+            report
+                .duplicate_uids
+                .push(format!("{uid} 被多个文件重复声明：{}", targets.join("、")));
+        }
+    }
+    report.uid_count = uid_to_targets.len();
+
+    // Pass 2: Validate all `uid://` and `res://` references in `.tscn`, `.tres`,
+    // `project.godot`, and `.gd` scripts.
+    for (rel, abs) in &files {
+        if rel.ends_with(".tscn") || rel.ends_with(".tres") {
+            let Ok(content) = fs::read_to_string(abs) else {
+                continue;
+            };
+            for (line_no, raw_line) in content.lines().enumerate() {
+                let line = raw_line.trim();
+                if line.starts_with("[ext_resource") {
+                    let uid = extract_quoted_attr(line, "uid");
+                    let path = extract_quoted_attr(line, "path");
+                    if let Some(p) = &path {
+                        if p.starts_with("res://") && !existing_res_paths.contains(p) {
+                            report.broken_res_refs.push(format!(
+                                "{rel}:{}: ext_resource 指向不存在的路径 {p}",
+                                line_no + 1
+                            ));
+                        }
+                    }
+                    if let Some(u) = &uid {
+                        match uid_to_targets.get(u) {
+                            None => {
+                                report.broken_uid_refs.push(format!(
+                                    "{rel}:{}: ext_resource 引用了未注册的 UID {u}",
+                                    line_no + 1
+                                ));
+                            }
+                            Some(targets) => {
+                                if let Some(p) = &path {
+                                    if p.starts_with("res://") && !targets.contains(p) {
+                                        report.mismatched_uid_refs.push(format!(
+                                            "{rel}:{}: UID {u} 实际指向 {}，与声明路径 {p} 不一致",
+                                            line_no + 1,
+                                            targets.join("、")
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if rel == "project.godot" {
+            let Ok(content) = fs::read_to_string(abs) else {
+                continue;
+            };
+            let mut section = String::new();
+            for (line_no, raw_line) in content.lines().enumerate() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+                    continue;
+                }
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line[1..line.len() - 1].trim().to_owned();
+                    continue;
+                }
+                for uid in extract_all_quoted_scheme(line, "uid://") {
+                    if !uid_to_targets.contains_key(&uid) {
+                        report.broken_uid_refs.push(format!(
+                            "project.godot:{}: 引用了未注册的 UID {uid}",
+                            line_no + 1
+                        ));
+                    }
+                }
+                if section == "application" || section == "autoload" {
+                    for res_raw in extract_all_quoted_scheme(line, "res://") {
+                        let res = res_raw.trim_start_matches('*');
+                        if !existing_res_paths.contains(res) {
+                            report.broken_res_refs.push(format!(
+                                "project.godot:{}: 引用了不存在的资源 {res}",
+                                line_no + 1
+                            ));
+                        }
+                    }
+                    // Autoload entries often use `"*res://scripts/global.gd"`.
+                    if section == "autoload" {
+                        if let Some((_, val)) = line.split_once('=') {
+                            if let Some(unq) = unquote(val) {
+                                let cleaned = unq.trim_start_matches('*');
+                                if cleaned.starts_with("res://")
+                                    && !existing_res_paths.contains(cleaned)
+                                {
+                                    report.broken_res_refs.push(format!(
+                                        "project.godot:{}: autoload 指向不存在的文件 {cleaned}",
+                                        line_no + 1
+                                    ));
+                                } else if cleaned.starts_with("uid://")
+                                    && !uid_to_targets.contains_key(cleaned)
+                                {
+                                    report.broken_uid_refs.push(format!(
+                                        "project.godot:{}: autoload 指向未注册的 UID {cleaned}",
+                                        line_no + 1
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if rel.ends_with(".gd") {
+            let Ok(content) = fs::read_to_string(abs) else {
+                continue;
+            };
+            for (line_no, raw_line) in content.lines().enumerate() {
+                let code = raw_line.split('#').next().unwrap_or("").trim();
+                if code.is_empty() {
+                    continue;
+                }
+                for uid in extract_all_quoted_scheme(code, "uid://") {
+                    if !uid_to_targets.contains_key(&uid) {
+                        report.broken_uid_refs.push(format!(
+                            "{rel}:{}: 脚本引用了未注册的 UID {uid}",
+                            line_no + 1
+                        ));
+                    }
+                }
+                let is_loader_call = code.contains("preload(")
+                    || code.contains("load(")
+                    || code.contains("ResourceLoader.load(");
+                if is_loader_call {
+                    for res in extract_all_quoted_scheme(code, "res://") {
+                        if !existing_res_paths.contains(&res) {
+                            report.broken_res_refs.push(format!(
+                                "{rel}:{}: 脚本加载了不存在的资源 {res}",
+                                line_no + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Optional Git repository hygiene check (`.godot/` never tracked & ignored).
+    if let Some(tracked) = tracked_files {
+        for item in tracked {
+            let norm = item.replace('\\', "/");
+            if norm == ".godot" || norm.starts_with(".godot/") {
+                report
+                    .hygiene_errors
+                    .push(format!("禁止跟踪引擎缓存文件：{norm}"));
+            }
+        }
+        let gitignore_path = project_dir.join(".gitignore");
+        if gitignore_path.is_file() {
+            let content = fs::read_to_string(&gitignore_path).unwrap_or_default();
+            let ignores_godot = content.lines().any(|l| {
+                let t = l.trim();
+                t == ".godot/" || t == ".godot" || t == "/.godot/" || t == "/.godot"
+            });
+            if !ignores_godot {
+                report
+                    .hygiene_errors
+                    .push(".gitignore 缺少 `.godot/` 忽略规则".into());
+            }
+        } else {
+            report
+                .hygiene_errors
+                .push("缺少 .gitignore（必须忽略 .godot/ 缓存目录）".into());
+        }
+    }
+
+    report.errors.extend(report.duplicate_uids.iter().cloned());
+    report.errors.extend(report.broken_uid_refs.iter().cloned());
+    report
+        .errors
+        .extend(report.mismatched_uid_refs.iter().cloned());
+    report.errors.extend(report.broken_res_refs.iter().cloned());
+    report
+        .errors
+        .extend(report.missing_import_sidecars.iter().cloned());
+    report.errors.extend(report.orphan_sidecars.iter().cloned());
+    report.errors.extend(report.hygiene_errors.iter().cloned());
+    report.passed = report.errors.is_empty();
+    Ok(report)
+}
+
+fn snapshot_sidecar_hashes(project_dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut map = BTreeMap::new();
+    if let Ok(files) = collect_project_files_respecting_gdignore(project_dir) {
+        for (rel, abs) in files {
+            if rel.ends_with(".import") || rel.ends_with(".uid") {
+                if let Ok(bytes) = fs::read(&abs) {
+                    map.insert(rel, bytes);
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Run Godot headless import (`--headless --path <dir> --import --quit`) to
+/// synchronize `.import` and `.uid` sidecar files before committing a module
+/// branch, then audit `uid://` and `res://` reference integrity.
+pub async fn sync_godot_imports(
+    godot: &GodotInstallation,
+    project_dir: &Path,
+    mode: &GodotExecutionMode,
+    step_timeout: Duration,
+) -> Result<GodotImportSyncReport> {
+    let project_dir = win_acl::normalize_dir_path(project_dir)?;
+    let before = snapshot_sidecar_hashes(&project_dir);
+    let path_str = project_dir.to_string_lossy().into_owned();
+    let import_args = vec![
+        "--headless".into(),
+        "--path".into(),
+        path_str,
+        "--import".into(),
+        "--quit".into(),
+    ];
+    let mut import_step = run_godot_step(
+        godot,
+        &project_dir,
+        mode,
+        "import_sync",
+        &import_args,
+        step_timeout,
+    )
+    .await?;
+    if import_step.passed && !project_dir.join(".godot").is_dir() {
+        import_step.passed = false;
+        import_step
+            .fatal_errors
+            .push("无头导入同步未生成 .godot 缓存目录".into());
+    }
+    let after = snapshot_sidecar_hashes(&project_dir);
+    let mut changed = Vec::new();
+    for (rel, bytes) in after {
+        if before.get(&rel) != Some(&bytes) {
+            changed.push(rel);
+        }
+    }
+    let audit = audit_godot_project_references(&project_dir, None)?;
+    let passed = import_step.passed && audit.passed;
+    Ok(GodotImportSyncReport {
+        import_step,
+        audit,
+        created_or_updated_sidecars: changed,
+        passed,
     })
 }
 
@@ -1298,6 +1799,389 @@ func _ready() -> void:
             .await
             .expect("Godot headless import & main scene run after binary roundtrip");
         assert!(report.passed, "Godot verify failed: {}", report.summary);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uid_and_res_audit_detects_broken_duplicate_mismatched_and_hygiene_errors() {
+        let dir = env::temp_dir().join(format!(
+            "ai-company-uid-audit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("scenes")).unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::create_dir_all(dir.join("assets")).unwrap();
+
+        fs::write(dir.join(".gitignore"), ".godot/\n").unwrap();
+        fs::write(
+            dir.join("project.godot"),
+            "config_version=5\n[application]\nrun/main_scene=\"res://scenes/main.tscn\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("scripts/a.gd"), "extends Node\n").unwrap();
+        fs::write(dir.join("scripts/a.gd.uid"), "uid://aaaa1111\n").unwrap();
+        fs::write(dir.join("scripts/b.gd"), "extends Node\n").unwrap();
+        fs::write(dir.join("scripts/b.gd.uid"), "uid://bbbb2222\n").unwrap();
+        fs::write(dir.join("assets/icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(
+            dir.join("assets/icon.png.import"),
+            "[remap]\nuid=\"uid://icon3333\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("scenes/main.tscn"),
+            "[gd_scene load_steps=3 format=3 uid=\"uid://main0001\"]\n\
+             [ext_resource type=\"Script\" uid=\"uid://aaaa1111\" path=\"res://scripts/a.gd\" id=\"1\"]\n\
+             [ext_resource type=\"Texture2D\" uid=\"uid://icon3333\" path=\"res://assets/icon.png\" id=\"2\"]\n\
+             [node name=\"Main\" type=\"Node\"]\nscript = ExtResource(\"1\")\n",
+        )
+        .unwrap();
+
+        let clean = audit_godot_project_references(
+            &dir,
+            Some(&[
+                "project.godot".into(),
+                ".gitignore".into(),
+                "scripts/a.gd".into(),
+            ]),
+        )
+        .unwrap();
+        assert!(clean.passed, "expected clean audit, got {:?}", clean.errors);
+        assert_eq!(clean.uid_count, 4);
+        assert_eq!(clean.import_sidecar_count, 1);
+        assert_eq!(clean.uid_sidecar_count, 2);
+
+        // Now inject every defect class:
+        // 1) Duplicate UID (`scripts/b.gd.uid` reuses `uid://aaaa1111`)
+        fs::write(dir.join("scripts/b.gd.uid"), "uid://aaaa1111\n").unwrap();
+        // 2) Broken UID + mismatched UID + missing res:// in scene
+        fs::write(
+            dir.join("scenes/main.tscn"),
+            "[gd_scene load_steps=4 format=3 uid=\"uid://main0001\"]\n\
+             [ext_resource type=\"Script\" uid=\"uid://missing999\" path=\"res://scripts/a.gd\" id=\"1\"]\n\
+             [ext_resource type=\"Texture2D\" uid=\"uid://icon3333\" path=\"res://scripts/a.gd\" id=\"2\"]\n\
+             [ext_resource type=\"Script\" path=\"res://scripts/nope.gd\" id=\"3\"]\n",
+        )
+        .unwrap();
+        // 3) Missing `.import` sidecar for new binary asset & orphan `.import`
+        fs::write(dir.join("assets/no_sidecar.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(
+            dir.join("assets/deleted.png.import"),
+            "[remap]\nuid=\"uid://orph4444\"\n",
+        )
+        .unwrap();
+        // 4) Tracked `.godot/` cache violation
+        let dirty = audit_godot_project_references(
+            &dir,
+            Some(&[".godot/uid_cache.bin".into(), "project.godot".into()]),
+        )
+        .unwrap();
+        assert!(!dirty.passed);
+        assert!(!dirty.duplicate_uids.is_empty());
+        assert!(!dirty.broken_uid_refs.is_empty());
+        assert!(!dirty.mismatched_uid_refs.is_empty());
+        assert!(!dirty.broken_res_refs.is_empty());
+        assert!(!dirty.missing_import_sidecars.is_empty());
+        assert!(!dirty.orphan_sidecars.is_empty());
+        assert!(!dirty.hygiene_errors.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn real_godot_two_employee_parallel_git_workflow_no_broken_uids_and_clean_reconstruct() {
+        use crate::{
+            git_repo::{
+                CommitWorktreeOptions, GodotSkeletonSpec, LargeAssetMode, LargeAssetPolicy,
+                MergeOptions, MergeStatus, ProjectGitRepo, ReconstructionAuth,
+                WorktreeCreateOptions,
+            },
+            project_store::{ProjectQuota, ProjectStore},
+        };
+
+        let Ok(godot) = discover_godot(None, &[], Some("4.8")).await else {
+            return;
+        };
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("tmp")
+            .join(format!(
+                "godot-p05-collab-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+        let store = ProjectStore::new(root.clone(), ProjectQuota::default()).unwrap();
+        let (layout, _, _) = store
+            .init_or_open("godot_collab_e2e", Some("Godot Collab E2E"), Some("4.8"))
+            .unwrap();
+        let repo = ProjectGitRepo::from_layout(&layout).unwrap();
+
+        let mut module_owners = BTreeMap::new();
+        module_owners.insert(
+            "emp_gameplay".into(),
+            vec![
+                "scripts/player".into(),
+                "scenes/player".into(),
+                "assets/player".into(),
+            ],
+        );
+        module_owners.insert(
+            "emp_ui".into(),
+            vec!["scripts/ui".into(), "scenes/ui".into(), "assets/ui".into()],
+        );
+        let skeleton = GodotSkeletonSpec {
+            project_name: "ParallelCollabGame".into(),
+            godot_version_lock: "4.8".into(),
+            skeleton_owner: "tech_lead".into(),
+            large_asset_policy: LargeAssetPolicy {
+                mode: LargeAssetMode::GitLfsOrArtifact,
+                ..LargeAssetPolicy::default()
+            },
+            module_owners,
+            ..GodotSkeletonSpec::default()
+        };
+        repo.init_godot_skeleton(&skeleton).unwrap();
+
+        // Spawn two parallel employee worktrees from the baseline skeleton.
+        let wt_gameplay = repo
+            .create_worktree(&WorktreeCreateOptions {
+                slot_id: "emp_gameplay".into(),
+                branch: "feat/player-module".into(),
+                owner_id: "emp_gameplay".into(),
+                base_ref: None,
+                allowed_prefixes: vec![
+                    "scripts/player".into(),
+                    "scenes/player".into(),
+                    "assets/player".into(),
+                ],
+                allow_protected_paths: false,
+            })
+            .unwrap();
+        let wt_ui = repo
+            .create_worktree(&WorktreeCreateOptions {
+                slot_id: "emp_ui".into(),
+                branch: "feat/ui-module".into(),
+                owner_id: "emp_ui".into(),
+                base_ref: None,
+                allowed_prefixes: vec!["scripts/ui".into(), "scenes/ui".into(), "assets/ui".into()],
+                allow_protected_paths: false,
+            })
+            .unwrap();
+
+        let make_png = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let img = image::RgbaImage::from_fn(16, 16, |_, _| image::Rgba([r, g, b, 255]));
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+
+        // Employee 1: Player module (PNG asset + GDScript + scene) + headless import sync.
+        fs::create_dir_all(wt_gameplay.worktree_dir.join("scripts/player")).unwrap();
+        fs::create_dir_all(wt_gameplay.worktree_dir.join("scenes/player")).unwrap();
+        fs::create_dir_all(wt_gameplay.worktree_dir.join("assets/player")).unwrap();
+        fs::write(
+            wt_gameplay.worktree_dir.join("assets/player/hero.png"),
+            make_png(40, 180, 240),
+        )
+        .unwrap();
+        fs::write(
+            wt_gameplay.worktree_dir.join("scripts/player/hero.gd"),
+            "extends Node2D\n\nconst HERO_TEX := preload(\"res://assets/player/hero.png\")\n\nfunc max_hp() -> int:\n\treturn 120\n",
+        )
+        .unwrap();
+        let sync1 = sync_godot_imports(
+            &godot,
+            &wt_gameplay.worktree_dir,
+            &GodotExecutionMode::Direct,
+            Duration::from_secs(45),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sync1.passed,
+            "emp1 import sync failed: {:?}",
+            sync1.audit.errors
+        );
+        assert!(wt_gameplay
+            .worktree_dir
+            .join("assets/player/hero.png.import")
+            .is_file());
+        // Extract real UID generated by Godot for hero.png and wire it into player scene!
+        let hero_import_txt = fs::read_to_string(
+            wt_gameplay
+                .worktree_dir
+                .join("assets/player/hero.png.import"),
+        )
+        .unwrap();
+        let hero_uid = hero_import_txt
+            .lines()
+            .find_map(|l| extract_quoted_attr(l.trim(), "uid"))
+            .expect("Godot should assign uid:// in hero.png.import");
+        fs::write(
+            wt_gameplay.worktree_dir.join("scenes/player/hero.tscn"),
+            format!(
+                "[gd_scene load_steps=3 format=3]\n\n\
+                 [ext_resource type=\"Script\" path=\"res://scripts/player/hero.gd\" id=\"1\"]\n\
+                 [ext_resource type=\"Texture2D\" uid=\"{hero_uid}\" path=\"res://assets/player/hero.png\" id=\"2\"]\n\n\
+                 [node name=\"Hero\" type=\"Node2D\"]\n\
+                 script = ExtResource(\"1\")\n\n\
+                 [node name=\"Sprite\" type=\"Sprite2D\" parent=\".\"]\n\
+                 texture = ExtResource(\"2\")\n"
+            ),
+        )
+        .unwrap();
+        let commit1 = repo
+            .commit_worktree(
+                "emp_gameplay",
+                &CommitWorktreeOptions {
+                    message: "feat(player): hero sprite and scene with synced .import/uid".into(),
+                    ..CommitWorktreeOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(commit1
+            .changed_files
+            .contains(&"assets/player/hero.png.import".to_owned()));
+        assert!(!commit1
+            .changed_files
+            .iter()
+            .any(|p| p.starts_with(".godot")));
+
+        // Employee 2: UI module in parallel (PNG asset + GDScript + scene) + headless import sync.
+        fs::create_dir_all(wt_ui.worktree_dir.join("scripts/ui")).unwrap();
+        fs::create_dir_all(wt_ui.worktree_dir.join("scenes/ui")).unwrap();
+        fs::create_dir_all(wt_ui.worktree_dir.join("assets/ui")).unwrap();
+        fs::write(
+            wt_ui.worktree_dir.join("assets/ui/panel.png"),
+            make_png(220, 120, 50),
+        )
+        .unwrap();
+        fs::write(
+            wt_ui.worktree_dir.join("scripts/ui/hud.gd"),
+            "extends Control\n\nconst PANEL_TEX := preload(\"res://assets/ui/panel.png\")\n\nfunc label_text() -> String:\n\treturn \"READY\"\n",
+        )
+        .unwrap();
+        let sync2 = sync_godot_imports(
+            &godot,
+            &wt_ui.worktree_dir,
+            &GodotExecutionMode::Direct,
+            Duration::from_secs(45),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sync2.passed,
+            "emp2 import sync failed: {:?}",
+            sync2.audit.errors
+        );
+        let panel_import_txt =
+            fs::read_to_string(wt_ui.worktree_dir.join("assets/ui/panel.png.import")).unwrap();
+        let panel_uid = panel_import_txt
+            .lines()
+            .find_map(|l| extract_quoted_attr(l.trim(), "uid"))
+            .expect("Godot should assign uid:// in panel.png.import");
+        fs::write(
+            wt_ui.worktree_dir.join("scenes/ui/hud.tscn"),
+            format!(
+                "[gd_scene load_steps=3 format=3]\n\n\
+                 [ext_resource type=\"Script\" path=\"res://scripts/ui/hud.gd\" id=\"1\"]\n\
+                 [ext_resource type=\"Texture2D\" uid=\"{panel_uid}\" path=\"res://assets/ui/panel.png\" id=\"2\"]\n\n\
+                 [node name=\"Hud\" type=\"Control\"]\n\
+                 script = ExtResource(\"1\")\n\n\
+                 [node name=\"Bg\" type=\"TextureRect\" parent=\".\"]\n\
+                 texture = ExtResource(\"2\")\n"
+            ),
+        )
+        .unwrap();
+        let commit2 = repo
+            .commit_worktree(
+                "emp_ui",
+                &CommitWorktreeOptions {
+                    message: "feat(ui): hud panel with synced .import/uid".into(),
+                    ..CommitWorktreeOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(commit2
+            .changed_files
+            .contains(&"assets/ui/panel.png.import".to_owned()));
+
+        // Merge both branches cleanly into main and publish `v1`.
+        let m1 = repo
+            .merge_branch(&MergeOptions::into_main("feat/player-module"))
+            .unwrap();
+        assert_eq!(m1.status, MergeStatus::Merged);
+
+        let mut opt2 = MergeOptions::into_main("feat/ui-module");
+        opt2.publish_as = Some("v1".into());
+        opt2.published_by = Some("tech_lead".into());
+        let m2 = repo.merge_branch(&opt2).unwrap();
+        assert_eq!(m2.status, MergeStatus::Merged);
+        let release_sha = m2.merged_commit.unwrap();
+
+        // Tester reconstructs the published commit cleanly into a brand-new folder
+        // (no `.git`, no `.godot/`) and runs full Godot 4.8 verification + UID audit!
+        let qa_dir = root.join("qa_reconstruct");
+        let rec = repo
+            .reconstruct_commit(&release_sha, &qa_dir, &ReconstructionAuth::PublishedOnly)
+            .unwrap();
+        assert!(!qa_dir.join(".git").exists());
+        assert!(!qa_dir.join(".godot").exists());
+        assert!(rec.file_count >= 10);
+
+        let verify = verify_godot_project(
+            &godot,
+            &qa_dir,
+            &GodotExecutionMode::Direct,
+            &GodotVerifyOptions {
+                version_lock: Some("4.8".into()),
+                check_uid_integrity: true,
+                check_all_gd_scripts: true,
+                logic_scripts: Vec::new(),
+                run_main_scene: true,
+                main_scene_quit_after: 5,
+                step_timeout: Duration::from_secs(60),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            verify.passed,
+            "reconstructed Godot project failed: {}",
+            verify.summary
+        );
+
+        // Negative check: break hero.tscn's UID in qa_dir and confirm verification catches it!
+        let broken_scene = fs::read_to_string(qa_dir.join("scenes/player/hero.tscn"))
+            .unwrap()
+            .replace(&hero_uid, "uid://deadbeefbroken00");
+        fs::write(qa_dir.join("scenes/player/hero.tscn"), broken_scene).unwrap();
+        let bad_verify = verify_godot_project(
+            &godot,
+            &qa_dir,
+            &GodotExecutionMode::Direct,
+            &GodotVerifyOptions {
+                version_lock: Some("4.8".into()),
+                check_uid_integrity: true,
+                check_all_gd_scripts: false,
+                logic_scripts: Vec::new(),
+                run_main_scene: false,
+                main_scene_quit_after: 2,
+                step_timeout: Duration::from_secs(45),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!bad_verify.passed, "broken uid:// must fail verification");
+        assert!(bad_verify
+            .steps
+            .iter()
+            .any(|s| s.step == "uid_and_res_audit" && !s.passed));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
