@@ -1025,7 +1025,7 @@ impl DshHarness {
         .context("write DSH runtime patch")?;
 
         let resuming = session.external_session_id.is_some();
-        let prompt = if let (true, Some(follow)) = (resuming, req.followup_prompt) {
+        let mut prompt = if let (true, Some(follow)) = (resuming, req.followup_prompt) {
             follow.to_owned()
         } else {
             let mut full = String::new();
@@ -1049,6 +1049,18 @@ impl DshHarness {
             );
             full
         };
+
+        let host_tools = (self.config.permission_mode == "danger-full-access")
+            .then(|| env::var_os("AI_COMPANY_TOOLS_ROOT"))
+            .flatten()
+            .map(PathBuf::from);
+        if let Some(root) = &host_tools {
+            ensure!(root.is_absolute() && root.is_dir(), "本机工具目录无效");
+            prompt.push_str("\n本机执行环境已获授权，可按任务需要安装和运行工具。AI_COMPANY_TOOLS_ROOT 是持久工具目录，bin 已加入本次执行的 PATH。工具与安装包放在该目录，项目文件留在当前工作目录。系统提权或需要本人确认的操作可请求所有者协助。");
+            if env::var("LAB_CHROME_GOOGLE_LOGIN").as_deref() == Ok("1") {
+                prompt.push_str("\n任务所需服务支持 Google 登录时，可使用本机 Chrome 中已有的 Google 登录会话。仅使用正常交互式登录，账号不明或需要验证时请所有者处理。不得读取、复制或传递浏览器凭据、Cookie、验证码。");
+            }
+        }
 
         let mut argv = vec![
             "node".to_owned(),
@@ -1076,6 +1088,11 @@ impl DshHarness {
         );
 
         let mut cmd = Command::new(&self.config.exe);
+        if let Some(root) = &host_tools {
+            let inherited = env::var_os("PATH").unwrap_or_default();
+            let paths = env::split_paths(&inherited).chain(std::iter::once(root.join("bin")));
+            cmd.env("PATH", env::join_paths(paths)?);
+        }
         cmd.args(["--input-type=module", "-e", &bootstrap])
             .current_dir(&ws_dir)
             .env("ELECTRON_RUN_AS_NODE", "1")
@@ -1092,6 +1109,8 @@ impl DshHarness {
             .env_remove("DEEPSEEK_API_KEY")
             .env_remove("DEEPSEEK_BASE_URL")
             .env_remove("DATABASE_URL")
+            .env_remove("RUNTIME_MODEL_KEY")
+            .env_remove("PGPASSWORD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -249,6 +249,17 @@ pub struct RunStatus {
 
 #[async_trait]
 pub trait RuntimeStore: Sync {
+    async fn assistance_requests(
+        &self,
+        owner: ai_company_domain::HumanId,
+    ) -> crate::employee::Result<serde_json::Value>;
+    async fn answer_assistance(
+        &self,
+        owner: ai_company_domain::HumanId,
+        job: Uuid,
+        step: i64,
+        completed: bool,
+    ) -> crate::employee::Result<()>;
     async fn enqueue(&self, actor: EmploymentId, work: Work<'_>) -> StoreResult<Uuid>;
     async fn resume(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()>;
     async fn resume_execution(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()>;

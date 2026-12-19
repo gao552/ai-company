@@ -165,6 +165,48 @@ async fn autonomous_discussion_resumes_work_and_reopens_only_own_delivery() {
         tick().await;
         let work = db.next_job(person.id).await.unwrap().unwrap();
         let invite = guest.snapshot().id.into_uuid();
+        let owner = ai_company_domain::HumanId::from_uuid(
+            sqlx::query_scalar("SELECT owner_id FROM companies")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+        );
+        let help = step(
+            Outcome::Coordinate,
+            json!({"action":"request_help","request":"需要本机安装确认","progress":"私有记录"}),
+        );
+        db.checkpoint_session(&work, &help, Some(b"before-help"))
+            .await
+            .unwrap();
+        tick().await;
+        assert!(db.next_job(person.id).await.unwrap().is_none());
+        assert!(db.resume(work.employment, work.id).await.is_err());
+        assert!(db.resume_execution(work.employment, work.id).await.is_err());
+        let requests = db.assistance_requests(owner).await.unwrap();
+        assert_eq!(requests[0]["request"], "需要本机安装确认");
+        assert!(!requests.to_string().contains("私有记录"));
+        assert!(db
+            .answer_assistance(owner, work.id, work.steps, true)
+            .await
+            .is_err());
+        assert!(db
+            .answer_assistance(
+                ai_company_domain::HumanId::generate(),
+                work.id,
+                work.steps + 1,
+                true
+            )
+            .await
+            .is_err());
+        db.answer_assistance(owner, work.id, work.steps + 1, false)
+            .await
+            .unwrap();
+        let work = db.next_job(person.id).await.unwrap().unwrap();
+        assert!(work.progress.contains("未能完成"));
+        assert_eq!(
+            db.tool_session(&work).await.unwrap().unwrap(),
+            b"before-help"
+        );
         assert!(work
             .coordination
             .as_ref()

@@ -1,5 +1,6 @@
 """Local PostgreSQL + actual Rust scheduler, offline course and model fixtures."""
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from apps.lab import room
+from apps.lab import monitor, room
 import training
 
 
@@ -45,6 +46,8 @@ class TrainingTest(unittest.TestCase):
                 x = json.loads(text)
             except ValueError:
                 executions.append(text)
+                if len(executions) == 1:
+                    return {"action": "request_help", "request": "请在浏览器确认登录", "progress": "协助前私有记录"}
                 return {"progress": "完成", "outputs": {"answer": "示例结果"}}
             if "standards" in x:
                 reviews.append(x)
@@ -131,6 +134,32 @@ class TrainingTest(unittest.TestCase):
             wait_for(lambda s:s["training"][0]["state"]=="failed")
             with room.LOCK:
                 lab.command("/hire", approve)
+            waiting = wait_for(lambda s: any(j["owner_request"] for j in s["jobs"]))
+            job = next(j for j in waiting["jobs"] if j["owner_request"])
+            self.assertEqual(job["state"], "waiting")
+            self.assertNotIn("协助前私有记录", json.dumps(waiting, ensure_ascii=False))
+            # The monitor works with the browser closed and only sees public requests.
+            with patch.object(room, "lab", lab), ThreadingHTTPServer(("127.0.0.1", 0), room.Handler) as console:
+                port = console.server_port
+                console.address = f"127.0.0.1:{port}"
+                threading.Thread(target=console.serve_forever, daemon=True).start()
+                try:
+                    cli = [sys.executable, "-X", "utf8", monitor.__file__, "--port", str(port)]
+                    notice = subprocess.check_output(cli, timeout=15).decode("utf-8")
+                    self.assertNotIn("协助前私有记录", notice)
+                    self.assertNotIn(room.SESSION, notice)
+                    pending = json.loads(notice)["pending"]
+                    self.assertEqual(pending[0]["request"], "请在浏览器确认登录")
+                    self.assertEqual(pending[0]["id"], job["id"])
+                    self.assertEqual(pending[0]["name"], "概念设计师")
+                    self.assertEqual(len(reviews), 0)
+                    reply = [*cli, "reply", job["id"], str(job["steps"]), "done"]
+                    self.assertEqual(json.loads(subprocess.check_output(reply, timeout=15))["id"], job["id"])
+                    with self.assertRaisesRegex(RuntimeError, "409"):
+                        monitor.assistance(port, dict(id=job["id"], step=job["steps"], completed=True))
+                    self.assertEqual(monitor.assistance(port)["pending"], [])
+                finally:
+                    console.shutdown()
             state = wait_for(lambda s:any(j["self_review"] for j in s["jobs"]))
             self.assertFalse(state["requests"])
             self.assertEqual(state["training"][0]["state"], "active")
@@ -140,8 +169,9 @@ class TrainingTest(unittest.TestCase):
             self.assertIn("核心知识",executions[0])
             self.assertEqual(reviews[0]["evidence"]["outputs_summary"],{"answer":"示例结果"})
             self.assertEqual(len(reviews), 2)
-            self.assertIn("岗位自评未通过", executions[1])
-            self.assertEqual(len(executions), 2)
+            self.assertIn("所有者已确认完成", executions[1])
+            self.assertIn("岗位自评未通过", executions[2])
+            self.assertEqual(len(executions), 3)
 
 
 if __name__ == "__main__":

@@ -176,6 +176,56 @@ async fn delegate(
 
 #[async_trait]
 impl RuntimeStore for Database {
+    async fn assistance_requests(
+        &self,
+        owner: ai_company_domain::HumanId,
+    ) -> ai_company_application::employee::Result<serde_json::Value> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        crate::employee::require_owner(&mut tx, owner).await?;
+        let items = sqlx::query_scalar(
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('id',j.id,'employee',j.employment_id,
+                'task_id',j.task_id,'step',j.steps,'request',j.owner_request) ORDER BY j.updated_at),'[]')
+             FROM runtime_jobs j JOIN scoped_runtime_jobs s ON s.id=j.id WHERE j.owner_request IS NOT NULL")
+            .fetch_one(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(items)
+    }
+
+    async fn answer_assistance(
+        &self,
+        owner: ai_company_domain::HumanId,
+        job: Uuid,
+        step: i64,
+        completed: bool,
+    ) -> ai_company_application::employee::Result<()> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        crate::employee::require_owner(&mut tx, owner).await?;
+        let receipt = if completed {
+            "所有者已确认完成所请求的操作，实际可用性需在当前环境核实。"
+        } else {
+            "所有者未能完成所请求的操作，原有授权范围不变。"
+        };
+        sqlx::query(
+            "UPDATE runtime_jobs j SET state='ready',owner_request=NULL,queue_position=DEFAULT,
+                 updated_at=now(),progress=j.progress || chr(10) || $3
+             FROM scoped_runtime_jobs s WHERE j.id=$1 AND j.id=s.id AND j.steps=$2
+                 AND j.state='waiting' AND j.owner_request IS NOT NULL RETURNING j.id",
+        )
+        .bind(job)
+        .bind(step)
+        .bind(receipt)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(ai_company_application::employee::EmployeeToolError::Conflict)?;
+        sqlx::query("INSERT INTO audit_records(actor_type,actor_human_id,action,target_type,target_id,before,after)
+            VALUES('human',$1,'assistance.answer','runtime_job',$2,$3,$4)")
+            .bind(owner.into_uuid()).bind(job).bind(serde_json::json!({"step":step}))
+            .bind(serde_json::json!({"completed":completed})).execute(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
+
     async fn enqueue(&self, actor: EmploymentId, work: Work<'_>) -> StoreResult<Uuid> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let (purpose, task) = work.scope();
@@ -431,7 +481,7 @@ impl RuntimeStore for Database {
             prompt=CASE WHEN j.purpose='plan' THEN jsonb_set(j.prompt::jsonb,'{direct_reports}',$3)::text ELSE j.prompt END,
             updated_at=now(),queue_position=DEFAULT FROM scoped_runtime_jobs s
             WHERE j.id=$1 AND j.employment_id=$2 AND s.id=j.id
-            AND j.state IN ('waiting','failed') AND NOT EXISTS(
+            AND j.state IN ('waiting','failed') AND j.owner_request IS NULL AND NOT EXISTS(
                 SELECT FROM project_dialogues d WHERE d.origin=j.id AND d.blocking AND d.closed_at IS NULL)
             RETURNING j.id",
         )
@@ -560,7 +610,7 @@ impl RuntimeStore for Database {
     async fn resume_execution(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()> {
         sqlx::query("UPDATE runtime_jobs j SET state='ready',updated_at=now(),queue_position=DEFAULT
             FROM scoped_runtime_jobs s WHERE j.id=s.id AND j.id=$1 AND j.employment_id=$2 AND j.purpose='execute'
-            AND j.state IN ('waiting','failed') AND NOT EXISTS(
+            AND j.state IN ('waiting','failed') AND j.owner_request IS NULL AND NOT EXISTS(
                 SELECT FROM project_dialogues d WHERE d.origin=j.id AND d.blocking AND d.closed_at IS NULL)
             RETURNING j.id")
             .bind(id).bind(actor.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;

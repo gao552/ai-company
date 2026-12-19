@@ -17,6 +17,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <div id="error" hidden></div>
 <div class="grid">
 <section>
+<div class="card approval" id="hostNotice" hidden><h2>DSH · 本机完全访问</h2><p>执行和工程整合使用当前 Windows 账号，可安装软件，访问范围超出项目目录。请仅运行可信任务。</p><small id="hostRoot"></small></div>
 <div class="card" id="chat" hidden><div class="between panelTitle"><h2>会议记录</h2><small id="turns"></small></div><div class="scroll" id="messages"></div></div>
 <div class="card compose" id="composer">
 <div class="between"><h2 id="composeTitle">你的开场发言</h2><button class="link" id="sample"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="12" height="12" rx="2"/><path d="M5 6h6M5 9h4"/></svg>载入 SVG 测试题</button></div>
@@ -142,6 +143,7 @@ function draw(){
  const idle=state.phase=='idle', meeting=state.phase=='meeting', running=state.phase=='running';
  const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current&&j.purpose==='meeting'&&!j.meeting_id);
  const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id);
+ const assistance=jobs.filter(j=>j.current&&j.state==='waiting'&&j.owner_request);
  const records=state.training||[],unprocessed=(state.requests||[]).filter(r=>!records.some(t=>t.id===r.id));
  const done=root?.state==='completed',review=root?.state==='submitted';
  if(state.harness&&!harnessSynced){$('harness').value=state.harness;harnessSynced=true}
@@ -149,7 +151,10 @@ function draw(){
  txt('modelBadge','DeepSeek V4.1 Flash · 高思考 · '+(($('harness').value||state.harness)==='dsh'?'DSH Desktop（全阶段）':'Rust files'));
  txt('heading',running?(done?'交付完成':review?'验收交付':'观察执行'):'主持启动会');
  txt('subtitle',running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
- txt('live',idle?'未启动':done?'已完成':review?'待你验收':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
+ const host=(idle?$('harness').value:state.harness)==='dsh'&&state.permission_mode==='danger-full-access';
+ show('hostNotice',host);
+ txt('hostRoot',(idle?'项目根目录　':'当前项目　')+(state.project_root||state.projects_root||''));
+ txt('live',idle?'未启动':done?'已完成':review?'待你验收':assistance.length?'待你协助':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
  ['n1','n2','n3'].forEach((id,i)=>$(id).classList.toggle('active',i===(running?(done||review?2:1):0)));
  show('org',idle);show('sample',idle);show('explain',idle);show('composer',!running);show('stop',!idle);show('speaker',meeting);show('decision',meeting);show('chat',!idle);
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
@@ -176,6 +181,7 @@ function draw(){
  txt('chit',liveCache&&liveIn+liveCache?((liveCache/(liveIn+liveCache))*100).toFixed(1)+'%':'—');
  drawUsage(jobs);
  if(idle){
+  txt('foot','项目根目录　'+(state.projects_root||'')+'　·　仅在本机运行');
   const list=state.projects||[];
   show('projectsCard',list.length>0);
   txt('projectsCount',list.length+' 个');
@@ -207,8 +213,9 @@ function draw(){
  const requests=unprocessed.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' 提出申请</p>'+info(r.reason)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并开始培训</button></div></div>').join('');
  const finalFile=files.find(f=>f.task===root?.id&&f.version===root?.version);
  const failed=failures.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'失败</h2>'+info(lookup(j.task_id))+info(j.progress||'未返回有效结果，请检查服务日志。')+'</div>').join('');
- render('todo',failed+requests+(review?'<div class="card approval"><h2>等待你验收</h2>'+info(root.delivery)+'<div class="actions">'+(finalFile?open(finalFile):'')+'<button id="back">退回</button><button id="pass" class="primary">验收通过</button></div></div>':''));
- show('todo',failed||requests||review);
+ const help=assistance.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · 等待协助</h2>'+info(j.owner_request)+'</div>').join('');
+ render('todo',help+failed+requests+(review?'<div class="card approval"><h2>等待你验收</h2>'+info(root.delivery)+'<div class="actions">'+(finalFile?open(finalFile):'')+'<button id="back">退回</button><button id="pass" class="primary">验收通过</button></div></div>':''));
+ show('todo',help||failed||requests||review);
  const branch=(parent,depth=0)=>tasks.filter(t=>t.parent===parent).map(t=>'<div class="task '+(depth?'child':'')+'"><div class="between"><h3>'+esc(t.title)+'</h3><span class="label '+(t.state=='blocked'?'warn':'')+'">'+esc(title(t.state))+'</span></div><small>'+name(t.actor)+' · v'+t.version+'</small>'+branch(t.id,depth+1)+'</div>').join('');
  render('tasks','<h2>任务分配</h2>'+branch(null));
  render('results','<h2>交付记录</h2>'+files.map(f=>'<div class="task">'+esc(lookup(f.task))+'<br>'+open(f)+'</div>').join(''));

@@ -107,6 +107,13 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
         )
     };
     match Coordination::parse(raw, &job.purpose, host) {
+        Some(Coordination::RequestHelp { request, progress }) => {
+            sqlx::query("UPDATE runtime_jobs SET owner_request=$2,progress=$3
+                WHERE id=$1 AND state='waiting' AND purpose IN ('execute','integrate') RETURNING id")
+                .bind(job.id).bind(request.trim()).bind(progress)
+                .fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+            Ok(())
+        }
         Some(Coordination::CancelPlan { plan_id, progress }) => {
             let changed = sqlx::query(
                 "UPDATE employee_plans SET closed_at=now(),outcome='cancelled'

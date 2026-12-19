@@ -25,14 +25,16 @@ SESSION = secrets.token_urlsafe(32)
 SNAPSHOT = """
 SELECT json_build_object(
  'jobs',(SELECT coalesce(json_agg(j ORDER BY j.queue_position),'[]') FROM
- (SELECT r.id,r.employment_id,r.task_id,r.purpose,r.meeting_id,r.dialogue_round,
+ (SELECT r.id,r.employment_id,r.task_id,r.purpose,r.meeting_id,r.dialogue_round,r.owner_request,
  CASE WHEN r.state='ready' AND r.purpose IN ('meeting','kickoff')
       AND NOT EXISTS (SELECT 1 FROM ready_runtime_jobs q WHERE q.id=r.id)
       THEN 'queued' ELSE r.state END AS state,r.steps,r.updated_at,r.queue_position,
- r.input_tokens,r.output_tokens, CASE WHEN r.purpose='agenda' THEN ''
+ r.input_tokens,r.output_tokens, CASE WHEN r.purpose='agenda' OR r.owner_request IS NOT NULL THEN ''
  WHEN r.purpose='meeting' THEN r.progress
  WHEN r.purpose='plan' AND r.progress IS JSON OBJECT THEN (r.progress::jsonb-'follow_up')::text
- WHEN r.purpose IN ('execute','integrate') AND r.state='done' THEN ''
+ WHEN r.purpose IN ('execute','integrate') AND (r.state='done' OR EXISTS (
+     SELECT FROM audit_records a WHERE a.target_id=r.id AND a.action='assistance.answer'
+       AND a.before->>'step'=r.steps::text)) THEN ''
  ELSE left(r.progress,4000) END AS progress,
  CASE WHEN r.purpose='execute' AND r.state='done' AND r.progress IS JSON OBJECT
       THEN r.progress::jsonb->'self_review' END AS self_review,
@@ -63,6 +65,27 @@ SELECT json_build_object(
 
 def uid():
     return str(uuid.uuid4())
+
+
+def load_lab_settings(path=ROOT / ".env.lab.local.json"):
+    """Local startup preferences only. A project cannot supply host permissions."""
+    if not path.is_file():
+        return
+    settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    allowed = {"AI_COMPANY_PROJECTS_ROOT", "LAB_HARNESS", "LAB_DSH_DESKTOP",
+               "RUNTIME_DSH_EXE", "RUNTIME_DSH_BIN_JS", "RUNTIME_DSH_PERMISSION_MODE",
+               "LAB_CHROME_GOOGLE_LOGIN"}
+    if not isinstance(settings, dict) or any(
+            k not in allowed or not isinstance(v, str) or "\0" in v for k, v in settings.items()):
+        raise ValueError(f"测试台配置项无效，请检查 {path}")
+    root = Path(settings.get("AI_COMPANY_PROJECTS_ROOT", ""))
+    if not root.is_absolute():
+        raise ValueError("本机测试台配置需要绝对路径 AI_COMPANY_PROJECTS_ROOT")
+    # Do not carry a host opt-in over to a different set of projects.
+    if Path(os.environ.get("AI_COMPANY_PROJECTS_ROOT") or root).resolve() != root.resolve():
+        return
+    for key, value in settings.items():
+        os.environ.setdefault(key, value)
 
 
 def detect_dsh_available():
@@ -101,6 +124,9 @@ class Lab:
         self.onboarding = None
         self.dsh_available = detect_dsh_available()
         self.harness = os.environ.get("LAB_HARNESS", "dsh" if self.dsh_available else "files")
+        self.permission_mode = os.environ.get("RUNTIME_DSH_PERMISSION_MODE", "").strip() or "workspace-write"
+        if self.permission_mode not in ("read-only", "workspace-write", "danger-full-access"):
+            raise ValueError("无效的 DSH 权限模式")
 
     def projects_root(self):
         configured = os.environ.get("AI_COMPANY_PROJECTS_ROOT", "").strip()
@@ -225,6 +251,7 @@ class Lab:
             conn.close()
 
     def _build_runtime_env(self, project_dir, port, pgport, dbpass, desktop):
+        tmp = project_dir / "cache" / "tmp"
         env = dict(
             os.environ,
             HOST="127.0.0.1",
@@ -244,12 +271,18 @@ class Lab:
             AI_COMPANY_ARTIFACTS_ROOT=str(project_dir / "artifacts"),
             RUNTIME_HARNESS=self.harness,
             RUNTIME_DSH_WORKSPACE_ROOT=str(project_dir / "worktrees"),
-            RUNTIME_DSH_TEMP_ROOT=str(project_dir / "cache" / "tmp"),
+            RUNTIME_DSH_TEMP_ROOT=str(tmp),
+            TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp),
+            RUNTIME_DSH_PERMISSION_MODE=self.permission_mode,
             RUNTIME_DSH_TIMEOUT_SECONDS="1800",
             RUNTIME_TOOL_ROUNDS="0",
             RUNTIME_TIMEOUT_SECONDS="600",
             RUNTIME_CONCURRENCY="2",
         )
+        if self.harness == "dsh" and self.permission_mode == "danger-full-access":
+            tools = self.projects_root().resolve() / ".tools"
+            (tools / "bin").mkdir(parents=True, exist_ok=True)
+            env["AI_COMPANY_TOOLS_ROOT"] = str(tools)
         if desktop:
             env["RUNTIME_DSH_DEEPP_CREDENTIALS"] = str(Path.home() / ".dsh" / ".credentials.yaml")
         return env
@@ -466,7 +499,7 @@ class Lab:
         if self.phase == "idle":
             return {"phase": "idle", "people": {}, "rounds": [],
                     "harness": self.harness, "dsh_available": self.dsh_available,
-                    "projects_root": str(self.projects_root()),
+                    "projects_root": str(self.projects_root()), "permission_mode": self.permission_mode,
                     "projects": self.list_persisted_projects()}
         if self.proc.poll() is not None:
             raise RuntimeError("Rust 服务已退出，请查看 " + str(self.folder / "server.log"))
@@ -514,7 +547,7 @@ class Lab:
         state.update(phase=self.phase, people=self.people, rounds=self.rounds, folder=str(self.folder),
                      project_id=self.project_id, project_root=str(self.project_dir) if self.project_dir else None,
                      requirement=self.requirement, director=self.director,
-                     harness=self.harness, dsh_available=self.dsh_available)
+                     harness=self.harness, dsh_available=self.dsh_available, permission_mode=self.permission_mode)
         (self.folder / "activity.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return state
 
@@ -597,6 +630,17 @@ class Lab:
         self.save_session_state()
 
     def command(self, path, body):
+        if path == "/assistance":
+            if body:
+                if self.phase != "running" or set(body) != {"id", "step", "completed"}:
+                    raise ValueError("无效的协助答复")
+                job = uuid.UUID(body["id"])
+                return self.api(f"/owner/v1/jobs/{job}/assistance",
+                                {"step": body["step"], "completed": body["completed"]})
+            pending = self.api("/owner/v1/assistance", method="GET") if self.phase == "running" else []
+            for item in pending:
+                item["name"] = self.people.get(item["employee"], {}).get("name", "")
+            return {"project": self.project_id, "phase": self.phase, "pending": pending}
         if path == "/work-profile":
             employee = str(uuid.UUID(body["employee"]))
             if self.phase == "idle" or employee not in self.people:
@@ -681,6 +725,8 @@ class Lab:
         self.__init__()
 
 
+if __name__ == "__main__":
+    load_lab_settings()
 lab = Lab()
 
 
@@ -694,6 +740,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
+        if mime == "text/html":
+            self.send_header("X-Room", SESSION)
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()

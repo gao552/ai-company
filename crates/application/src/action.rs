@@ -9,6 +9,10 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
+    RequestHelp {
+        request: String,
+        progress: String,
+    },
     CancelPlan {
         plan_id: Uuid,
         progress: String,
@@ -46,6 +50,14 @@ impl Coordination {
             return None;
         }
         match &command {
+            Self::RequestHelp { request, progress }
+                if matches!(purpose, "execute" | "integrate")
+                    && valid(progress)
+                    && valid(request)
+                    && request.chars().count() <= 300 =>
+            {
+                Some(command)
+            }
             Self::CancelPlan { progress, .. } if valid(progress) => Some(command),
             Self::Schedule { progress, .. } if valid(progress) => Some(command),
             Self::Message {
@@ -82,6 +94,9 @@ pub fn available(job: &Job) -> Vec<&'static str> {
     let mut result = Vec::new();
     if job.coordination.is_some() {
         result.extend(["meet", "schedule", "cancel_plan", "message"]);
+        if matches!(job.purpose.as_str(), "execute" | "integrate") {
+            result.push("request_help");
+        }
         if job.purpose == "integrate" {
             result.push("iterate");
         }
@@ -116,7 +131,7 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                 .ok()
                 .as_ref()
                 .and_then(|v| v["action"].as_str()),
-            Some("meet" | "iterate" | "schedule" | "cancel_plan" | "message")
+            Some("meet" | "iterate" | "schedule" | "cancel_plan" | "message" | "request_help")
         )
 }
 

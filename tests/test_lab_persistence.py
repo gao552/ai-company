@@ -16,6 +16,32 @@ from apps.lab import room
 
 
 class LabPersistenceTest(unittest.TestCase):
+    def test_full_access_is_a_local_workspace_preference(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            for key in ("RUNTIME_DSH_PERMISSION_MODE", "AI_COMPANY_PROJECTS_ROOT", "LAB_HARNESS"):
+                os.environ.pop(key, None)
+            root = Path(tmp).resolve()
+            path = root / "local.json"
+            path.write_text(json.dumps({
+                "AI_COMPANY_PROJECTS_ROOT": str(root),
+                "LAB_HARNESS": "dsh", "RUNTIME_DSH_PERMISSION_MODE": "danger-full-access",
+                "LAB_CHROME_GOOGLE_LOGIN": "1",
+            }), encoding="utf-8")
+            os.environ["AI_COMPANY_PROJECTS_ROOT"] = str(root / "elsewhere")
+            room.load_lab_settings(path)
+            self.assertEqual(room.Lab().permission_mode, "workspace-write")
+            del os.environ["AI_COMPANY_PROJECTS_ROOT"]
+            room.load_lab_settings(path)
+            lab = room.Lab()
+            self.assertEqual(lab.snapshot()["permission_mode"], "danger-full-access")
+            project = root / "project"
+            env = lab._build_runtime_env(project, "12", "34", "test", True)
+            self.assertEqual(env["RUNTIME_DSH_PERMISSION_MODE"], "danger-full-access")
+            self.assertEqual(Path(env["RUNTIME_DSH_WORKSPACE_ROOT"]), project / "worktrees")
+            self.assertEqual(Path(env["TEMP"]), project / "cache" / "tmp")
+            self.assertTrue((Path(env["AI_COMPANY_TOOLS_ROOT"]) / "bin").is_dir())
+            self.assertEqual(env["LAB_CHROME_GOOGLE_LOGIN"], "1")
+
     def test_restart_reconnect_and_cache_cleanup_preserve_project_state(self):
         projects_tmp = Path(tempfile.mkdtemp(prefix="ai-company-persist-test-"))
         self.addCleanup(lambda: shutil.rmtree(projects_tmp, ignore_errors=True))

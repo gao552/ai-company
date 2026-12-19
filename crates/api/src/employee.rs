@@ -1395,6 +1395,32 @@ async fn opening_turn<S: RuntimeStore>(
     Ok(Json(json!({"job_id":id})))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssistanceReply {
+    step: i64,
+    completed: bool,
+}
+
+async fn assistance_requests<S: RuntimeStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+) -> Reply {
+    Ok(Json(store.assistance_requests(p.human).await?))
+}
+
+async fn answer_assistance<S: RuntimeStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<AssistanceReply>,
+) -> Reply {
+    store
+        .answer_assistance(p.human, id, input.step, input.completed)
+        .await?;
+    Ok(Json(json!({"id":id})))
+}
+
 pub fn owner_tasks<S>(store: Arc<S>) -> Router
 where
     S: CredentialStore + DeliveryStore + TaskStore + RuntimeStore + ProfileStore + 'static,
@@ -1404,6 +1430,8 @@ where
             "/employments/{id}/work-profile",
             get(owner_profile::<S>).put(update_profile::<S>),
         )
+        .route("/assistance", get(assistance_requests::<S>))
+        .route("/jobs/{id}/assistance", post(answer_assistance::<S>))
         .route("/meetings/turn", post(opening_turn::<S>))
         .route(
             "/requirements/{id}/versions/{version}",

@@ -30,7 +30,7 @@ def learning_topics(topics):
 def model_turn(exe, env, stop, instruction, material):
     if stop.is_set():
         raise TrainingError("培训已停止")
-    with tempfile.TemporaryDirectory(prefix="role-study-") as work:
+    with tempfile.TemporaryDirectory(prefix="role-study-", dir=env.get("RUNTIME_DSH_TEMP_ROOT")) as work:
         child_env = dict(env, RUNTIME_DSH_WORKSPACE_ROOT=work, RUNTIME_TIMEOUT_SECONDS="360",
                          RUNTIME_CONCURRENCY="1", RUST_LOG="error")
         child_env.pop("DATABASE_URL", None)
