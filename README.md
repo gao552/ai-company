@@ -240,7 +240,17 @@ Harness 用提示词说明身份、职责、当前事实、制度和可用操作
 
 ## 本地自主测试台
 
-Windows 双击 [启动测试台.cmd](启动测试台.cmd)，或在仓库根目录运行 `python -X utf8 apps/lab/room.py`，打开 [测试台](http://127.0.0.1:8765/)。需要 Python 3.10+、Cargo、PostgreSQL 16+ 命令行工具以及可用的内网模型网关。使用 `HHH_API_KEY` 或本机已有的网关凭据。只打开页面不会调用模型。
+Windows 双击 [启动测试台.cmd](启动测试台.cmd)，或在仓库根目录运行 `python -X utf8 apps/lab/room.py`，打开 [测试台](http://127.0.0.1:8765/)。需要 Python 3.10+、Cargo 和 PostgreSQL 16+ 命令行工具。只打开页面不会调用模型。
+
+### 选择 DSH 或 Codex
+
+1. 新建公司时，在右侧「新公司默认运行环境」选择 DSH 或 Codex。打开已有公司时，在公司卡片上确认默认值。旧存档沿用原设置，仍可选内置 Rust 模式。
+2. 同一家公司可以混用 DSH 和 Codex。在招聘前给岗位选择运行环境，培训、盲考和入职后的工作沿用该选择。暂停培训后可以调整，继续培训时生效。
+3. 在「在职员工」中选择 DSH、Codex 或「跟随公司」。修改从下一轮调度生效，本轮交付和自评使用同一运行环境。跨环境恢复保留已保存的工作文件、制品和 Git 引用，重新建立模型会话。任职变更后需要为新任职重新选择。环境不可用时会报错，平台不会自动改派给另一个模型。
+
+**DSH** 使用原有 Desktop 和网关配置，按现有部署使用本机登录或 `HHH_API_KEY`。**Codex** 使用本机 [Codex CLI](https://learn.chatgpt.com/docs/app-server) 的登录，单独运行时无需 DSH 和内网网关。先用运行测试台的账号执行 `codex login`。测试台会查找 PATH 和 Windows 桌面安装，也可以在本机配置文件中指定 `RUNTIME_CODEX_EXE`。需要独立的登录和历史记录时，将 `RUNTIME_CODEX_HOME` 指向已单独登录的 Codex 目录。凭据由 CLI 管理。
+
+Codex 会议、规划、培训和自评在独立的无工具会话中运行。培训实践和资料检索仍由平台执行。验收仅增加读取交付快照的工具。执行和工程整合使用任务工作区及获准的团队目录。命令默认断网，Windows 使用 MXC。DSH 的完全访问设置不授予 Codex。当前适配器依赖 [隔离工具会话](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#isolated-dynamic-tools-experimental) 和命名权限配置，CLI 版本不支持时会停止对应工作。
 
 ### 先成立公司，再承接项目
 
@@ -757,12 +767,16 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 
 ## Rust 员工 Harness
 
-[工具循环](crates/harness/src/lib.rs) 由 Rust 调度器驱动。应用迁移至 `0018_delivery_events.sql` 后，带 `brief` 的叶子任务进入 Execute 时可以在同一工作会话中调用工具、读取工具结果、继续工作。会议、规划、验收、整合、总结和旧任务不加载这一组工具。模型网关仍由 `RUNTIME_MODEL_URL` 启用，未配置时只入队，不发送模型请求。请使用支持 OpenAI Chat Completions 非流式函数调用的可信网关。
+[工具循环](crates/harness/src/lib.rs) 由 Rust 调度器驱动。应用迁移至 `0018_delivery_events.sql` 后，带 `brief` 的叶子任务进入 Execute 时可以在同一工作会话中调用工具、读取工具结果、继续工作。会议、规划、验收、整合、总结和旧任务不加载这一组工具。DSH 与内置模式由 `RUNTIME_MODEL_URL` 启用，未配置时只入队。Codex 直接通过本机 app-server 工作。请使用支持 OpenAI Chat Completions 非流式函数调用的可信网关。
 
 | 配置 | 行为 |
 |---|---|
 | `RUNTIME_HARNESS=files` | 默认。列目录、读取、写入、精确编辑、文本搜索、按授权读取共享文件、查看图片 |
 | `RUNTIME_HARNESS=docker` | 增加 Python 和 Shell。服务进程需要可用的 Docker CLI 及引擎 |
+| `RUNTIME_HARNESS=codex` | 启动本机 Codex app-server 作为公司默认运行环境，使用标准输入输出通信 |
+| `RUNTIME_HARNESS_BINDINGS` | 可选，指向按任职 UUID 分配 DSH 或 Codex 的 JSON 文件，例如 `{"任职UUID":"codex"}`。测试台自动维护公司目录下的 `state/employee_harnesses.json`。独立启动服务时，需同时配置所用的两套运行环境 |
+| `RUNTIME_CODEX_EXE` / `RUNTIME_CODEX_HOME` | 可选，指定 CLI 可执行文件和独立的 Codex 配置目录 |
+| `RUNTIME_CODEX_MODEL` / `RUNTIME_CODEX_REASONING_EFFORT` | 可选，指定 Codex 模型和推理强度，留空沿用 CLI 默认值 |
 | `RUNTIME_HARNESS=dsh` | 接入本机 DeepSeek Harness（DSH Desktop）。会议和规划使用无工具 ACP 池，验收使用只读快照 ACP 池，一线执行和工程整合走 headless 模式，权限见下方设置 |
 | `RUNTIME_HARNESS=off` | 关闭工具，使用原有纯文本执行 |
 | `RUNTIME_DSH_EXE` | 可选，dsh 模式下显式指定 `DSH Desktop.exe` 路径；留空时自动从 `%APPDATA%\dsh-desktop` 探测 |
@@ -802,7 +816,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 
 ### 自主交付（H07）
 
-应用迁移至 [0018](migrations/0018_delivery_events.sql) 并配置模型网关后，所有者在 `POST /owner/v1/tasks` 中将 `"autonomous":true` 与 `brief`、`candidate`、`objective`、`criteria` 一起提交。省略该字段时沿用手动流程。子任务继承根任务的选择。
+应用迁移至 [0018](migrations/0018_delivery_events.sql) 并启用员工运行环境后，所有者在 `POST /owner/v1/tasks` 中将 `"autonomous":true` 与 `brief`、`candidate`、`objective`、`criteria` 一起提交。省略该字段时沿用手动流程。子任务继承根任务的选择。
 
 1. 调度器按任务状态自动接单。需要启动会时，负责人和在职直属员工各发言一次，系统汇总为纪要。负责人根据当前团队和任务说明分派工作包，缺人时仍需处理增员申请。启动会按 H08 自动预约。
 2. 规划可以用 `"depends_on":[0]` 表示等待第一个工作包验收通过，索引从 0 开始，只能引用前面的包。依赖限制该包的执行和整合，允许负责人提前规划、招聘。跨包传值时，在下游包声明 `"bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]`。两包都要有 brief，source 指向前面的包，output 必须是该包声明的交付项。类型支持 integer 和 text。execute 阶段的输入在上游验收后提供给执行人，整包转派时一并传递。需要并行制作、最后填数时用 integrate，无需再加 depends_on。
@@ -836,7 +850,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 ```
 
 - 支持启动会 `kickoff`、协调会 `coordination`、交付会 `delivery` 和临时会议 `ad_hoc`。预约必须在未来，回复和取消仅限会前。待回复邀请也会占用时段。任一参会人发生时间重叠或前后间隔不足 5 分钟时，整笔预约返回 HTTP 409。
-- 普通预约在时段内由调度器为发起人和已确认且在职的来宾各安排一轮发言。无人确认时不启动。会议在下一次取工作时优先，不中断已经发出的模型请求。重复轮询不会重复派发，过期后不再启动发言。需要配置模型网关。
+- 普通预约在时段内由调度器为发起人和已确认且在职的来宾各安排一轮发言。无人确认时不启动。会议在下一次取工作时优先，不中断已经发出的模型请求。重复轮询不会重复派发，过期后不再启动发言。需要启用员工运行环境。
 - H07 强制启动会由调度器为负责人和任务所属团队的直属正式成员寻找最早的共同空档，预留 15 分钟，自动确认。发言完成后登记纪要再派单。提前结束时按纪要登记时间释放剩余时段，5 分钟间隔从实际结束时算起。普通预约不会替代强制启动会。普通预约在全体发言完毕后也会提前结束。
 
 ### 自主会议与项目迭代
@@ -922,7 +936,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 | 配置 | 默认值 | 用途 |
 |---|---|---|
 | RUNTIME_MODEL_URL | 空 | 完整 HTTP Chat Completions 接口地址，只用于受信任的本地或内网网关，HTTP 本身不加密 |
-| RUNTIME_MODEL | 空 | 开启推理时指定模型名 |
+| RUNTIME_MODEL | 空 | 通过网关推理时指定模型名 |
 | RUNTIME_MODEL_KEY | 空 | 可选 Bearer 凭据，避免写入仓库 |
 | RUNTIME_CONCURRENCY | 2 | 共享槽位数 |
 | RUNTIME_SLICE_SECONDS | 300 | 员工连续决策时间，已发出的请求可跨片完成 |

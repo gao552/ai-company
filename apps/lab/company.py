@@ -68,12 +68,14 @@ class CompanyLifecycle:
 
     def _configure(self, harness):
         chosen = (harness or self.harness).strip()
-        if chosen not in ("dsh", "files", "off"):
+        if chosen not in ("dsh", "codex", "files", "off"):
             raise ValueError("不支持的执行环境")
         if os.name == "nt":
             import ctypes
             if ctypes.windll.shell32.IsUserAnAdmin():
                 raise RuntimeError("请用普通用户启动测试台")
+        if chosen == "codex" and not self.codex_exe:
+            raise ValueError("未找到 Codex CLI，请安装或配置 RUNTIME_CODEX_EXE")
         self.harness = chosen
 
     def _select_company(self, key):
@@ -323,10 +325,11 @@ class CompanyLifecycle:
         self.sync_leaders()
         if self.leaders_ready():
             raise ValueError("负责人已经全部到岗")
-        if not self.onboarding.env.get("RUNTIME_MODEL_URL"):
+        if self.harness != "codex" and not self.onboarding.env.get("RUNTIME_MODEL_URL"):
             raise ValueError("公司已保存。请配置模型网关凭据并重新打开公司后再培训。")
-        self.check_dsh_gateway()
         vacancies = self.staffing[1:] if self.director else self.staffing[:1]
+        self.check_dsh_gateway("hire:" + s["id"] for s in vacancies
+                               if not s.get("employment") and (not retry or s["id"] == retry))
         queued = False
         for seat in vacancies:
             if seat.get("employment") or (retry and seat["id"] != retry):

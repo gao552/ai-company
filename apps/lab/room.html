@@ -27,8 +27,14 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 #files details{padding-left:12px}#files button{white-space:normal;display:block;text-align:left;width:100%;overflow-wrap:anywhere}#files small{display:block}
 #preview{white-space:pre-wrap;margin-top:12px}#preview img,#preview video,#preview audio{max-width:100%;max-height:38vh}
 @media(max-width:650px){.versionGrid{grid-template-columns:minmax(0,1fr)}#files{max-height:22vh}}
+.runtimePick{font-size:12px;padding:5px 7px;border-radius:7px;max-width:136px}
+.person{flex-wrap:wrap}
+.person .runtimePick{margin-left:38px;order:5;max-width:calc(100% - 40px);flex:1 1 70%}
+.runtimeRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.runtimeRow small{margin-right:auto}
+#runtimeHint{display:block;margin-top:12px}
 </style>
-<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span id="modelBadge" class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>关闭公司</button></div></div></header>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span id="modelBadge" class="model muted">本地运行</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>关闭公司</button></div></div></header>
 <main class="wrap">
 <div class="intro between"><div><h1 id="heading">主持启动会</h1><p id="subtitle">可以先分别征询意见、按需开会，再决定何时派工。</p></div><nav id="stepsNav"><span id="n1" class="active"><i>1</i>启动会</span><b></b><span id="n2"><i>2</i>自主执行</span><b></b><span id="n3"><i>3</i>交付验收</span></nav></div>
 <div id="error" hidden></div>
@@ -116,7 +122,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 </section>
 <aside>
 <div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">方案未定时可以继续征询或讨论。正式派工需先听取本轮总结，再由你确认交付要求。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
-<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
+<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><small id="runtimeHint" hidden>按员工选择运行环境。修改从下一轮生效，已开始的工作继续使用原设置。</small><div id="org"><label for="harness">新公司默认运行环境</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="codex">Codex（本机 CLI）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
 <div class="card" id="companiesCard" hidden><h2>打开公司</h2><div id="companies"></div></div>
 <div class="card" id="archiveCard" hidden><h2>项目归档</h2><div id="history"></div><button id="archive" class="bare">归档并返回公司</button></div>
 <div class="card" id="projectsCard" hidden><div class="between panelTitle"><h2>旧版项目</h2><small id="projectsCount"></small></div><div id="projectsList"></div></div>
@@ -204,6 +210,32 @@ function departmentList(){
    return {department,title,skills,name};
  });
 }
+const runtimeName=id=>({dsh:'DSH',codex:'Codex',files:'Rust files',off:'纯文本'})[id]||'默认';
+const mixed=()=>['codex','dsh'].includes(state.harness);
+function runtimeOptions(current,inherit=false){
+ const choices=inherit?['','dsh','codex']:['dsh','codex','files'];
+ if(current==='off')choices.push('off');
+ return choices.map(id=>{
+  const disabled=(id==='dsh'&&state.dsh_available===false)||(id==='codex'&&state.codex_available===false);
+  return '<option value="'+id+'"'+(id===current?' selected':'')+(disabled?' disabled':'')+'>'+
+    (id?runtimeName(id):'跟随公司 · '+runtimeName(state.harness))+(disabled?'（不可用）':'')+'</option>';
+ }).join('');
+}
+function runtimePicker(id,label,candidate=false){
+ if(!mixed())return '';
+ const key=(candidate?'hire:':'')+id;
+ return '<select class="runtimePick" aria-label="'+esc(label)+'的运行环境" data-'+(candidate?'candidate':'employee')+'="'+esc(id)+'">'+runtimeOptions(state.harness_bindings?.[key]||'',true)+'</select>';
+}
+document.addEventListener('change',async e=>{
+ const el=e.target;
+ if(!el.matches('select.runtimePick[data-employee],select.runtimePick[data-candidate]'))return;
+ const key=(el.dataset.candidate?'hire:':'')+(el.dataset.candidate||el.dataset.employee);
+ const harness=el.value;
+ el.value=state.harness_bindings?.[key]||'';
+ if(busy)return;
+ el.disabled=true;
+ try{await act('employee-harness',{...el.dataset,harness})}finally{el.disabled=false}
+});
 function people(){
  const preview=state.phase==='idle', roster=preview?[...departmentList().map(x=>['',{name:x.name||x.title||x.department+'负责人'}]),['p',{name:$('chiefName').value||$('chief').value||'公司总负责人'}]]:Object.entries(state.people||{});
  if(state.phase==='meeting')roster.sort(([a],[b])=>Number(a===state.director)-Number(b===state.director));
@@ -211,7 +243,7 @@ function people(){
  txt('count',list.length+' 人');
  render('people',list.map(([id,p],i)=>{
   const j=state.jobs?.find(j=>j.employment_id===id&&j.current&&['ready','queued','failed'].includes(j.state));
-  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'拟招聘':j?.state==='queued'?'等待发言':j?esc(title(j.purpose))+(j.state==='failed'?'失败':''):'空闲')+'</small>'+(!preview&&i?'<button class="link" data-work="'+esc(id)+'" aria-label="'+esc(p.name)+'的工作安排">安排</button>':'')+'</div>'}).join(''));
+  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'拟招聘':j?.state==='queued'?'等待发言':j?esc(title(j.purpose))+(j.state==='failed'?'失败':''):'空闲')+'</small>'+(!preview&&i?runtimePicker(id,p.name)+'<button class="link" data-work="'+esc(id)+'" aria-label="'+esc(p.name)+'的工作安排">安排</button>':'')+'</div>'}).join(''));
  if(!preview){
   const ids=(state.staffing||[]).map(s=>s.employment).filter(id=>state.people[id]);
   for(const [id] of roster)if(!ids.includes(id))ids.push(id);
@@ -262,7 +294,8 @@ function drawTraining(records,jobs){
    '<div class="task"><b>'+esc(book?.standards[i]?.name)+' · '+esc(v.grade)+'</b>'+info(v.evidence+'\n改进　'+v.improvement)+'</div>').join('')+'</details>').join(''):'';
   return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
    (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'所有者')+'正在等待到岗'))+
-   '<small>第 '+t.attempt+' 次培训'+(t.score?' · 辨别题 '+esc(t.score):'')+'</small>'+
+   (resumable?runtimePicker(t.id,t.title,true):'')+
+   '<small>第 '+t.attempt+' 次培训'+(t.harness?' · '+runtimeName(t.harness):'')+(t.score?' · 辨别题 '+esc(t.score):'')+'</small>'+
    graph+(sources?'<details data-key="'+t.id+'"><summary>学习资料与岗位手册</summary>'+sources+details+'</details>':'')+
    (exam?'<details data-key="exam-'+t.id+'"><summary>查看考核结果</summary>'+exam+'</details>':'')+reviews+
    controls+'</div>';
@@ -478,10 +511,14 @@ function draw(){
  const done=root?.state==='completed',review=root?.state==='submitted';
  if(state.harness&&!harnessSynced){$('harness').value=state.harness;harnessSynced=true}
  if(state.dsh_available===false){const opt=$('harness').querySelector('option[value="dsh"]');if(opt){opt.disabled=true;opt.textContent='DeepSeek Harness（未检测到本地 DSH Desktop）'}}
- txt('modelBadge','DeepSeek V4.1 Flash · 高思考 · '+(($('harness').value||state.harness)==='dsh'?'DSH Desktop（全阶段）':'Rust files'));
+ if(state.codex_available===false){const opt=$('harness').querySelector('option[value="codex"]');opt.disabled=true;opt.textContent='Codex（未检测到 CLI）'}
+ const current=idle?$('harness').value:state.harness;
+ const assigned=!idle&&mixed()?Object.values(state.harness_bindings||{}):[];
+ txt('modelBadge',(idle?'新公司默认 · ':'公司默认 · ')+runtimeName(current)+(assigned.some(v=>v!==current)?' · 混用中':''));
+ show('runtimeHint',!idle&&mixed());
  txt('heading',idle?'组建或打开公司':company?state.company_name:running?(done?'交付完成':review?'验收交付':'观察执行'):'征询与讨论');
  txt('subtitle',idle?'公司独立保存组织、人员和培训记录，可持续承接项目。':company?(state.ready?'负责人已到岗，勾选人员后即可征询意见或发起讨论。':'完成招聘与考核后方可召开首次会议。'):running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
- const host=(idle?$('harness').value:state.harness)==='dsh'&&state.permission_mode==='danger-full-access';
+ const host=(current==='dsh'||assigned.includes('dsh'))&&state.permission_mode==='danger-full-access';
  show('hostNotice',host);
  txt('hostRoot',(idle?'工作目录　':company?'当前公司　':'当前项目　')+(state.project_root||state.company_root||state.projects_root||''));
  txt('live',idle?'未启动':company?(state.ready?'公司运行中':'筹建中'):done?'已完成':review?'待你验收':assistance.length?'待你协助':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'征询与讨论':'实验中');
@@ -508,7 +545,7 @@ function draw(){
   txt('qualified',filled+' / '+seats.length+' 已到岗');
   render('seats',seats.map(s=>{
    const t=records.find(r=>r.id===s.id);
-   return '<div class="task between"><b>'+esc(s.title)+'</b><span class="label">'+esc(s.employment?'已到岗':t?.state==='failed'?'待重试':t?.stage||'待招聘')+'</span></div>';
+   return '<div class="task between"><b>'+esc(s.title)+'</b>'+(!s.employment&&!t?runtimePicker(s.id,s.title,true):'')+'<span class="label">'+esc(s.employment?'已到岗':t?.state==='failed'?'待重试':t?.stage||'待招聘')+'</span></div>';
   }).join(''));
   show('startHiring',!state.ready&&!records.some(t=>t.leader&&['training','pausing','paused'].includes(t.state)));
  }
@@ -538,7 +575,7 @@ function draw(){
  drawUsage(jobs);
  if(idle){
   txt('foot','项目根目录　'+(state.projects_root||'')+'　·　仅在本机运行');
-  render('companies',(state.companies||[]).map(c=>'<div class="task"><h3>'+esc(c.company_name)+'</h3><small>'+esc(c.project_id||'无当前项目')+' · '+esc(c.updated_at)+'</small><div class="actions"><button data-company="'+esc(c.company_id)+'" class="primary">打开公司</button></div></div>').join(''));
+  render('companies',(state.companies||[]).map(c=>'<div class="task"><h3>'+esc(c.company_name)+'</h3><small>'+esc(c.project_id||'无当前项目')+' · '+esc(c.updated_at)+'</small><div class="runtimeRow"><small>公司默认</small><select aria-label="'+esc(c.company_name)+'的默认运行环境" class="runtimePick">'+runtimeOptions(c.harness||state.harness)+'</select><button data-company="'+esc(c.company_id)+'" class="primary">打开公司</button></div></div>').join(''));
   const list=state.projects||[];
   show('projectsCard',list.length>0);
   txt('projectsCount',list.length+' 个');
@@ -548,7 +585,7 @@ function draw(){
  show('projectsCard',false);
  txt('foot',(state.company_name||'旧版项目')+'　·　'+(state.project_root||state.company_root||state.folder)+'　·　关闭后可恢复');
  drawTraining(company?records:records.filter(t=>!t.leader),jobs);
- const requests=unprocessed.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' · '+esc(r.department)+' · '+esc(({concept:'概念阶段',daily:'日常工作',task:'任务补员'})[r.origin]||'员工申请')+'</p>'+info('招聘原因　'+r.reason+'\n岗位职责　'+(r.responsibilities||r.skills)+'\n能力要求　'+r.skills)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并开始培训</button></div></div>').join('');
+ const requests=unprocessed.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' · '+esc(r.department)+' · '+esc(({concept:'概念阶段',daily:'日常工作',task:'任务补员'})[r.origin]||'员工申请')+'</p>'+info('招聘原因　'+r.reason+'\n岗位职责　'+(r.responsibilities||r.skills)+'\n能力要求　'+r.skills)+runtimePicker(r.id,r.title,true)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并开始培训</button></div></div>').join('');
  if(!running){render('todo',requests);show('todo',!!requests)}
  if(company)return;
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
@@ -595,7 +632,7 @@ function draw(){
  }
  for(const d of dialogues)if(d.closed)events.push([d.closed,name(d.host)+' · 自主会议结束',d.topic,d.conclusion]);
  for(const m of state.meetings)events.push([m.start,'会议排期',m.topic+' · '+stamp(m.start)+' – '+stamp(m.end),'']);
- const tools={view_image:'查看预览',read_image:'查看图片',read_file:'读取文件',read:'读取文件',write_file:'写入文件',write:'写入文件',edit_file:'编辑文件',edit:'编辑文件',search_files:'搜索文件',grep:'搜索内容',glob:'查找文件',read_shared_file:'读取共享文件',list_files:'列出文件',pwsh:'执行 PowerShell',bash:'执行命令'};
+ const tools={read_evidence:'查阅验收快照',commandExecution:'执行命令',fileChange:'修改文件',imageView:'查看图片',view_image:'查看预览',read_image:'查看图片',read_file:'读取文件',read:'读取文件',write_file:'写入文件',write:'写入文件',edit_file:'编辑文件',edit:'编辑文件',search_files:'搜索文件',grep:'搜索内容',glob:'查找文件',read_shared_file:'读取共享文件',list_files:'列出文件',pwsh:'执行 PowerShell',bash:'执行命令'};
  for(const t of state.tools||[]){
   const job=byId[t.job];if(job)events.push([t.time,name(job.employment_id)+' · '+esc(tools[t.tool]||t.tool),'第 '+t.step+' 轮 · '+t.tool,'']);
  }
@@ -830,7 +867,7 @@ async function inspectFile(f){
 }
 document.addEventListener('click',async e=>{
  const b=e.target.closest('button');if(!b)return;
- if(b.dataset.company)act('open-company',{company_id:b.dataset.company});
+ if(b.dataset.company)act('open-company',{company_id:b.dataset.company,harness:b.parentElement.querySelector('select').value});
  if(b.dataset.open)act('open',{project_id:b.dataset.open,harness:$('harness').value});
  if(b.dataset.hire){
    const id=b.dataset.hire,action=b.dataset.a;

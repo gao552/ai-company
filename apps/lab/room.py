@@ -13,7 +13,7 @@ sys.path[:0] = [str(HERE), str(ROOT / "tests"), str(ROOT / "dsh-poc")]
 import materials
 import deliveries
 from training import Onboarding
-from company import CompanyLifecycle
+from company import CompanyLifecycle, read_json, save_json
 from e2e import build_server, free_port
 from gateway_proxy import load_hhh_key
 
@@ -87,6 +87,7 @@ def load_lab_settings(path=ROOT / ".env.lab.local.json"):
         return
     settings = json.loads(path.read_text(encoding="utf-8-sig"))
     allowed = {"AI_COMPANY_PROJECTS_ROOT", "LAB_HARNESS", "LAB_DSH_DESKTOP",
+               "RUNTIME_CODEX_EXE", "RUNTIME_CODEX_HOME", "RUNTIME_CODEX_MODEL", "RUNTIME_CODEX_REASONING_EFFORT",
                "RUNTIME_DSH_EXE", "RUNTIME_DSH_BIN_JS", "RUNTIME_DSH_PERMISSION_MODE",
                "LAB_CHROME_GOOGLE_LOGIN", "LAB_FFMPEG", "RUNTIME_SANDBOX_IMAGE",
                "LAB_LEARNING_TURNS", "LAB_STUDY_SEARCH"}
@@ -101,6 +102,28 @@ def load_lab_settings(path=ROOT / ".env.lab.local.json"):
         return
     for key, value in settings.items():
         os.environ.setdefault(key, value)
+
+
+def codex_executable():
+    configured = os.environ.get("RUNTIME_CODEX_EXE", "").strip()
+    if configured:
+        path = Path(configured)
+        return str(path.resolve()) if path.is_file() else None
+    exe = shutil.which("codex.exe" if os.name == "nt" else "codex")
+    if exe or os.name != "nt":
+        return exe
+    # Explorer launches need not inherit the desktop app's private PATH.
+    try:
+        lookup = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                 "(Get-AppxPackage -Name OpenAI.Codex).InstallLocation"],
+                                capture_output=True, timeout=6, creationflags=HIDDEN, text=True)
+        for folder in lookup.stdout.splitlines():
+            path = Path(folder.strip()) / "app" / "resources" / "codex.exe"
+            if path.is_absolute() and path.is_file():
+                return str(path)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        pass
+    return None
 
 
 def detect_dsh_available():
@@ -142,6 +165,9 @@ class Lab(CompanyLifecycle):
         self.usage = {}
         self.onboarding = None
         self.dsh_available = detect_dsh_available()
+        self.codex_exe = codex_executable()
+        self.bindings = {}
+        self.dsh_configured = False
         self.harness = os.environ.get("LAB_HARNESS", "dsh" if self.dsh_available else "files")
         self.permission_mode = os.environ.get("RUNTIME_DSH_PERMISSION_MODE", "").strip() or "workspace-write"
         if self.permission_mode not in ("read-only", "workspace-write", "danger-full-access"):
@@ -231,8 +257,10 @@ class Lab(CompanyLifecycle):
     def query(self, sql):
         return json.loads(self.pg("psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", sql=sql))
 
-    def check_dsh_gateway(self):
-        if self.harness != "dsh" or os.environ.get("LAB_DSH_DESKTOP") != "1":
+    def check_dsh_gateway(self, participants):
+        if os.environ.get("LAB_DSH_DESKTOP") != "1":
+            return
+        if not any(self.bindings.get(key, self.harness) == "dsh" for key in participants):
             return
         # An SSH listener may accept TCP while its remote destination is down.
         conn = HTTPConnection("127.0.0.1", 18000, timeout=5)
@@ -251,9 +279,12 @@ class Lab(CompanyLifecycle):
         tmp = project_dir / "cache" / "tmp"
         endpoint = "http://127.0.0.1:18000/v1/chat/completions" if desktop else GATEWAY
         try:
-            key = "" if desktop else load_hhh_key()
+            if self.harness == "codex" and not self.dsh_available:
+                endpoint, key = "", ""
+            else:
+                key = "" if desktop else load_hhh_key()
         except (OSError, KeyError, RuntimeError):
-            if self.project_id:
+            if self.project_id and self.harness != "codex":
                 raise ValueError("请先配置模型网关凭据") from None
             endpoint, key = "", ""
         env = dict(
@@ -276,6 +307,7 @@ class Lab(CompanyLifecycle):
             AI_COMPANY_PROJECT_SOURCE=self.source if self.project_id else "",
             AI_COMPANY_ARTIFACTS_ROOT=str(project_dir / "artifacts"),
             RUNTIME_HARNESS=self.harness,
+            RUNTIME_WORKSPACE_ROOT=str(project_dir / "worktrees"),
             RUNTIME_DSH_WORKSPACE_ROOT=str(project_dir / "worktrees"),
             RUNTIME_DSH_TEMP_ROOT=str(tmp),
             TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp),
@@ -285,7 +317,19 @@ class Lab(CompanyLifecycle):
             RUNTIME_TIMEOUT_SECONDS="600",
             RUNTIME_CONCURRENCY="2",
         )
-        if self.harness == "dsh" and self.permission_mode == "danger-full-access":
+        self.dsh_configured = self.dsh_available and bool(endpoint)
+        if self.codex_exe:
+            env["RUNTIME_CODEX_EXE"] = self.codex_exe
+        env.pop("RUNTIME_HARNESS_BINDINGS", None)
+        if self.company_dir and self.harness in ("dsh", "codex"):
+            path = self.company_dir / "state" / "employee_harnesses.json"
+            if not path.exists():
+                save_json(path, {})
+            self.bindings = read_json(path)
+            if not isinstance(self.bindings, dict) or any(v not in ("dsh", "codex") for v in self.bindings.values()):
+                raise ValueError("员工运行环境存档无效")
+            env["RUNTIME_HARNESS_BINDINGS"] = str(path)
+        if (self.harness == "dsh" or (self.harness == "codex" and self.dsh_configured)) and self.permission_mode == "danger-full-access":
             tools = self.projects_root().resolve() / ".tools"
             (tools / "bin").mkdir(parents=True, exist_ok=True)
             env["AI_COMPANY_TOOLS_ROOT"] = str(tools)
@@ -318,7 +362,7 @@ class Lab(CompanyLifecycle):
     def _launch_server(self, exe, env, rotate_token=False):
         if self.onboarding is None:
             self.onboarding = Onboarding(self, LOCK, exe, env)
-        if self.harness == "dsh" and self.project_id:
+        if self.harness == "codex" or (self.harness == "dsh" and self.project_id):
             preflight = subprocess.run(
                 [exe, "preflight-sandbox"], cwd=ROOT, env=env,
                 creationflags=HIDDEN, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45
@@ -405,7 +449,7 @@ class Lab(CompanyLifecycle):
         self.trace_offset, self.tools, self.usage = 0, [], {}
         port = str(free_port())
         self.base = "http://127.0.0.1:" + port
-        desktop = self.harness == "dsh" and os.environ.get("LAB_DSH_DESKTOP") == "1"
+        desktop = self.harness in ("dsh", "codex") and os.environ.get("LAB_DSH_DESKTOP") == "1"
         env = self._build_runtime_env(workspace, port, self.pg_env["PGPORT"], self.pg_env["PGPASSWORD"], desktop)
         exe = self._prepare_server_binary(self.company_dir)
         self._launch_server(exe, env, rotate_token=not fresh)
@@ -444,7 +488,7 @@ class Lab(CompanyLifecycle):
     def snapshot(self):
         if self.phase == "idle":
             return {"phase": "idle", "people": {}, "rounds": [],
-                    "harness": self.harness, "dsh_available": self.dsh_available,
+                    "harness": self.harness, "dsh_available": self.dsh_available, "codex_available": bool(self.codex_exe),
                     "projects_root": str(self.projects_root()), "permission_mode": self.permission_mode,
                     "companies": self.list_companies(), "projects": self.list_persisted_projects()}
         if self.proc.poll() is not None:
@@ -508,7 +552,8 @@ class Lab(CompanyLifecycle):
                      staffing=self.staffing, ready=self.leaders_ready(), history=self.history,
                      project_id=self.project_id, project_root=str(self.project_dir) if self.project_dir else None,
                      requirement=self.requirement, director=lead, company_director=self.director,
-                     harness=self.harness, dsh_available=self.dsh_available, permission_mode=self.permission_mode)
+                     harness=self.harness, dsh_available=self.dsh_configured, permission_mode=self.permission_mode,
+                     codex_available=bool(self.codex_exe), harness_bindings=dict(self.bindings))
         (self.folder / "activity.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return state
 
@@ -546,7 +591,8 @@ class Lab(CompanyLifecycle):
                 or not all(isinstance(emp, str) and emp in self.people for emp in members)
                 or len(members) != len(set(members))):
             raise ValueError("请明确选择本次参与人员")
-        self.check_dsh_gateway()
+        lead = self.project_lead or body.get("project_lead") or self.director
+        self.check_dsh_gateway(members if consult else members + [lead])
         if self.phase == "company":
             # Opening and consultation recipients never acquire membership.
             initial = body.get("team_members", [])
@@ -606,7 +652,7 @@ class Lab(CompanyLifecycle):
             raise ValueError("请先召开启动会")
         elif not self.leaders_ready() or not self.snapshot()["can_release"]:
             raise ValueError("请等待本轮受邀人员发言和项目负责人总结完成。发言失败时请重新发送。")
-        self.check_dsh_gateway()
+        self.check_dsh_gateway([self.project_lead or self.director])
         goal, requirements = b["goal"].strip(), b["requirement"].strip()
         outputs = [s.strip() for s in b["outputs"].replace("，", ",").split(",") if s.strip()]
         if not goal or not outputs or not requirements or not b["criteria"].strip():
@@ -685,7 +731,44 @@ class Lab(CompanyLifecycle):
                     paused=ops.get("paused", False),
                     budget_reached=bool(ops.get("token_limit") and ops["tokens"] >= ops["token_limit"]))
 
+    def set_harness(self, key, choice, *, remove=None):
+        if self.harness not in ("dsh", "codex") or choice not in ("", "dsh", "codex"):
+            raise ValueError("请选择 DSH、Codex 或跟随公司")
+        if choice == "dsh" and not self.dsh_configured:
+            raise ValueError("请检查本地 DSH 安装与网关配置")
+        if choice == "codex" and not self.codex_exe:
+            raise ValueError("未找到 Codex CLI，请安装或配置 RUNTIME_CODEX_EXE")
+        updated = dict(self.bindings)
+        if remove:
+            updated.pop(remove, None)
+        if choice:
+            updated[key] = choice
+        else:
+            updated.pop(key, None)
+        save_json(self.company_dir / "state" / "employee_harnesses.json", updated)
+        self.bindings = updated
+
     def command(self, path, body):
+        if path == "/employee-harness":
+            if self.phase == "idle":
+                raise ValueError("请先打开公司")
+            if "candidate" in body:
+                key = str(uuid.UUID(body["candidate"]))
+                record = self.onboarding.records.get(key)
+                if record and record["state"] not in ("failed", "paused"):
+                    raise ValueError("培训期间不能调整，请先暂停培训")
+                if not any(r["id"] == key and not r.get("employment")
+                           for r in self.staffing + self.snapshot()["requests"]):
+                    raise ValueError("请选择待招聘岗位")
+                key = "hire:" + key
+            else:
+                key = str(uuid.UUID(body["employee"]))
+                self.refresh_people_from_db()
+                if key not in self.people:
+                    raise ValueError("请选择在职员工")
+            self.set_harness(key, body["harness"])
+            return self.snapshot()
+
         if path == "/monitor":
             return self.monitoring()
         if path == "/operations":
@@ -840,10 +923,14 @@ class Lab(CompanyLifecycle):
                 pass
         if self.server_exe and self.company_id and os.name == "nt":
             # Windows may briefly hold the executable after the last child exits.
-            try:
-                Path(self.server_exe).unlink(missing_ok=True)
-            except OSError:
-                pass
+            for attempt in range(12):
+                try:
+                    Path(self.server_exe).unlink(missing_ok=True)
+                    break
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32) or attempt == 11:
+                        break
+                    time.sleep(.1)
         self.__init__()
 
 

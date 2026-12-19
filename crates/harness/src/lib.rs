@@ -2,6 +2,7 @@
 //! the sandbox boundary. Never put the private transcript in public progress.
 pub mod acp;
 pub mod artifact_store;
+pub mod codex;
 pub mod dsh;
 pub mod git_repo;
 mod history;
@@ -13,6 +14,7 @@ mod sandbox;
 mod tools;
 pub mod vision;
 pub mod win_acl;
+mod workspace;
 
 pub use vision::{is_svg, preview};
 

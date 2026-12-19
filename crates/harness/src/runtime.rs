@@ -8,7 +8,7 @@ use crate::{
     git_repo::GitRef,
     Files,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -80,6 +80,8 @@ pub struct RuntimeSession {
     pub home_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_scope: Option<String>,
     #[serde(default)]
     pub usage_offset: u64,
     #[serde(default)]
@@ -215,12 +217,13 @@ pub trait AgentRuntime: Send + Sync {
 }
 
 /// Routes jobs to the appropriate local `AgentRuntime`.
-/// Today defaults to one configured runtime (e.g. DSH); structured so
-/// per-employee / per-position / per-department bindings (Codex, Antigravity,
-/// DSH) can be added without changing the server scheduler.
+/// The company default and an optional second backend can coexist in one
+/// scheduler. The owner can update employment bindings between steps.
 pub struct RuntimeRouter {
     default: Arc<dyn AgentRuntime>,
     overrides: HashMap<String, Arc<dyn AgentRuntime>>,
+    bindings: Option<std::path::PathBuf>,
+    secondary_ready: tokio::sync::OnceCell<()>,
 }
 
 impl RuntimeRouter {
@@ -228,6 +231,8 @@ impl RuntimeRouter {
         Self {
             default,
             overrides: HashMap::new(),
+            bindings: None,
+            secondary_ready: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -236,10 +241,113 @@ impl RuntimeRouter {
         self
     }
 
+    pub fn with_bindings(mut self, path: std::path::PathBuf) -> Self {
+        self.bindings = Some(path);
+        self
+    }
+
+    /// Resolve once per scheduling step. Changing the owner's file cannot split
+    /// an execution and its assessment between providers. Never silently fall back.
+    pub fn for_employee(&self, employment: &str) -> Result<&dyn AgentRuntime> {
+        let Some(path) = &self.bindings else {
+            return Ok(self.default.as_ref());
+        };
+        let bindings: HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(path).context("无法读取员工运行环境设置")?)
+                .context("员工运行环境设置无效")?;
+        match bindings.get(employment) {
+            Some(name) if name != self.default.backend_id() => self
+                .overrides
+                .get(name)
+                .map(Arc::as_ref)
+                .context("指定的员工运行环境不可用，请检查 DSH 或 Codex 配置"),
+            _ => Ok(self.default.as_ref()),
+        }
+    }
+
+    pub async fn ensure_ready(&self, runtime: &dyn AgentRuntime) -> Result<()> {
+        if runtime.backend_id() != self.default.backend_id() {
+            self.secondary_ready
+                .get_or_try_init(|| async { runtime.preflight().await.map(|_| ()) })
+                .await?;
+        }
+        Ok(())
+    }
+
     pub fn resolve(&self, profile_key: Option<&str>) -> &dyn AgentRuntime {
         profile_key
             .and_then(|k| self.overrides.get(k))
             .map(Arc::as_ref)
             .unwrap_or(self.default.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Mock(&'static str);
+
+    #[async_trait]
+    impl AgentRuntime for Mock {
+        fn backend_id(&self) -> &'static str {
+            self.0
+        }
+        fn timeout_for(&self, _: CapabilityTier) -> Duration {
+            Duration::from_secs(1)
+        }
+        async fn run(
+            &self,
+            _: &mut RuntimeSession,
+            _: RuntimeRequest<'_>,
+            _: EventCallback<'_>,
+        ) -> Result<RuntimeOutcome> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn bindings_change_between_decisions_and_never_silently_fallback() {
+        let path = std::env::temp_dir().join(format!("routes-{}.json", uuid::Uuid::new_v4()));
+        let router = RuntimeRouter::new(Arc::new(Mock("dsh")))
+            .with_override("codex", Arc::new(Mock("codex")))
+            .with_bindings(path.clone());
+        assert!(router.for_employee("a").is_err());
+        std::fs::write(&path, r#"{"a":"codex"}"#).unwrap();
+        let active = router.for_employee("a").unwrap();
+        assert_eq!(router.for_employee("b").unwrap().backend_id(), "dsh");
+        std::fs::write(&path, r#"{"a":"dsh","b":"unknown"}"#).unwrap();
+        assert_eq!(active.backend_id(), "codex");
+        assert_eq!(router.for_employee("a").unwrap().backend_id(), "dsh");
+        assert!(router.for_employee("b").is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn backend_switch_carries_delivery_but_no_private_session() {
+        let original = RuntimeSession {
+            backend: "codex".into(),
+            external_session_id: Some("private".into()),
+            codex_scope: Some("scope".into()),
+            home_dir: Some("home".into()),
+            workspace_dir: Some("work".into()),
+            latest_manifest_id: Some("snapshot".into()),
+            files: Files::from([("work.txt".into(), "result".into())]),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&original).unwrap();
+        let migrated = RuntimeSession::from_bytes(&bytes, "dsh");
+        assert_eq!(migrated.files, original.files);
+        assert_eq!(migrated.latest_manifest_id, original.latest_manifest_id);
+        assert!(
+            migrated.external_session_id.is_none()
+                && migrated.home_dir.is_none()
+                && migrated.codex_scope.is_none()
+                && migrated.workspace_dir.is_none()
+        );
+        assert_eq!(
+            RuntimeSession::from_bytes(&bytes, "codex").external_session_id,
+            original.external_session_id
+        );
     }
 }

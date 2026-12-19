@@ -5,6 +5,7 @@ use ai_company_application::runtime::{Delegation, Job, Outcome, Rotation, Runtim
 use ai_company_domain::AgentId;
 use ai_company_harness::{
     artifact_store::{ArtifactRef, ArtifactStore, CaptureOptions, ManifestRef},
+    codex::CodexRuntime,
     dsh::{self, DshHarness},
     git_repo::{ConflictStrategy, GitRef, ProjectGitRepo, ReconstructionAuth},
     integration::{run_controlled_integration, IntegrationBranchInput, IntegrationWorkspaceConfig},
@@ -41,7 +42,7 @@ enum ExecutionHarness {
 }
 
 pub struct Settings {
-    endpoint: Uri,
+    endpoint: Option<Uri>,
     model: String,
     key: Option<String>,
     effort: Option<String>,
@@ -52,23 +53,31 @@ pub struct Settings {
     timeout: Duration,
 }
 
+fn gateway(url: &str) -> Result<Uri> {
+    let endpoint: Uri = url.parse().context("invalid RUNTIME_MODEL_URL")?;
+    ensure!(
+        endpoint.scheme_str() == Some("http")
+            && endpoint.host().is_some()
+            && !endpoint.authority().unwrap().as_str().contains('@'),
+        "use a trusted HTTP model gateway"
+    );
+    Ok(endpoint)
+}
+
 impl Settings {
     pub fn load() -> Result<Option<Self>> {
-        let Ok(url) = env::var("RUNTIME_MODEL_URL") else {
-            return Ok(None);
+        let mode = env::var("RUNTIME_HARNESS").unwrap_or_else(|_| "files".into());
+        let url = env::var("RUNTIME_MODEL_URL").unwrap_or_default();
+        let model = env::var("RUNTIME_MODEL").unwrap_or_default();
+        let endpoint = if mode == "codex" {
+            None
+        } else {
+            if url.trim().is_empty() {
+                return Ok(None);
+            }
+            ensure!(!model.trim().is_empty(), "RUNTIME_MODEL required");
+            Some(gateway(&url)?)
         };
-        if url.trim().is_empty() {
-            return Ok(None);
-        }
-        let endpoint: Uri = url.parse().context("invalid RUNTIME_MODEL_URL")?;
-        ensure!(
-            endpoint.scheme_str() == Some("http")
-                && endpoint.host().is_some()
-                && !endpoint.authority().unwrap().as_str().contains('@'),
-            "use a trusted HTTP model gateway"
-        );
-        let model = env::var("RUNTIME_MODEL").context("RUNTIME_MODEL required")?;
-        ensure!(!model.trim().is_empty(), "empty RUNTIME_MODEL");
         fn positive(name: &str, default: u64) -> Result<u64> {
             let n = env::var(name)
                 .map_or(Ok(default), |v| v.parse())
@@ -83,18 +92,39 @@ impl Settings {
             .ok()
             .filter(|s| !s.trim().is_empty());
         let key = env::var("RUNTIME_MODEL_KEY").ok().filter(|k| !k.is_empty());
-        let harness = match env::var("RUNTIME_HARNESS").as_deref().unwrap_or("files") {
+        let harness = match mode.as_str() {
             "off" => None,
-            "dsh" => Some(ExecutionHarness::Runtime(RuntimeRouter::new(Arc::new(
-                DshHarness::from_env(
-                    &url,
-                    model.clone(),
-                    key.clone(),
-                    effort.clone(),
-                    timeout,
-                    slots,
-                )?,
-            )))),
+            "dsh" | "codex" => {
+                let dsh = || -> Result<Arc<dyn AgentRuntime>> {
+                    gateway(&url)?;
+                    ensure!(!model.trim().is_empty(), "RUNTIME_MODEL required for DSH");
+                    Ok(Arc::new(DshHarness::from_env(
+                        &url,
+                        model.clone(),
+                        key.clone(),
+                        effort.clone(),
+                        timeout,
+                        slots,
+                    )?))
+                };
+                let codex =
+                    || -> Arc<dyn AgentRuntime> { Arc::new(CodexRuntime::from_env(timeout)) };
+                let mut router = RuntimeRouter::new(if mode == "dsh" { dsh()? } else { codex() });
+                if let Some(file) =
+                    env::var_os("RUNTIME_HARNESS_BINDINGS").filter(|v| !v.is_empty())
+                {
+                    router = router.with_bindings(file.into());
+                    if mode == "dsh" {
+                        router = router.with_override("codex", codex());
+                    } else if !url.is_empty() {
+                        match dsh() {
+                            Ok(backend) => router = router.with_override("dsh", backend),
+                            Err(e) => tracing::warn!(error=%e,"optional DSH runtime unavailable"),
+                        }
+                    }
+                }
+                Some(ExecutionHarness::Runtime(router))
+            }
             mode @ ("files" | "docker") => {
                 let image = if mode == "docker" {
                     Some(
@@ -352,7 +382,10 @@ minutes 是启动会记录，原任务约定和权限不变。
     }
 
     async fn exchange(&self, data: &Value) -> Result<Value> {
-        let uri = &self.endpoint;
+        let uri = self
+            .endpoint
+            .as_ref()
+            .context("HTTP model gateway disabled")?;
         let socket =
             TcpStream::connect((uri.host().unwrap(), uri.port_u16().unwrap_or(80))).await?;
         let (mut sender, conn) = http1::handshake(TokioIo::new(socket)).await?;
@@ -940,6 +973,9 @@ minutes 是启动会记录，原任务约定和权限不变。
         let git_repo = workspace::repository(job, Some(&session));
         let ws_path = session.workspace_dir.as_deref().map(PathBuf::from);
         let delivery_ctx = DeliveryContext {
+            shared_cwd: shared_dir.is_some()
+                && runtime.backend_id() == "dsh"
+                && env::var("RUNTIME_DSH_PERMISSION_MODE").as_deref() == Ok("danger-full-access"),
             files: &session.files,
             workspace_dir: ws_path.as_deref(),
             artifact_store: artifact_store.as_ref(),
@@ -999,30 +1035,43 @@ minutes 是启动会记录，原任务约定和权限不变。
         Ok((step, Some(serde_json::to_vec(&session)?)))
     }
 
-    fn dispatch_timeout(&self, job: &Job) -> Duration {
+    fn select_runtime(&self, job: &Job) -> Result<Option<&dyn AgentRuntime>> {
         if let Some(ExecutionHarness::Runtime(router)) = &self.harness {
-            return router.resolve(None).timeout_for(Self::job_tier(job));
+            return router.for_employee(&job.employment.to_string()).map(Some);
         }
-        self.timeout
+        Ok(None)
     }
 
-    async fn dispatch(&self, db: &Database, job: &Job) -> Result<(Step, Option<Vec<u8>>)> {
-        let (mut step, session) = self.perform(db, job).await?;
-        // Only autonomous deliveries have an output contract to assess.
+    async fn dispatch(
+        &self,
+        db: &Database,
+        job: &Job,
+        selected: Result<Option<&dyn AgentRuntime>>,
+    ) -> Result<(Step, Option<Vec<u8>>)> {
+        let selected = selected?;
+        if let (Some(ExecutionHarness::Runtime(router)), Some(runtime)) = (&self.harness, selected)
+        {
+            router.ensure_ready(runtime).await?;
+        }
+        let (mut step, session) = self.perform(db, job, selected).await?;
         if job.purpose == "execute" && step.outcome == Outcome::Done && delivery_keys(job).is_some()
         {
             let parsed_session = session
                 .as_deref()
                 .and_then(|bytes| serde_json::from_slice::<RuntimeSession>(bytes).ok());
-            self.assess_delivery(db, job, &mut step, parsed_session.as_ref())
+            self.assess_delivery(db, job, &mut step, parsed_session.as_ref(), selected)
                 .await?;
         }
         Ok((step, session))
     }
 
-    async fn perform(&self, db: &Database, job: &Job) -> Result<(Step, Option<Vec<u8>>)> {
-        if let Some(ExecutionHarness::Runtime(router)) = &self.harness {
-            let runtime = router.resolve(None);
+    async fn perform(
+        &self,
+        db: &Database,
+        job: &Job,
+        selected: Option<&dyn AgentRuntime>,
+    ) -> Result<(Step, Option<Vec<u8>>)> {
+        if let Some(runtime) = selected {
             let turn = self.runtime_turn(db, job, runtime);
             tokio::pin!(turn);
             loop {
@@ -1264,6 +1313,7 @@ fn compact_integrate_user_prompt(raw_user: &str) -> String {
 }
 
 struct DeliveryContext<'a> {
+    shared_cwd: bool,
     files: &'a ai_company_harness::Files,
     workspace_dir: Option<&'a std::path::Path>,
     artifact_store: Option<&'a ArtifactStore>,
@@ -1275,6 +1325,7 @@ struct DeliveryContext<'a> {
 impl<'a> DeliveryContext<'a> {
     fn inline(files: &'a ai_company_harness::Files) -> Self {
         Self {
+            shared_cwd: false,
             files,
             workspace_dir: None,
             artifact_store: None,
@@ -1510,11 +1561,7 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
             Some("manifest") => {
                 let candidate = if matches_kind(supplied, "manifest") {
                     Some(supplied.clone())
-                } else if workspace::team_path().is_some()
-                    && env::var("RUNTIME_DSH_PERMISSION_MODE").as_deref()
-                        == Ok("danger-full-access")
-                    && workspace::path_for(job).is_some()
-                {
+                } else if ctx.shared_cwd {
                     // The automatic snapshot covers the private task folder,
                     // which must never replace an explicitly shared deliverable.
                     None
@@ -1836,6 +1883,7 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
                 let git_repo = resolve_git_repo(None);
                 let empty = ai_company_harness::Files::new();
                 let ctx = DeliveryContext {
+                    shared_cwd: false,
                     files: &empty,
                     workspace_dir: None,
                     artifact_store: store.as_ref(),
@@ -1871,7 +1919,12 @@ async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<(
         let Some(_permit) = db.automation_permit(&job).await? else {
             break;
         };
-        let result = timeout(config.dispatch_timeout(&job), config.dispatch(db, &job)).await;
+        let selected = config.select_runtime(&job);
+        let limit = match selected.as_ref() {
+            Ok(Some(runtime)) => runtime.timeout_for(Settings::job_tier(&job)),
+            _ => config.timeout,
+        };
+        let result = timeout(limit, config.dispatch(db, &job, selected)).await;
         let (step, session) = match result {
             Ok(Ok(step)) => step,
             Ok(Err(error)) => {
@@ -1894,7 +1947,6 @@ async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<(
                 )
             }
             Err(_) => {
-                let limit = config.dispatch_timeout(&job);
                 tracing::warn!(job=%job.id, timeout_secs=limit.as_secs(), "model request timed out, pausing job");
                 let note = format!("执行超时（>{} 秒），已暂停等待处理。", limit.as_secs());
                 let progress = if job.progress.trim().is_empty() {
@@ -2158,6 +2210,7 @@ mod context_tests {
             Some(&repo)
         ));
         let ctx = DeliveryContext {
+            shared_cwd: false,
             files: &empty,
             workspace_dir: Some(&ws),
             artifact_store: Some(&store),
@@ -2322,6 +2375,7 @@ mod context_tests {
 
         let empty = ai_company_harness::Files::new();
         let ctx = DeliveryContext {
+            shared_cwd: false,
             files: &empty,
             workspace_dir: None,
             artifact_store: None,
@@ -2561,7 +2615,7 @@ mod context_tests {
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let settings = Settings {
-            endpoint: format!("http://{addr}/").parse().unwrap(),
+            endpoint: Some(format!("http://{addr}/").parse().unwrap()),
             model: "local".into(),
             key: None,
             effort: None,
@@ -2740,7 +2794,7 @@ mod context_tests {
         assignment["training"] = json!({"concepts":"本岗位手册"});
         job.prompt = assignment.to_string();
         let settings = Settings {
-            endpoint: "http://127.0.0.1/".parse().unwrap(),
+            endpoint: Some("http://127.0.0.1/".parse().unwrap()),
             model: "offline".into(),
             harness: None,
             key: None,
@@ -2861,7 +2915,7 @@ mod context_tests {
         .unwrap();
         let check = db.next_job(helper).await.unwrap().unwrap();
         let settings = Settings {
-            endpoint: "http://127.0.0.1/".parse().unwrap(),
+            endpoint: Some("http://127.0.0.1/".parse().unwrap()),
             model: "offline".into(),
             harness: None,
             key: None,
@@ -2941,7 +2995,7 @@ mod context_tests {
                 .unwrap()
         });
         let settings = Settings {
-            endpoint: format!("http://{addr}/").parse().unwrap(),
+            endpoint: Some(format!("http://{addr}/").parse().unwrap()),
             model: "mock".into(),
             key: None,
             effort: None,
@@ -3078,7 +3132,7 @@ mod context_tests {
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut settings = Settings {
-            endpoint: format!("http://{addr}/").parse().unwrap(),
+            endpoint: Some(format!("http://{addr}/").parse().unwrap()),
             model: "mock".into(),
             key: None,
             effort: Some("high".into()),
@@ -3155,13 +3209,13 @@ mod context_tests {
         assert_eq!(files[0]["files"]["demo.txt"], "测试");
         assert!(!files.to_string().contains("provider-state"));
         assert!(!files.to_string().contains("data:image"));
-        settings.endpoint = format!("http://{addr}/reject").parse().unwrap();
+        settings.endpoint = Some(format!("http://{addr}/reject").parse().unwrap());
         db.resume(employee, id).await.unwrap();
         run_slice(&db, &settings, agent).await.unwrap();
         let rejected = db.status(employee, id).await.unwrap().unwrap();
         assert_eq!(rejected.state, "waiting");
         assert!(rejected.progress.contains("image_url"));
-        settings.endpoint = format!("http://{addr}/").parse().unwrap();
+        settings.endpoint = Some(format!("http://{addr}/").parse().unwrap());
         assert_eq!(db.work_files(boss, task.id).await.unwrap(), json!([]));
         db.resume(employee, id).await.unwrap();
         run_slice(&db, &settings, agent).await.unwrap();
@@ -3324,7 +3378,7 @@ mod context_tests {
         let app = Router::new().route("/", post(gateway));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let settings = Settings {
-            endpoint: format!("http://{addr}/").parse().unwrap(),
+            endpoint: Some(format!("http://{addr}/").parse().unwrap()),
             model: "mock".into(),
             key: None,
             effort: None,

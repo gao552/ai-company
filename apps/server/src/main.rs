@@ -62,6 +62,7 @@ async fn main() -> Result<()> {
             .collect();
         let answer = model
             .assess(
+                None,
                 input["instruction"]
                     .as_str()
                     .context("missing instruction")?,
