@@ -71,8 +71,12 @@ impl Delegation {
             .collect();
         package["objective"] = context["objective"].clone();
         package["criteria"] = context["criteria"].clone();
-        package["brief"] =
+        let mut child =
             serde_json::json!({"refs":refs,"outputs":b["outputs"],"checks":b["checks"]});
+        if let Some(spec_refs) = b.get("spec_refs").filter(|v| v.is_array()) {
+            child["spec_refs"] = spec_refs.clone();
+        }
+        package["brief"] = child;
     }
 
     pub fn validate(

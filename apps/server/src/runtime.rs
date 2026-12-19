@@ -1356,6 +1356,7 @@ mod context_tests {
                     refs: vec!["a".into()],
                     outputs: vec!["demo.txt".into()],
                     checks: vec![],
+                    spec_refs: vec![],
                 }),
             )
             .await
@@ -1524,6 +1525,7 @@ mod context_tests {
                     refs: vec!["a".into()],
                     outputs: vec!["final".into()],
                     checks: vec![],
+                    spec_refs: vec![],
                 }),
                 true,
             )

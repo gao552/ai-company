@@ -413,6 +413,7 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
                     refs: vec!["math".into(), "scene".into()],
                     outputs: vec!["成品".into()],
                     checks: vec![],
+                    spec_refs: vec![],
                 }),
             )
             .await
@@ -571,6 +572,7 @@ async fn staffing_and_delivery_events() {
                 refs: refs.into_iter().map(str::to_owned).collect(),
                 outputs: vec![output.into()],
                 checks: vec![],
+                spec_refs: vec![],
             })
         };
         let upstream = owner

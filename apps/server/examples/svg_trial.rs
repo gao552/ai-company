@@ -140,6 +140,7 @@ async fn main() -> Result<()> {
             refs: keys.iter().map(|s| s.to_string()).collect(),
             outputs: vec![output.into()],
             checks: vec![],
+            spec_refs: vec![],
         })
     };
     let goal = "制作一张带有数学答案气泡的 SVG 插画";

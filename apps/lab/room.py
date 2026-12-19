@@ -567,8 +567,12 @@ class Lab:
         outputs = [s.strip() for s in b["outputs"].replace("，", ",").split(",") if s.strip()]
         if not goal or not outputs or not requirements or not b["criteria"].strip():
             raise ValueError("请补全任务、交付项和验收条件")
-        if len(set(outputs)) != len(outputs) or sum(map(len,outputs)) + len(goal) + len(b["criteria"]) > 2048:
-            raise ValueError("交付项不可重复，任务名称、交付项和验收条件合计最多 2048 字。")
+        if len(set(outputs)) != len(outputs):
+            raise ValueError("交付项不可重复。")
+        if len(goal) + len(b["criteria"]) > 2048:
+            raise ValueError("任务名称与基础验收条件合计最多 2048 字，工程细则请拆入需求正文或交付项。")
+        if len(outputs) > 256 or sum(map(len, outputs)) > 16384:
+            raise ValueError("交付项数量最多 256 项且合计最多 16384 字，大型工程请改用目录清单交付。")
         fragments = [{"key": f"part{i}", "text": s.strip()} for i, s in enumerate(requirements.splitlines()) if s.strip()]
         source = {"id": self.source, "version": 1}
         self.api(f"/owner/v1/requirements/{source['id']}/versions/1",

@@ -1,9 +1,19 @@
 //! Task-bound inputs. Only a human can select a source revision. Delegates
 //! select from the parent snapshot, with no lookup by global document ID.
+use crate::delivery::{valid_ref_id, valid_rel_path, valid_sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
+
+/// Tier 1: concise narrative summary (`objective` + `criteria`).
+pub const CORE_BRIEF_CHAR_LIMIT: usize = 2048;
+/// Tier 2: structured engineering deliverables (`outputs`) and technical checks (`checks`).
+pub const STRUCTURED_BRIEF_CHAR_LIMIT: usize = 16_384;
+pub const MAX_BRIEF_OUTPUTS: usize = 256;
+pub const MAX_BRIEF_CHECKS: usize = 128;
+/// Tier 3: external typed engineering references (`spec_refs`), outside Tier 1/2 char limits.
+pub const MAX_BRIEF_SPEC_REFS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +79,44 @@ pub struct Criterion {
     pub level: Level,
 }
 
+/// Compact typed reference attached to an engineering `brief` (Tier 3) so large
+/// specifications, baseline commits, manifests, or binary assets do not consume
+/// the core summary character budget or inline megabytes into prompts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BriefRef {
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl BriefRef {
+    pub fn valid(&self) -> bool {
+        let id_ok = match self.kind.as_str() {
+            "artifact" | "manifest" => valid_ref_id(&self.id),
+            "git_ref" => {
+                !self.id.is_empty()
+                    && self.id.len() <= 256
+                    && !self.id.contains("..")
+                    && !self.id.contains(['\\', '\0'])
+                    && !self.id.chars().any(|c| c.is_whitespace() || c.is_control())
+            }
+            "company_file" => Uuid::parse_str(&self.id).is_ok(),
+            "doc_path" => valid_rel_path(&self.id),
+            _ => false,
+        };
+        let label_ok = self.label.as_deref().is_none_or(|l| {
+            let trimmed = l.trim();
+            !trimmed.is_empty() && trimmed.chars().count() <= 200 && !l.contains('\0')
+        });
+        let sha_ok = self.sha256.as_deref().is_none_or(valid_sha256_hex);
+        id_ok && label_ok && sha_ok
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskBrief {
@@ -78,6 +126,8 @@ pub struct TaskBrief {
     pub outputs: Vec<String>,
     #[serde(default)]
     pub checks: Vec<Criterion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_refs: Vec<BriefRef>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,25 +136,50 @@ pub struct ResolvedBrief {
     pub inputs: Vec<Fragment>,
     pub outputs: Vec<String>,
     pub checks: Vec<Criterion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_refs: Vec<BriefRef>,
 }
 
 impl ResolvedBrief {
-    // Limit text introduced by the planner. The original inputs never count
-    // against this allowance and are never truncated.
+    // Tiered scope validation:
+    // - Tier 1 (`objective` + `criteria`): concise summary <= 2048 chars.
+    // - Tier 2 (`outputs` + `checks`): structured engineering list <= 16384 chars.
+    // - Tier 3 (`spec_refs`): external artifact/manifest/git_ref/file references
+    //   (never consume Tier 1/2 char limits).
+    // Original requirement fragments (`inputs`) never count against any allowance
+    // and are never truncated; excluded fragments must never be copied verbatim.
     pub fn validate_scope(
         &self,
         objective: &str,
         criteria: &str,
         available: &[Fragment],
     ) -> Result<(), &'static str> {
-        let additions: Vec<_> = [objective, criteria]
+        let core_chars = objective.chars().count() + criteria.chars().count();
+        if core_chars > CORE_BRIEF_CHAR_LIMIT {
+            return Err("目标与基础验收条件合计不能超过 2048 个字符，请精简摘要并将工程细则拆入交付项、补充检查或 spec_refs 引用。");
+        }
+        if self.outputs.len() > MAX_BRIEF_OUTPUTS || self.checks.len() > MAX_BRIEF_CHECKS {
+            return Err("交付项或补充验收条件数量超出上限，请使用目录清单或 spec_refs 引用。");
+        }
+        let structured_chars: usize = self
+            .outputs
+            .iter()
+            .map(|s| s.chars().count())
+            .chain(self.checks.iter().map(|c| c.text.chars().count()))
+            .sum();
+        if structured_chars > STRUCTURED_BRIEF_CHAR_LIMIT {
+            return Err("交付项与补充验收条件合计不能超过 16384 个字符，大型工程规范请改用 spec_refs 引用。");
+        }
+        if self.spec_refs.len() > MAX_BRIEF_SPEC_REFS || !valid_spec_refs(&self.spec_refs) {
+            return Err("spec_refs 引用格式无效、重复或超过数量上限。");
+        }
+
+        let additions: Vec<&str> = [objective, criteria]
             .into_iter()
             .chain(self.outputs.iter().map(String::as_str))
             .chain(self.checks.iter().map(|c| c.text.as_str()))
+            .chain(self.spec_refs.iter().filter_map(|r| r.label.as_deref()))
             .collect();
-        if additions.iter().map(|t| t.chars().count()).sum::<usize>() > 2048 {
-            return Err("目标、交付项和补充验收条件合计不能超过 2048 个字符，请引用原文。");
-        }
         for f in available {
             if !self.inputs.contains(f) && additions.iter().any(|s| s.contains(&f.text)) {
                 return Err("不能在工作说明中复制未选择的需求片段。");
@@ -112,6 +187,12 @@ impl ResolvedBrief {
         }
         Ok(())
     }
+}
+
+fn valid_spec_refs(refs: &[BriefRef]) -> bool {
+    let mut seen = HashSet::new();
+    refs.iter()
+        .all(|r| r.valid() && seen.insert((r.kind.as_str(), r.id.as_str())))
 }
 
 fn distinct(items: &[String]) -> bool {
@@ -130,9 +211,13 @@ impl TaskBrief {
     ) -> Result<ResolvedBrief, &'static str> {
         if !distinct(&self.refs)
             || !distinct(&self.outputs)
+            || self.outputs.len() > MAX_BRIEF_OUTPUTS
+            || self.checks.len() > MAX_BRIEF_CHECKS
             || self.checks.iter().any(|c| c.text.trim().is_empty())
+            || self.spec_refs.len() > MAX_BRIEF_SPEC_REFS
+            || !valid_spec_refs(&self.spec_refs)
         {
-            return Err("需求引用与交付项须非空且不重复，验收条件不能为空。");
+            return Err("需求引用、交付项、补充检查或 spec_refs 无效、重复或超限。");
         }
         let keys: HashSet<_> = self.refs.iter().collect();
         let inputs: Vec<_> = available
@@ -148,6 +233,7 @@ impl TaskBrief {
             inputs,
             outputs: self.outputs.clone(),
             checks: self.checks.clone(),
+            spec_refs: self.spec_refs.clone(),
         })
     }
 }
@@ -193,6 +279,23 @@ impl ContextBuilder {
                 lines.push(check.text.clone());
             }
         }
+        if !brief.spec_refs.is_empty() {
+            let formatted: Vec<String> = brief
+                .spec_refs
+                .iter()
+                .map(|r| {
+                    let mut entry = format!("[{}] {}", r.kind, r.id);
+                    if let Some(label) = &r.label {
+                        entry.push_str(&format!("（{label}）"));
+                    }
+                    if let Some(sha) = &r.sha256 {
+                        entry.push_str(&format!(" sha256={}", &sha[..12]));
+                    }
+                    entry
+                })
+                .collect();
+            lines.push(format!("工程参考引用：\n{}", formatted.join("\n")));
+        }
         let mut unique = HashSet::new();
         lines
             .into_iter()
@@ -213,6 +316,12 @@ struct ExecutionSnapshot {
     #[serde(default)]
     #[allow(dead_code)]
     output_kinds: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    resolved_inputs: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    rework_ref: Option<Value>,
 }
 
 pub struct ModelInput {
@@ -237,7 +346,7 @@ impl ContextBuilder {
         }
         Some(ModelInput {
             system: if snapshot.delivery_keys.is_some() {
-                r#"独立完成任务并自检。交付文件用交付项原名作为相对路径，系统仅提交同名文件。所有非文件交付项都必须在最终 JSON 的 outputs 中按原名填写文本或整数，包括要求交付的说明。progress 只写进度摘要，不能替代交付项。返回格式 {"progress":"已完成","outputs":{"交付项原名":"实际内容"}}，草稿不用提交。确实缺少必要输入且无法继续时，返回 {"action":"block","progress":"需要负责人解决的具体问题"}，无需轮询。"#
+                r#"独立完成任务并自检。交付文件用交付项原名作为相对路径，系统仅提交同名文件（二进制、大文件或目录清单由系统自动转为带校验值的制品/清单引用，无需内联二进制正文）。所有非文件交付项都必须在最终 JSON 的 outputs 中按原名填写文本、整数或约定引用对象，包括要求交付的说明。progress 只写进度摘要，不能替代交付项。返回格式 {"progress":"已完成","outputs":{"交付项原名":"实际内容"}}，草稿不用提交。确实缺少必要输入且无法继续时，返回 {"action":"block","progress":"需要负责人解决的具体问题"}，无需轮询。"#
             } else {
                 "独立完成以下任务，自主选择方法并自检。不得声称执行未提供的工具。"
             },
@@ -267,6 +376,7 @@ mod tests {
             refs: vec![key.into()],
             outputs: vec!["交付物".into()],
             checks: vec![],
+            spec_refs: vec![],
         };
         let parent = brief("a").resolve(&Source::initial(), &original).unwrap();
         assert!(child_brief(Some(&parent), Some(&brief("b"))).is_err());
@@ -282,6 +392,98 @@ mod tests {
             .is_err());
         assert!(child
             .validate_scope("画图", &"文".repeat(2048), &full.inputs)
+            .is_err());
+    }
+
+    #[test]
+    fn tiered_engineering_brief_allows_large_outputs_checks_and_spec_refs() {
+        let original = vec![
+            Fragment {
+                key: "game".into(),
+                text: "实现 Godot 2D 动作游戏原型".into(),
+            },
+            Fragment {
+                key: "secret".into(),
+                text: "未授权的机密剧情".into(),
+            },
+        ];
+        let outputs: Vec<String> = (0..60)
+            .map(|i| format!("assets/levels/level_{i:02}_tilemap_and_collision_data.tscn"))
+            .collect();
+        let checks: Vec<Criterion> = (0..20)
+            .map(|i| Criterion {
+                text: format!(
+                    "技术验收项 {i:02}：无头导入零报错、GDScript 静态加载通过、场景资源路径 res:// 校验完整"
+                ),
+                origin: Origin::Technical,
+                level: Level::Required,
+            })
+            .collect();
+        let spec_refs = vec![
+            BriefRef {
+                kind: "manifest".into(),
+                id: "mf_0123456789abcdef01234567".into(),
+                label: Some("基线工程骨架快照".into()),
+                sha256: Some("a".repeat(64)),
+            },
+            BriefRef {
+                kind: "git_ref".into(),
+                id: "main".into(),
+                label: Some("主干基线分支".into()),
+                sha256: None,
+            },
+            BriefRef {
+                kind: "doc_path".into(),
+                id: "docs/combat_design.md".into(),
+                label: Some("战斗数值规范".into()),
+                sha256: None,
+            },
+        ];
+        let total_structured: usize = outputs
+            .iter()
+            .map(|s| s.chars().count())
+            .chain(checks.iter().map(|c| c.text.chars().count()))
+            .sum();
+        assert!(
+            total_structured > 2048,
+            "test must exceed legacy 2048 char limit"
+        );
+
+        let tb = TaskBrief {
+            source: Some(Source::initial()),
+            refs: vec!["game".into()],
+            outputs,
+            checks,
+            spec_refs,
+        };
+        let resolved = tb.resolve(tb.source.as_ref().unwrap(), &original).unwrap();
+        assert!(resolved
+            .validate_scope(
+                "完成 60 个关卡与场景交付",
+                "全部场景通过无头校验",
+                &original
+            )
+            .is_ok());
+
+        let prompt = ContextBuilder::execution(
+            "完成 60 个关卡与场景交付",
+            "全部场景通过无头校验",
+            &resolved,
+        );
+        assert!(prompt.contains("工程参考引用："));
+        assert!(prompt.contains("[manifest] mf_0123456789abcdef01234567"));
+        assert!(prompt.contains("[doc_path] docs/combat_design.md"));
+
+        // Excluded fragment verbatim leakage in spec_refs label MUST still be blocked!
+        let mut leaked = resolved.clone();
+        leaked.spec_refs[0].label = Some("包含未授权的机密剧情".into());
+        assert!(leaked
+            .validate_scope("完成关卡", "通过校验", &original)
+            .is_err());
+
+        // Tier 1 core summary > 2048 MUST still be blocked!
+        assert!(resolved
+            .validate_scope(&"摘".repeat(1500), &"验".repeat(600), &original)
             .is_err());
     }
 
@@ -307,6 +509,7 @@ mod tests {
                     level: Level::Preferred,
                 },
             ],
+            spec_refs: vec![],
         };
         let prompt = ContextBuilder::execution("独立构图", "符合描述", &brief);
         assert!(prompt.contains(&text) && prompt.contains("图像清晰"));
