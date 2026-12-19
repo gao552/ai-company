@@ -83,6 +83,7 @@ pub trait TaskStore: Sync {
         expected: i32,
         action: Action,
         outputs: crate::delivery::Outputs,
+        verification: Option<crate::delivery::Verification>,
     ) -> Result<Task>;
     async fn tasks(&self, actor: Participant) -> Result<Vec<Task>>;
     async fn history(&self, actor: Participant, id: TaskId) -> Result<Vec<Event>>;
@@ -140,7 +141,7 @@ impl<'a> TaskService<'a> {
 
     pub async fn change(&self, id: TaskId, expected: i32, action: Action) -> Result<Task> {
         self.store
-            .change(self.actor, id, expected, action, Default::default())
+            .change(self.actor, id, expected, action, Default::default(), None)
             .await
     }
 
@@ -151,8 +152,26 @@ impl<'a> TaskService<'a> {
         summary: String,
         outputs: crate::delivery::Outputs,
     ) -> Result<Task> {
+        self.submit_checked(id, expected, summary, outputs, None)
+            .await
+    }
+    pub async fn submit_checked(
+        &self,
+        id: TaskId,
+        expected: i32,
+        summary: String,
+        outputs: crate::delivery::Outputs,
+        verification: Option<crate::delivery::Verification>,
+    ) -> Result<Task> {
         self.store
-            .change(self.actor, id, expected, Action::Submit(summary), outputs)
+            .change(
+                self.actor,
+                id,
+                expected,
+                Action::Submit(summary),
+                outputs,
+                verification,
+            )
             .await
     }
     pub async fn tasks(&self) -> Result<Vec<Task>> {

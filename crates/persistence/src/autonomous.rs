@@ -195,7 +195,8 @@ impl Database {
                     let mut outputs = serde_json::from_value(data["outputs"].take())
                         .map_err(|_| TaskError::Invalid)?;
                     self.fill_inputs(id, &mut outputs).await?;
-                    svc.submit(id, version, summary, outputs).await?;
+                    let verification = serde_json::from_value(data["verification"].take()).map_err(|_|TaskError::Invalid)?;
+                    svc.submit_checked(id, version, summary, outputs, verification).await?;
                     return Ok(());
                 }
             }

@@ -497,6 +497,7 @@ impl TaskStore for Database {
         expected: i32,
         action: Action,
         outputs: ai_company_application::delivery::Outputs,
+        verification: Option<ai_company_application::delivery::Verification>,
     ) -> Result<Task> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         authorize(&mut tx, actor).await?;
@@ -533,7 +534,9 @@ impl TaskStore for Database {
         let revise = matches!(action, Action::Revise { .. });
         let submitting = matches!(action, Action::Submit(_));
         let (event, note) = task.apply(actor, action, unfinished)?;
-        if !submitting && !outputs.is_empty() {
+        if (!submitting && (!outputs.is_empty() || verification.is_some()))
+            || verification.as_ref().is_some_and(|v| !v.valid())
+        {
             return Err(TaskError::Invalid);
         }
         if submitting {
@@ -700,6 +703,12 @@ impl TaskStore for Database {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+            if let Some(report) = verification {
+                let (_, employee) = ids(actor);
+                sqlx::query("INSERT INTO delivery_checks(task_id,version,employee,report) VALUES($1,$2,$3,$4)")
+                .bind(id.into_uuid()).bind(task.version).bind(employee).bind(sqlx::types::Json(report))
+                .execute(&mut *tx).await.map_err(db_error)?;
+            }
         }
         tx.commit().await.map_err(db_error)?;
         Ok(task)

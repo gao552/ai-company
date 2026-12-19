@@ -476,7 +476,7 @@ pub(super) async fn advance_origin(tx: &mut Tx<'_>, job: Uuid) -> StoreResult<()
 pub(super) async fn advance(tx: &mut Tx<'_>, only: Option<Uuid>) -> StoreResult<()> {
     let rows=sqlx::query("SELECT m.*,d.round_no,d.scope_task,now()>=m.starts_at AS due,
         EXISTS(SELECT FROM runtime_jobs pending JOIN employments e ON e.id=pending.employment_id AND e.status='active'
-            WHERE pending.meeting_id=m.id AND pending.state='ready') AS pending,
+            WHERE pending.meeting_id=m.id AND pending.state IN ('ready','failed','waiting')) AS pending,
         m.cancelled OR now()>=m.ends_at OR NOT EXISTS(SELECT FROM employments WHERE id=m.host AND status='active')
         OR (d.scope_task IS NOT NULL AND NOT EXISTS(
             SELECT FROM tasks t JOIN employments h ON h.id=t.assignee AND h.status='active'

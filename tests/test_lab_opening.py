@@ -85,7 +85,15 @@ class OpeningTest(unittest.TestCase):
             for action in ("assign", "invite"):
                 with self.assertRaisesRegex(ValueError, "同部门"):
                     lab.command("/project-member", dict(action=action, employee=other, support_minutes=15))
+            config = dict(project=lab.source, action="configure", paused=True, expected=0,
+                          slots=1, idle_minutes=15, token_limit=None)
+            with room.LOCK:
+                self.assertTrue(lab.command("/operations", config.copy())["operations"]["paused"])
             lab.command("/consult", dict(text="了解样品", recipients=[first, second], materials=[pic["id"]]))
+            self.assertTrue(lab.monitoring()["paused"])
+            self.assertFalse(calls)
+            with room.LOCK:
+                lab.command("/operations", dict(config, expected=1, paused=False))
             state = wait_for(lambda s: len(s["consultations"]) == 2 and all(
                 v["response"] for v in s["consultations"]))
             self.assertFalse(state["rounds"] or state["tasks"] or state["can_release"])

@@ -190,7 +190,7 @@ impl DeliveryStore for Database {
         if version.is_none() && !matches!(t.state, State::Submitted | State::Completed) {
             return Err(TaskError::NotFound);
         }
-        sqlx::query_scalar("SELECT to_jsonb(s) FROM task_submissions s WHERE task_id=$1 AND ($2::int IS NULL OR version=$2) ORDER BY version DESC LIMIT 1")
+        sqlx::query_scalar("SELECT to_jsonb(s) || jsonb_build_object('checks',submission_checks(s.task_id,s.version)) FROM task_submissions s WHERE task_id=$1 AND ($2::int IS NULL OR version=$2) ORDER BY version DESC LIMIT 1")
             .bind(id.into_uuid()).bind(version).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(TaskError::NotFound)
     }
 

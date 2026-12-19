@@ -207,6 +207,29 @@ pub(super) async fn apply(
     let (owner, employee) = principal(tx, actor).await?;
     let lead = lock_project(tx, pid).await?;
     let (event, info) = match op {
+        Iteration::Verify {
+            task_id,
+            version,
+            report,
+        } => {
+            if !report.valid() {
+                return Err(Error::Invalid);
+            }
+            let id:Uuid=sqlx::query_scalar("INSERT INTO delivery_checks(task_id,version,employee,owner_id,report)
+                SELECT s.task_id,s.version,$4,$5,$6 FROM task_submissions s JOIN tasks t ON t.id=s.task_id
+                LEFT JOIN tasks parent ON parent.id=t.parent_id
+                JOIN projects p ON p.id=t.project_id
+                WHERE s.task_id=$1 AND s.version=$2 AND p.id=$3 AND
+                 (p.owner_id=$5 OR ($4 IN(t.assignee,parent.assignee) AND EXISTS(
+                 SELECT FROM active_project_members m WHERE m.project_id=p.id AND m.employee=$4)))
+                FOR SHARE OF t RETURNING id")
+                .bind(task_id).bind(version).bind(pid).bind(employee).bind(owner).bind(sqlx::types::Json(report))
+                .fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(Error::Forbidden)?;
+            (
+                "project.verify",
+                json!({"id":id,"task":task_id,"version":version}),
+            )
+        }
         Iteration::Append {
             parent,
             expected,

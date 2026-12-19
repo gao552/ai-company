@@ -447,7 +447,8 @@ impl RuntimeStore for Database {
                 }
                 if matches!(work, Work::Review(_)) {
                     let outputs: Option<serde_json::Value> = sqlx::query_scalar(
-                        "SELECT s.outputs||s.snapshots FROM latest_submission l JOIN task_submissions s
+                        "SELECT jsonb_build_object('outputs',s.outputs||s.snapshots,
+                         'verification',submission_checks(s.task_id,s.version)) FROM latest_submission l JOIN task_submissions s
                          ON s.task_id=l.task_id AND s.version=l.version WHERE l.task_id=$1",
                     )
                     .bind(id)
@@ -455,7 +456,10 @@ impl RuntimeStore for Database {
                     .await
                     .map_err(db_error)?;
                     if let Some(o) = outputs {
-                        data["outputs"] = o;
+                        data["outputs"] = o["outputs"].clone();
+                        if o["verification"].as_array().is_some_and(|r| !r.is_empty()) {
+                            data["verification"] = o["verification"].clone();
+                        }
                     }
                 }
                 (data, Some(version))
@@ -535,8 +539,10 @@ impl RuntimeStore for Database {
     async fn ready_agents(&self) -> StoreResult<Vec<AgentId>> {
         let rows: Vec<Uuid> = sqlx::query_scalar(
             "SELECT agent_id FROM ready_runtime_jobs j
+            WHERE j.id IN (SELECT id FROM eligible_workers($1))
             GROUP BY j.agent_id ORDER BY min(j.queue_position)",
         )
+        .bind(self.occupied())
         .fetch_all(self.pool())
         .await
         .map_err(db_error)?;
@@ -544,128 +550,7 @@ impl RuntimeStore for Database {
     }
 
     async fn next_job(&self, agent: AgentId) -> StoreResult<Option<Job>> {
-        let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,
-            CASE WHEN j.purpose IN ('meeting','kickoff') AND j.assignment IS JSON OBJECT THEN
-                (j.assignment::jsonb || jsonb_build_object('my_profile',wp.profile))::text
-            WHEN j.purpose IN ('plan','integrate') AND EXISTS (SELECT FROM tasks WHERE id=j.task_id AND project_id IS NOT NULL)
-            THEN (j.assignment::jsonb || jsonb_build_object('direct_reports',coalesce((
-              SELECT jsonb_agg(jsonb_build_object('id',r.id,'name',n.name,'position',pos.title,
-                'department',dept.name,'scope',CASE WHEN r.department_id=e.department_id THEN 'team' ELSE 'department' END) ORDER BY r.id)
-              FROM employments r JOIN agents n ON n.id=r.agent_id JOIN positions pos ON pos.id=r.position_id
-              JOIN departments dept ON dept.id=r.department_id
-              WHERE r.id IN (SELECT task_recipients(j.task_id,j.employment_id))),'[]')))::text
-            WHEN j.purpose='agenda' AND EXISTS(SELECT FROM pending_project_invitations WHERE job_id=j.id)
-            THEN (SELECT jsonb_build_object('source','project_invitation','invitation',to_jsonb(i)-'job_id')::text
-                FROM pending_project_invitations i WHERE i.job_id=j.id)
-            WHEN j.purpose='agenda' THEN (
-                SELECT (j.assignment::jsonb || jsonb_build_object('now',now(),'task_id',ap.task_id,
-                  'team_work',CASE WHEN ap.task_id IS NULL AND ap.consultation IS NULL THEN
-                      (SELECT coalesce(jsonb_agg(jsonb_build_object('parent',t.parent_id,'objective',t.objective,
-                        'state',t.state,'assignee',t.assignee) ORDER BY t.id),'[]') FROM tasks t
-                        JOIN tasks parent ON t.parent_id=parent.id
-                        WHERE parent.assignee=j.employment_id AND parent.state IN ('working','blocked'))
-                     ELSE '[]'::jsonb END,
-                  'support_tools',ap.support_tools,'support_until',ap.support_until,
-                  'requested_by',(SELECT employment_id FROM runtime_jobs WHERE id=ap.support_origin),
-                  'source',CASE WHEN ap.support_origin IS NOT NULL THEN 'support' WHEN ap.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END,
-                  'allow_sharing',ap.allow_sharing,
-                  'previous_note',(SELECT left(prev.note,2000) FROM employee_plans prev
-                     WHERE prev.consultation IS NULL AND ap.consultation IS NULL AND prev.employment_id=ap.employment_id AND prev.task_id IS NOT DISTINCT FROM ap.task_id AND prev.pattern_id IS NOT DISTINCT FROM ap.pattern_id
-                     AND prev.outcome='done' AND prev.closed_at<=ap.ready_at AND prev.note IS NOT NULL
-                     ORDER BY prev.closed_at DESC LIMIT 1),
-                  'trigger_message',(SELECT jsonb_build_object('from',m.sender_id,'body',m.body) FROM employee_messages m
-                    WHERE m.id=ap.message_id AND m.recipient_id=j.employment_id),
-                  'work',coalesce((SELECT jsonb_agg(jsonb_build_object('task_id',t.id,'objective',t.objective,
-                        'state',t.state,'version',t.version,'assignee',t.assignee) ORDER BY t.id)
-                    FROM tasks t WHERE (ap.consultation IS NULL AND ap.task_id IS NULL AND t.assignee=j.employment_id AND t.state IN ('working','blocked'))
-                       OR (ap.task_id IS NOT NULL AND (t.id=ap.task_id OR t.parent_id=ap.task_id))),'[]')
-                ))::text FROM employee_plans ap LEFT JOIN work_patterns w ON w.id=ap.pattern_id WHERE ap.job_id=j.id AND ap.employment_id=j.employment_id
-            ) ELSE j.assignment END AS work_context,
-            CASE WHEN j.purpose='agenda' OR (j.purpose IN ('plan','execute','review','integrate','unblock')
-                AND EXISTS(SELECT FROM tasks WHERE id=j.task_id AND autonomous))
-            THEN jsonb_build_object(
-              'my_profile',wp.profile,
-              'project',(SELECT jsonb_build_object('id',s.project_id,'name',project.name,'lead',project.lead,
-                 'can_invite',s.support_until IS NULL,
-                 'workspace',(SELECT to_jsonb(f)-'employee'-'project_id' FROM employee_folders f
-                    WHERE f.project_id=s.project_id AND f.employee=s.employee),
-                 'issues',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'task',i.task_id,'description',i.description))
-                     FROM project_issues i JOIN tasks target ON target.id=i.task_id LEFT JOIN tasks parent ON parent.id=target.parent_id
-                     WHERE i.project_id=s.project_id AND i.resolved_at IS NULL AND s.employee IN (target.assignee,parent.assignee,i.reporter)),'[]'),
-                 'base_stage',(SELECT jsonb_build_object('id',t.base_stage,'version',a.version,'sha256',a.sha256)
-                     FROM tasks t JOIN latest_submission a ON t.base_stage=a.task_id WHERE t.id=j.task_id AND t.assignee=s.employee),
-                 'change_reason',(SELECT e.note FROM task_events e WHERE e.task_id=j.task_id AND e.action='requirement_changed'
-                     ORDER BY e.version DESC LIMIT 1),
-                 'members',ARRAY(SELECT m.employee FROM active_project_members m
-                    WHERE m.project_id=s.project_id AND m.department_id=e.department_id),
-                 'library',coalesce((SELECT jsonb_agg(to_jsonb(f)) FROM (
-                      SELECT d.material_id,d.title,d.category,d.revision,d.document,
-                       d.publisher IS DISTINCT FROM s.employee AND NOT EXISTS(SELECT FROM project_receipts a
-                         WHERE a.project_id=d.project_id AND a.employee=s.employee AND a.material_id=d.material_id) unread
-                      FROM project_library d JOIN project_readers r USING(project_id,material_id)
-                      WHERE r.project_id=s.project_id AND r.employee=s.employee
-                      ORDER BY d.created_at DESC LIMIT 40) f),'[]'))
-                 FROM project_job_scope s JOIN projects project ON project.id=s.project_id WHERE s.job_id=j.id),
-              'shareable_materials',coalesce((SELECT jsonb_agg(to_jsonb(f)) FROM
-                  (SELECT id,name,kind FROM meeting_materials WHERE author=j.employment_id ORDER BY created_at DESC LIMIT 20) f),'[]'),
-              'colleagues',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',person.name,
-                    'position',role.title,'department',dept.name,'same_department',c.department_id=e.department_id) ORDER BY c.id)
-                FROM employments c JOIN agents person ON person.id=c.agent_id JOIN positions role ON role.id=c.position_id
-                JOIN departments dept ON dept.id=c.department_id WHERE c.status='active' AND c.id<>j.employment_id),'[]'),
-              'support',coalesce((SELECT jsonb_agg(to_jsonb(replies)) FROM (
-                  SELECT p.title,p.employment_id AS employee,p.outcome,p.response
-                  FROM employee_plans p WHERE p.support_origin=j.id AND p.closed_at IS NOT NULL
-                  ORDER BY p.support_step DESC,p.id LIMIT 40) replies),'[]'),
-              'pending_plans',coalesce((SELECT jsonb_agg(jsonb_build_object('id',pending.id,
-                  'title',pending.title,'due_at',pending.due_at,'wake_on',pending.wake_on) ORDER BY pending.created_at)
-                FROM employee_plans pending WHERE pending.consultation IS NULL AND pending.employment_id=j.employment_id
-                  AND pending.closed_at IS NULL AND pending.ready_at IS NULL AND pending.automatic AND pending.pattern_id IS NULL
-                  AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=pending.id)
-                  AND pending.task_id IS NOT DISTINCT FROM CASE WHEN j.purpose IN ('review','unblock')
-                      THEN (SELECT parent_id FROM tasks WHERE id=j.task_id) ELSE j.task_id END),'[]'),
-              'decisions',coalesce((SELECT jsonb_agg(note ORDER BY closed_at) FROM (
-                SELECT d.closed_at,jsonb_build_object('meeting_id',m.id,'topic',m.topic,'conclusion',d.conclusion) note
-                FROM project_tasks current_task JOIN project_tasks related USING(root_id)
-                JOIN project_dialogues d ON d.scope_task=related.task_id JOIN meetings m ON m.id=d.id
-                WHERE current_task.task_id=j.task_id AND d.closed_at IS NOT NULL AND NOT m.cancelled
-                    AND j.employment_id=ANY(m.accepted) AND d.has_minutes
-                ORDER BY d.closed_at DESC LIMIT 8) recent),'[]')
-            ) END AS coordination
-            FROM ready_runtime_jobs j JOIN employments e ON e.id=j.employment_id
-            JOIN employee_work_profiles wp ON wp.employment_id=e.id
-            LEFT JOIN current_handbooks h ON h.employment_id=e.id
-            JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
-            WHERE e.agent_id=$1 AND e.status='active'
-            ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled
-                WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,
-                EXISTS(SELECT FROM employee_plans a JOIN work_patterns w ON w.id=a.pattern_id
-                    WHERE a.job_id=j.id AND w.agent_id IS NOT NULL),j.queue_position LIMIT 1")
-            .bind(agent.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?;
-        let Some(r) = row else { return Ok(None) };
-        let mut job = Job {
-            images: vec![],
-            id: r.get("id"),
-            employment: EmploymentId::from_uuid(r.get("employment_id")),
-            name: r.get("name"),
-            position: r.get("title"),
-            prompt: ContextBuilder::with_handbook(r.get("work_context"), r.get("handbook")),
-            coordination: r.get("coordination"),
-            progress: r.get("progress"),
-            purpose: r.get("purpose"),
-            steps: r.get("steps"),
-        };
-        if matches!(job.purpose.as_str(), "meeting" | "kickoff" | "agenda")
-            || job.prompt.contains("project_material")
-            || job
-                .coordination
-                .as_ref()
-                .is_some_and(|v| v["project"].is_object())
-        {
-            job.images = self
-                .material_context(job.id, job.employment, job.steps, &mut job.prompt)
-                .await?;
-        }
-        Ok(Some(job))
+        self.select_job(agent, false).await
     }
 
     async fn tool_session(&self, job: &Job) -> StoreResult<Option<Vec<u8>>> {
@@ -798,5 +683,136 @@ impl RuntimeStore for Database {
         }
         tx.commit().await.map_err(db_error)?;
         Ok(())
+    }
+}
+
+impl Database {
+    pub async fn automatic_job(&self, agent: AgentId) -> StoreResult<Option<Job>> {
+        self.select_job(agent, true).await
+    }
+    async fn select_job(&self, agent: AgentId, automatic: bool) -> StoreResult<Option<Job>> {
+        let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,
+            CASE WHEN j.purpose IN ('meeting','kickoff') AND j.assignment IS JSON OBJECT THEN
+                (j.assignment::jsonb || jsonb_build_object('my_profile',wp.profile))::text
+            WHEN j.purpose IN ('plan','integrate') AND EXISTS (SELECT FROM tasks WHERE id=j.task_id AND project_id IS NOT NULL)
+            THEN (j.assignment::jsonb || jsonb_build_object('direct_reports',coalesce((
+              SELECT jsonb_agg(jsonb_build_object('id',r.id,'name',n.name,'position',pos.title,
+                'department',dept.name,'scope',CASE WHEN r.department_id=e.department_id THEN 'team' ELSE 'department' END) ORDER BY r.id)
+              FROM employments r JOIN agents n ON n.id=r.agent_id JOIN positions pos ON pos.id=r.position_id
+              JOIN departments dept ON dept.id=r.department_id
+              WHERE r.id IN (SELECT task_recipients(j.task_id,j.employment_id))),'[]')))::text
+            WHEN j.purpose='agenda' AND EXISTS(SELECT FROM pending_project_invitations WHERE job_id=j.id)
+            THEN (SELECT jsonb_build_object('source','project_invitation','invitation',to_jsonb(i)-'job_id')::text
+                FROM pending_project_invitations i WHERE i.job_id=j.id)
+            WHEN j.purpose='agenda' THEN (
+                SELECT (j.assignment::jsonb || jsonb_build_object('now',now(),'task_id',ap.task_id,
+                  'team_work',CASE WHEN ap.task_id IS NULL AND ap.consultation IS NULL THEN
+                      (SELECT coalesce(jsonb_agg(jsonb_build_object('parent',t.parent_id,'objective',t.objective,
+                        'state',t.state,'assignee',t.assignee) ORDER BY t.id),'[]') FROM tasks t
+                        JOIN tasks parent ON t.parent_id=parent.id
+                        WHERE parent.assignee=j.employment_id AND parent.state IN ('working','blocked'))
+                     ELSE '[]'::jsonb END,
+                  'support_tools',ap.support_tools,'support_until',ap.support_until,
+                  'requested_by',(SELECT employment_id FROM runtime_jobs WHERE id=ap.support_origin),
+                  'source',CASE WHEN ap.support_origin IS NOT NULL THEN 'support' WHEN ap.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END,
+                  'allow_sharing',ap.allow_sharing,
+                  'previous_note',(SELECT left(prev.note,2000) FROM employee_plans prev
+                     WHERE prev.consultation IS NULL AND ap.consultation IS NULL AND prev.employment_id=ap.employment_id AND prev.task_id IS NOT DISTINCT FROM ap.task_id AND prev.pattern_id IS NOT DISTINCT FROM ap.pattern_id
+                     AND prev.outcome='done' AND prev.closed_at<=ap.ready_at AND prev.note IS NOT NULL
+                     ORDER BY prev.closed_at DESC LIMIT 1),
+                  'trigger_message',(SELECT jsonb_build_object('from',m.sender_id,'body',m.body) FROM employee_messages m
+                    WHERE m.id=ap.message_id AND m.recipient_id=j.employment_id),
+                  'work',coalesce((SELECT jsonb_agg(jsonb_build_object('task_id',t.id,'objective',t.objective,
+                        'state',t.state,'version',t.version,'assignee',t.assignee) ORDER BY t.id)
+                    FROM tasks t WHERE (ap.consultation IS NULL AND ap.task_id IS NULL AND t.assignee=j.employment_id AND t.state IN ('working','blocked'))
+                       OR (ap.task_id IS NOT NULL AND (t.id=ap.task_id OR t.parent_id=ap.task_id))),'[]')
+                ))::text FROM employee_plans ap LEFT JOIN work_patterns w ON w.id=ap.pattern_id WHERE ap.job_id=j.id AND ap.employment_id=j.employment_id
+            ) ELSE j.assignment END AS work_context,
+            CASE WHEN j.purpose='agenda' OR (j.purpose IN ('plan','execute','review','integrate','unblock')
+                AND EXISTS(SELECT FROM tasks WHERE id=j.task_id AND autonomous))
+            THEN jsonb_build_object(
+              'my_profile',wp.profile,
+              'project',(SELECT jsonb_build_object('id',s.project_id,'name',project.name,'lead',project.lead,
+                 'can_invite',s.support_until IS NULL,
+                 'workspace',(SELECT to_jsonb(f)-'employee'-'project_id' FROM employee_folders f
+                    WHERE f.project_id=s.project_id AND f.employee=s.employee),
+                 'issues',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'task',i.task_id,'description',i.description))
+                     FROM project_issues i JOIN tasks target ON target.id=i.task_id LEFT JOIN tasks parent ON parent.id=target.parent_id
+                     WHERE i.project_id=s.project_id AND i.resolved_at IS NULL AND s.employee IN (target.assignee,parent.assignee,i.reporter)),'[]'),
+                 'base_stage',(SELECT jsonb_build_object('id',t.base_stage,'version',a.version,'sha256',a.sha256)
+                     FROM tasks t JOIN latest_submission a ON t.base_stage=a.task_id WHERE t.id=j.task_id AND t.assignee=s.employee),
+                 'change_reason',(SELECT e.note FROM task_events e WHERE e.task_id=j.task_id AND e.action='requirement_changed'
+                     ORDER BY e.version DESC LIMIT 1),
+                 'members',ARRAY(SELECT m.employee FROM active_project_members m
+                    WHERE m.project_id=s.project_id AND m.department_id=e.department_id),
+                 'library',coalesce((SELECT jsonb_agg(to_jsonb(f)) FROM (
+                      SELECT d.material_id,d.title,d.category,d.revision,d.document,
+                       d.publisher IS DISTINCT FROM s.employee AND NOT EXISTS(SELECT FROM project_receipts a
+                         WHERE a.project_id=d.project_id AND a.employee=s.employee AND a.material_id=d.material_id) unread
+                      FROM project_library d JOIN project_readers r USING(project_id,material_id)
+                      WHERE r.project_id=s.project_id AND r.employee=s.employee
+                      ORDER BY d.created_at DESC LIMIT 40) f),'[]'))
+                 FROM project_job_scope s JOIN projects project ON project.id=s.project_id WHERE s.job_id=j.id),
+              'shareable_materials',coalesce((SELECT jsonb_agg(to_jsonb(f)) FROM
+                  (SELECT id,name,kind FROM meeting_materials WHERE author=j.employment_id ORDER BY created_at DESC LIMIT 20) f),'[]'),
+              'colleagues',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',person.name,
+                    'position',role.title,'department',dept.name,'same_department',c.department_id=e.department_id) ORDER BY c.id)
+                FROM employments c JOIN agents person ON person.id=c.agent_id JOIN positions role ON role.id=c.position_id
+                JOIN departments dept ON dept.id=c.department_id WHERE c.status='active' AND c.id<>j.employment_id),'[]'),
+              'support',coalesce((SELECT jsonb_agg(to_jsonb(replies)) FROM (
+                  SELECT p.title,p.employment_id AS employee,p.outcome,p.response
+                  FROM employee_plans p WHERE p.support_origin=j.id AND p.closed_at IS NOT NULL
+                  ORDER BY p.support_step DESC,p.id LIMIT 40) replies),'[]'),
+              'pending_plans',coalesce((SELECT jsonb_agg(jsonb_build_object('id',pending.id,
+                  'title',pending.title,'due_at',pending.due_at,'wake_on',pending.wake_on) ORDER BY pending.created_at)
+                FROM employee_plans pending WHERE pending.consultation IS NULL AND pending.employment_id=j.employment_id
+                  AND pending.closed_at IS NULL AND pending.ready_at IS NULL AND pending.automatic AND pending.pattern_id IS NULL
+                  AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=pending.id)
+                  AND pending.task_id IS NOT DISTINCT FROM CASE WHEN j.purpose IN ('review','unblock')
+                      THEN (SELECT parent_id FROM tasks WHERE id=j.task_id) ELSE j.task_id END),'[]'),
+              'decisions',coalesce((SELECT jsonb_agg(note ORDER BY closed_at) FROM (
+                SELECT d.closed_at,jsonb_build_object('meeting_id',m.id,'topic',m.topic,'conclusion',d.conclusion) note
+                FROM project_tasks current_task JOIN project_tasks related USING(root_id)
+                JOIN project_dialogues d ON d.scope_task=related.task_id JOIN meetings m ON m.id=d.id
+                WHERE current_task.task_id=j.task_id AND d.closed_at IS NOT NULL AND NOT m.cancelled
+                    AND j.employment_id=ANY(m.accepted) AND d.has_minutes
+                ORDER BY d.closed_at DESC LIMIT 8) recent),'[]')
+            ) END AS coordination
+            FROM ready_runtime_jobs j JOIN employments e ON e.id=j.employment_id
+            JOIN employee_work_profiles wp ON wp.employment_id=e.id
+            LEFT JOIN current_handbooks h ON h.employment_id=e.id
+            JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
+            WHERE e.agent_id=$1 AND e.status='active'
+            AND (NOT $2 OR j.id IN (SELECT id FROM eligible_workers($3)))
+            ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled
+                WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,
+                EXISTS(SELECT FROM employee_plans a JOIN work_patterns w ON w.id=a.pattern_id
+                    WHERE a.job_id=j.id AND w.agent_id IS NOT NULL),j.queue_position LIMIT 1")
+            .bind(agent.into_uuid()).bind(automatic).bind(self.occupied()).fetch_optional(self.pool()).await.map_err(db_error)?;
+        let Some(r) = row else { return Ok(None) };
+        let mut job = Job {
+            images: vec![],
+            id: r.get("id"),
+            employment: EmploymentId::from_uuid(r.get("employment_id")),
+            name: r.get("name"),
+            position: r.get("title"),
+            prompt: ContextBuilder::with_handbook(r.get("work_context"), r.get("handbook")),
+            coordination: r.get("coordination"),
+            progress: r.get("progress"),
+            purpose: r.get("purpose"),
+            steps: r.get("steps"),
+        };
+        if matches!(job.purpose.as_str(), "meeting" | "kickoff" | "agenda")
+            || job.prompt.contains("project_material")
+            || job
+                .coordination
+                .as_ref()
+                .is_some_and(|v| v["project"].is_object())
+        {
+            job.images = self
+                .material_context(job.id, job.employment, job.steps, &mut job.prompt)
+                .await?;
+        }
+        Ok(Some(job))
     }
 }

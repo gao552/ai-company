@@ -15,6 +15,7 @@ mod material;
 mod meeting;
 mod memory;
 mod message;
+mod operations;
 mod project;
 mod repository;
 mod runtime;
@@ -33,6 +34,7 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
+    occupied: operations::Occupied,
     outputs: Option<std::sync::Arc<dyn ai_company_application::delivery::OutputStore>>,
 }
 
@@ -46,6 +48,7 @@ impl Database {
         Ok(Self {
             pool,
             outputs: None,
+            occupied: Default::default(),
         })
     }
 

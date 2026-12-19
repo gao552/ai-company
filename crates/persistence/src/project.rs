@@ -310,6 +310,14 @@ pub(super) async fn change(
 
 #[async_trait]
 impl ProjectStore for Database {
+    async fn operations(
+        &self,
+        owner: HumanId,
+        id: Uuid,
+        command: Option<ai_company_application::project::Operation>,
+    ) -> Result<Value> {
+        crate::operations::apply(self, owner, id, command).await
+    }
     async fn iteration(
         &self,
         actor: Participant,

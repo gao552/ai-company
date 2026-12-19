@@ -137,6 +137,11 @@ pub struct ExtraWork {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Iteration {
+    Verify {
+        task_id: Uuid,
+        version: i32,
+        report: crate::delivery::Verification,
+    },
     Append {
         parent: Uuid,
         expected: i32,
@@ -174,8 +179,32 @@ pub enum Iteration {
     },
 }
 
+/// Owner-side controls for automatic dispatch. These never approve work or
+/// advance a meeting on behalf of a participant.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Operation {
+    Configure {
+        expected: i32,
+        paused: bool,
+        slots: Option<i32>,
+        token_limit: Option<i64>,
+        idle_minutes: i32,
+    },
+    Retry {
+        job: Uuid,
+        step: i64,
+    },
+}
+
 #[async_trait]
 pub trait ProjectStore: Send + Sync {
+    async fn operations(
+        &self,
+        owner: HumanId,
+        id: Uuid,
+        command: Option<Operation>,
+    ) -> Result<Value>;
     async fn iteration(&self, actor: Participant, id: Uuid, command: Iteration) -> Result<Value>;
     async fn create_project(&self, owner: HumanId, input: NewProject) -> Result<Uuid>;
     async fn projects(&self, actor: Participant) -> Result<Value>;

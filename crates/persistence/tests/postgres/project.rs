@@ -950,9 +950,35 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
         let info = db.project(h, pid).await.unwrap();
         assert_eq!(info["issues"][0]["id"], problem["id"]);
         assert_eq!(info["issues"][0]["resolved_version"], 7);
-        boss.submit(main, v, "阶段一".into(), outputs())
+        use ai_company_application::delivery::{DeliveryStore, Verification};
+        let report = || Verification {
+            method: "人工核查".into(),
+            outcome: "passed".into(),
+            evidence: "原件一致".into(),
+        };
+        boss.submit_checked(main, v, "阶段一".into(), outputs(), Some(report()))
             .await
             .unwrap();
+        let verify = |version| Verify {
+            task_id: main.into_uuid(),
+            version,
+            report: report(),
+        };
+        assert!(db
+            .iteration(Employee(staff), pid, verify(v + 1))
+            .await
+            .is_err());
+        assert!(db.iteration(h, pid, verify(v)).await.is_err());
+        db.iteration(h, pid, verify(v + 1)).await.unwrap();
+        let submission = db.submission(h, main, None).await.unwrap();
+        assert_eq!(submission["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            submission["checks"][0]["employee"],
+            head.into_uuid().to_string()
+        );
+        assert!(submission["checks"][1]["employee"].is_null());
+        let ops = db.operations(human, pid, None).await.unwrap();
+        assert_eq!(ops["waits"][0]["kind"], "review");
         reviewer.change(main, v + 1, Approve).await.unwrap();
         let next = db.iteration(h, pid, revision(first, v + 2)).await.unwrap();
         assert_eq!(next["revision"], 3);
@@ -1046,6 +1072,156 @@ async fn folder_membership_is_stable_scoped_and_independent_from_attendance() {
             .unwrap();
         assert!(db.project(Employee(member), pid).await.is_err());
         assert_eq!(first, dirs(lead).await);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn owner_can_recover_only_the_failed_seat_and_limit_only_automatic_dispatch() {
+    use ai_company_application::{project::Operation::*, runtime::Work};
+    async fn check(db: &Database) {
+        let (org, root, lead) = setup(db).await;
+        let (person, seat) = org
+            .hire(
+                profile("受邀人"),
+                Assignment {
+                    manager_id: Some(lead),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let staff = seat.snapshot().id;
+        let human = owner(db).await;
+        let pid = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        for id in [pid, other] {
+            db.create_project(
+                human,
+                NewProject {
+                    id,
+                    name: "审阅".into(),
+                    lead: lead.into_uuid(),
+                    members: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let first = db
+            .enqueue(
+                staff,
+                Work::Opening {
+                    source: pid,
+                    topic: "准备",
+                    prior_jobs: &[],
+                    discussion: "",
+                    materials: &[],
+                    summarize: false,
+                },
+            )
+            .await
+            .unwrap();
+        let last = db
+            .enqueue(
+                lead,
+                Work::Opening {
+                    source: pid,
+                    topic: "准备",
+                    prior_jobs: &[first],
+                    discussion: "",
+                    materials: &[],
+                    summarize: true,
+                },
+            )
+            .await
+            .unwrap();
+        let config = |expected, paused, token_limit| {
+            Some(Configure {
+                expected,
+                paused,
+                slots: Some(1),
+                idle_minutes: 10,
+                token_limit,
+            })
+        };
+        assert!(db
+            .operations(
+                HumanId::from_uuid(Uuid::new_v4()),
+                pid,
+                config(0, true, None)
+            )
+            .await
+            .is_err());
+        let state = db
+            .operations(human, pid, config(0, true, None))
+            .await
+            .unwrap();
+        assert_eq!(state["waits"][0]["awaiting"], staff.into_uuid().to_string());
+        assert_eq!(state["waits"][0]["kind"], "speaker");
+        assert!(db
+            .operations(human, pid, config(0, false, None))
+            .await
+            .is_err());
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        assert!(db.automatic_job(person.id).await.unwrap().is_none());
+        assert_eq!(db.next_job(person.id).await.unwrap().unwrap().id, first);
+        db.operations(human, pid, config(1, false, Some(10)))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE runtime_jobs SET updated_at=now()-interval '11 minutes' WHERE id=$1")
+            .bind(first)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let state = db.operations(human, pid, None).await.unwrap();
+        assert_eq!(
+            state["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|j| j["stalled"] == true)
+                .count(),
+            1
+        );
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        let slot = db.automation_permit(&job).await.unwrap().unwrap();
+        assert!(db.automation_permit(&job).await.unwrap().is_none());
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        drop(slot);
+        let mut failure = step(Outcome::Failed, "private error");
+        failure.input_tokens = 10;
+        db.checkpoint(&job, &failure).await.unwrap();
+        let state = db.operations(human, pid, None).await.unwrap();
+        assert!(!state.to_string().contains("private error"));
+        assert_eq!(state["tokens"], 10);
+        let retry = |step| Some(Retry { job: first, step });
+        assert!(db.operations(human, pid, retry(0)).await.is_err());
+        assert!(db.operations(human, other, retry(1)).await.is_err());
+        db.operations(human, pid, retry(1)).await.unwrap();
+        assert!(db.operations(human, pid, retry(1)).await.is_err());
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        db.operations(human, pid, config(2, false, None))
+            .await
+            .unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        db.checkpoint(&job, &failure).await.unwrap();
+        let state = db.operations(human, pid, None).await.unwrap();
+        assert!(state["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["failures"] == 2));
+        db.operations(human, pid, retry(2)).await.unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        db.checkpoint(&job, &step(Outcome::Done, "公开意见"))
+            .await
+            .unwrap();
+        let next = db.ready_agents().await.unwrap();
+        assert_eq!(next.len(), 1);
+        let summary = db.automatic_job(next[0]).await.unwrap().unwrap();
+        assert_eq!(summary.id, last);
+        assert!(summary.prompt.contains("公开意见"));
     }
     with_db(check).await;
 }

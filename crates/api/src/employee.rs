@@ -85,6 +85,21 @@ fn project_routes<S: ProjectStore + 'static>() -> Router<Arc<S>> {
         )
 }
 
+async fn operations<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    Ok(Json(s.operations(p.human, id, None).await?))
+}
+async fn control<S: ProjectStore>(
+    State(s): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ai_company_application::project::Operation>,
+) -> Reply {
+    Ok(Json(s.operations(p.human, id, Some(input)).await?))
+}
 async fn create_project<S: ProjectStore>(
     State(s): State<Arc<S>>,
     Extension(p): Extension<Principal>,
@@ -431,6 +446,7 @@ struct KickoffBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitBody {
+    verification: Option<ai_company_application::delivery::Verification>,
     #[serde(default)]
     outputs: Outputs,
     expected: i32,
@@ -572,11 +588,12 @@ async fn submit_task<S: TaskStore>(
 ) -> Reply {
     let svc = TaskService::new(store.as_ref(), Participant::Employee(p.employment));
     let t = svc
-        .submit(
+        .submit_checked(
             TaskId::from_uuid(id),
             body.expected,
             body.delivery,
             body.outputs,
+            body.verification,
         )
         .await?;
     Ok(Json(task_json(&t)))
@@ -1629,6 +1646,10 @@ where
                 .route("/projects", post(create_project::<S>))
                 .merge(material_routes::<S>())
                 .layer(from_fn(owner_material_actor)),
+        )
+        .route(
+            "/projects/{id}/operations",
+            get(operations::<S>).post(control::<S>),
         )
         .route("/consultations", post(consult::<S>))
         .route(

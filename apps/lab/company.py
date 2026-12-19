@@ -256,7 +256,9 @@ class CompanyLifecycle:
         self.team()
 
     def save_deliveries(self):
-        outputs = self.query(self.scoped("SELECT coalesce(json_agg(s),'[]') FROM scoped_submissions s"))
+        outputs = self.query(self.scoped(
+            "SELECT coalesce(jsonb_agg(to_jsonb(s)||jsonb_build_object('checks',"
+            "submission_checks(s.task_id,s.version))),'[]') FROM scoped_submissions s"))
         save_json(self.folder / "deliveries.json", outputs)
 
     def archive(self):
@@ -288,7 +290,8 @@ class CompanyLifecycle:
         source = uuid.UUID(self.source)
         return f"""
         WITH selected AS (SELECT task_id FROM project_tasks WHERE root_id={root}),
-        scoped_submissions AS (SELECT * FROM task_submissions WHERE task_id IN (SELECT * FROM selected)),
+        scoped_submissions AS (SELECT s.* FROM task_submissions s JOIN tasks t ON t.id=s.task_id
+            WHERE t.project_id='{source}' OR (t.project_id IS NULL AND t.id IN (SELECT * FROM selected))),
         other_consultations AS (SELECT job_id FROM employee_plans
             WHERE consultation<>'{source}' AND job_id IS NOT NULL),
         discussions AS (SELECT * FROM project_dialogues WHERE scope_task IN (SELECT * FROM selected)

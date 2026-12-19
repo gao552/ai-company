@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "tests"), str(ROOT / "dsh-poc")]
 import materials
+import deliveries
 from training import Onboarding
 from company import CompanyLifecycle
 from e2e import build_server, free_port
@@ -50,8 +51,11 @@ SELECT json_build_object(
  'actor',actor_employment,'note',left(note,4000)) ORDER BY occurred_at),'[]') FROM task_events WHERE task_id IN (SELECT * FROM selected)),
  'requests',(SELECT coalesce(json_agg(json_build_object('id',id,'actor',requester_employment_id,
  'title',role_title,'reason',reason,'version',version,'skills',skills_required)),'[]') FROM hiring_requests WHERE status='pending' AND requester_employment_id IS NOT NULL AND (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))),
- 'files',(SELECT coalesce(json_agg(json_build_object('task',s.task_id,'version',s.version,'keys',jsonb_object_keys_list.keys)),'[]')
- FROM scoped_submissions s CROSS JOIN LATERAL (SELECT json_agg(k) AS keys FROM jsonb_object_keys(s.outputs) k) jsonb_object_keys_list),
+ 'files',(SELECT coalesce(json_agg(json_build_object('task',s.task_id,'version',s.version,'keys',jsonb_object_keys_list.keys,
+ 'title',t.objective,'submitted',e.occurred_at,'root',t.parent_id IS NULL,'employee',e.actor_employment,
+ 'revision',t.brief->'source'->'version') ORDER BY e.occurred_at DESC),'[]')
+ FROM scoped_submissions s JOIN tasks t ON t.id=s.task_id JOIN task_events e ON e.task_id=s.task_id AND e.version=s.version
+ CROSS JOIN LATERAL (SELECT json_agg(k) AS keys FROM jsonb_object_keys(s.outputs) k) jsonb_object_keys_list),
  'support',(SELECT coalesce(json_agg(json_build_object('actor',r.employment_id,'helper',h.employment_id,
     'task',r.task_id,'until',h.support_until,'status',coalesce(h.outcome,
         CASE WHEN h.support_tools THEN 'checking' ELSE 'pending' END)) ORDER BY h.created_at DESC),'[]')
@@ -482,6 +486,7 @@ class Lab(CompanyLifecycle):
         state["tools"] = [t for t in self.tools if t["job"] in job_ids]
         state["training"] = [dict(record) for record in self.onboarding.records.values()]
         state["team"] = self.team()
+        state["operations"] = self.operations()
         state["shared_workspace"] = str(self.project_dir / "repo") if self.project_dir else None
         lead = self.project_lead or self.director
         state["consultations"] = (self.api(f"/owner/v1/consultations/{self.source}", method="GET")
@@ -633,17 +638,74 @@ class Lab(CompanyLifecycle):
         self.phase = "running"
         self.save_session_state()
 
+    def operations(self):
+        if self.project_lead and self.project_id:
+            return self.api(self.team_path() + "/operations", method="GET")
+        return None
+
+    def monitoring(self):
+        # Polling the monitor must not build a full transcript or alter the company.
+        if self.phase == "idle":
+            return {"project": None, "phase": self.phase, "pending": []}
+        ops = self.operations() or {}
+        pending = self.command("/assistance", {})["pending"]
+        if ops:
+            project_jobs = {j["id"] for j in ops["jobs"]}
+            pending = [v for v in pending if v["id"] in project_jobs]
+        hiring = self.query(self.scoped("""SELECT coalesce(json_agg(json_build_object(
+            'id',id,'title',role_title,'task',related_task_id) ORDER BY id),'[]')
+            FROM hiring_requests WHERE status='pending' AND
+            (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))"""))
+        records = self.onboarding.records.copy()
+        approvals = [r for r in hiring if r["id"] not in records]
+        failed_training = [v["id"] for v in records.values() if v.get("state") == "failed"]
+        alerts = []
+        for j in ops.get("jobs", []):
+            kind = ("failed" if j["state"] == "failed" else "stalled" if j["stalled"]
+                    else "waiting" if j["state"] == "waiting" and not j["assistance"] else None)
+            if kind:
+                alerts.append(dict(kind=kind, id=j["id"], task=j["task_id"], step=j["steps"],
+                                   purpose=j["purpose"], failures=j["failures"],
+                                   name=self.people.get(j["employment_id"], {}).get("name", "")))
+        waits = ops.get("waits", [])
+        for w in waits:
+            for key in ("employee", "awaiting"):
+                w[key + "_name"] = self.people.get(w[key], {}).get("name") if w[key] else None
+        return dict(project=self.project_id, phase=self.phase, pending=pending, approval=approvals,
+                    training_failed=failed_training, alerts=alerts, waits=waits,
+                    repeats=ops.get("repeats", []), stalled_tasks=ops.get("stalled_tasks", []),
+                    no_progress=ops.get("no_progress", False),
+                    paused=ops.get("paused", False),
+                    budget_reached=bool(ops.get("token_limit") and ops["tokens"] >= ops["token_limit"]))
+
     def command(self, path, body):
+        if path == "/monitor":
+            return self.monitoring()
+        if path == "/operations":
+            if body.get("project") != self.source:
+                raise ValueError("项目已切换，请刷新")
+            self.api(self.team_path() + "/operations", {k: v for k, v in body.items() if k != "project"})
+            return self.snapshot()
+        if path == "/verification":
+            if self.phase != "running":
+                raise ValueError("没有当前项目交付")
+            return self.api(self.team_path() + "/iterations", dict(action="verify",
+                            task_id=body["task"], version=int(body["version"]), report=body["report"]))
+        if path == "/delivery":
+            delivery = deliveries.selection(self, body)
+            previous = deliveries.selection(self, body["compare"]) if body.get("compare") else None
+            return delivery.index(previous)
+
         if path == "/material-preview":
             return self.api(self.material_path(body["id"]) + "/preview", method="GET")
         if path == "/assistance":
             if body:
-                if self.phase != "running" or set(body) != {"id", "step", "completed"}:
+                if self.phase not in ("running", "meeting") or set(body) != {"id", "step", "completed"}:
                     raise ValueError("无效的协助答复")
                 job = uuid.UUID(body["id"])
                 return self.api(f"/owner/v1/jobs/{job}/assistance",
                                 {"step": body["step"], "completed": body["completed"]})
-            pending = self.api("/owner/v1/assistance", method="GET") if self.phase == "running" else []
+            pending = self.api("/owner/v1/assistance", method="GET") if self.phase in ("running", "meeting") else []
             for item in pending:
                 item["name"] = self.people.get(item["employee"], {}).get("name", "")
             return {"project": self.project_id, "phase": self.phase, "pending": pending}
@@ -791,7 +853,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         if mime == "text/html":
             self.send_header("X-Room", SESSION)
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; media-src blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -825,6 +887,31 @@ class Handler(BaseHTTPRequestHandler):
                     if scope != (lab.company_dir, lab.source):
                         raise ValueError("公司或项目已切换，请重新上传")
                     data = lab.upload(prepared)
+            elif self.path in ("/delivery-file", "/delivery-zip", "/checkout"):
+                body = json.loads(self.rfile.read(length))
+                with LOCK:
+                    delivery = deliveries.selection(lab, body)
+                # A large copy must not hold up assistance, scheduling or other readers.
+                if self.path == "/checkout":
+                    return self.reply(200, delivery.checkout())
+                single = self.path == "/delivery-file"
+                if single and not isinstance(body.get("path"), str):
+                    raise ValueError("请选择交付文件")
+                with delivery.download(body["path"] if single else None) as stream:
+                    size = stream.seek(0, 2)
+                    stream.seek(0)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream" if single else "application/zip")
+                    self.send_header("Content-Disposition", "attachment")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    try:
+                        shutil.copyfileobj(stream, self.wfile, length=1024 * 1024)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                return
             elif self.path == "/material-file":
                 key = json.loads(self.rfile.read(length))["id"]
                 with LOCK:

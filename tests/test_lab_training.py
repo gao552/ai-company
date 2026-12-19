@@ -49,7 +49,8 @@ class TrainingTest(unittest.TestCase):
                 executions.append(text)
                 if len(executions) == 1:
                     return {"action": "request_help", "request": "请在浏览器确认登录", "progress": "协助前私有记录"}
-                return {"progress": "完成", "outputs": {"answer": "示例结果"}}
+                return {"progress": "完成", "outputs": {"answer": "示例结果"},
+                        "verification": dict(method="抽查", outcome="passed", evidence="抽查内容完整")}
             if "standards" in x:
                 reviews.append(x)
                 grade = "未达标" if len(reviews) == 1 else "达标"
@@ -144,6 +145,8 @@ class TrainingTest(unittest.TestCase):
             waiting = wait_for(lambda s: any(j["owner_request"] for j in s["jobs"]))
             job = next(j for j in waiting["jobs"] if j["owner_request"])
             self.assertEqual(job["state"], "waiting")
+            with self.assertRaisesRegex(ValueError, "409"):
+                lab.command("/operations", dict(project=lab.source, action="retry", job=job["id"], step=job["steps"]))
             self.assertNotIn("协助前私有记录", json.dumps(waiting, ensure_ascii=False))
             # The monitor works with the browser closed and only sees public requests.
             with patch.object(room, "lab", lab), ThreadingHTTPServer(("127.0.0.1", 0), room.Handler) as console:
@@ -195,6 +198,14 @@ class TrainingTest(unittest.TestCase):
                 self.assertEqual(book["concepts"], "核心知识" if person=="概念设计师" else "协作与验收·"+person, phase)
                 self.assertNotIn("exam", book)
             root = next(t for t in state["tasks"] if t["id"] == lab.root)
+            leaf = next(f for f in state["files"] if f["task"] == job["task_id"])
+            snapshot = lab.command("/delivery", leaf)
+            self.assertEqual(snapshot["checks"][0]["method"], "抽查")
+            self.assertEqual(snapshot["checks"][0]["employee"], leaf["employee"])
+            final = dict(task=root["id"], version=root["version"])
+            lab.command("/verification", dict(**final, report=dict(method="复验", outcome="inconclusive", evidence="待补充")))
+            self.assertEqual(lab.command("/delivery", final)["checks"][0]["method"], "复验")
+            self.assertTrue(any(w["kind"]=="review" for w in lab.monitoring()["waits"]))
             original, cluster, team = lab.project_dir, lab.pgdata, set(lab.people)
             with room.LOCK:
                 with self.assertRaisesRegex(ValueError, "验收"):
@@ -215,6 +226,10 @@ class TrainingTest(unittest.TestCase):
                 self.assertNotEqual(lab.root, root["id"])
             latest = wait_for(lambda s: any(t["id"]==lab.root and t["state"]=="submitted" for t in s["tasks"]))
             next_root = next(t for t in latest["tasks"] if t["id"] == lab.root)
+            compared = lab.command("/delivery", dict(task=lab.root, version=next_root["version"], compare=final))
+            self.assertEqual(compared["changes"], {})
+            self.assertFalse(compared["checks"])
+            self.assertEqual(lab.command("/delivery", final)["checks"][0]["outcome"], "inconclusive")
             with room.LOCK:
                 lab.command("/review", {"expected":next_root["version"],"decision":"approve"})
                 restored = lab.command("/iteration", dict(action="restore", current=lab.root, stage=root["id"],reason="复核第一阶段"))
@@ -239,6 +254,8 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual([m["employee"] for m in second["team"]["members"]], [lab.director])
             self.assertNotEqual(lab.project_dir, original)
             self.assertFalse(second["tasks"] or second["files"] or second["events"])
+            with self.assertRaises(ValueError):
+                lab.command("/delivery", final)
             self.assertTrue(all(j["purpose"]=="meeting" for j in second["jobs"]))
             self.assertEqual(len(second["training"]),3)
             self.assertEqual(lab.query("SELECT to_json(count(*)) FROM tasks WHERE parent_id IS NULL"),2)

@@ -315,6 +315,18 @@ async fn autonomous_discussion_resumes_work_and_reopens_only_own_delivery() {
         let invitation = db.next_job(peer.id).await.unwrap().unwrap();
         db.checkpoint(
             &invitation,
+            &step(Outcome::Failed, json!({"progress":"暂时断线"})),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        assert!(db.next_job(person.id).await.unwrap().is_none());
+        db.resume(invitation.employment, invitation.id)
+            .await
+            .unwrap();
+        let invitation = db.next_job(peer.id).await.unwrap().unwrap();
+        db.checkpoint(
+            &invitation,
             &step(
                 Outcome::Done,
                 json!({"action":"decline","progress":"无补充"}),

@@ -16,6 +16,26 @@ pub trait OutputStore: Send + Sync {
     fn freeze(&self, project: Option<Uuid>, workspace: &Value, reference: &Value) -> Option<Value>;
 }
 
+/// A reported observation, independent of the decision to accept a delivery.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub method: String,
+    pub outcome: String,
+    pub evidence: String,
+}
+
+impl Verification {
+    pub fn valid(&self) -> bool {
+        matches!(self.outcome.as_str(), "passed" | "failed" | "inconclusive")
+            && [(&self.method, 1000), (&self.evidence, 16000)]
+                .into_iter()
+                .all(|(s, limit)| {
+                    !s.trim().is_empty() && !s.contains('\0') && s.chars().count() <= limit
+                })
+    }
+}
+
 pub const VALID_BINDING_KINDS: &[&str] = &["integer", "text", "artifact", "git_ref", "manifest"];
 pub const REWORK_INLINE_SINGLE_MAX_CHARS: usize = 512;
 pub const REWORK_INLINE_TOTAL_MAX_CHARS: usize = 2048;
