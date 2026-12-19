@@ -10,9 +10,9 @@ use ai_company_application::{
     delivery::{Binding, DeliveryStore, FileDraft, Outputs},
     document::{DocumentService, DocumentStore, Reader},
     employee::{
-        Colleague, EmployeeCredentialStore, EmployeePrincipal, EmployeeToolError, HiringRequest,
-        HiringRequestDraft, HiringRequestService, HiringRequestStatus, HiringRequestStore,
-        RosterStore,
+        Colleague, EmployeeCredentialStore, EmployeePrincipal, EmployeeToolError, FoundingPlan,
+        FoundingStore, HiringRequest, HiringRequestDraft, HiringRequestService,
+        HiringRequestStatus, HiringRequestStore, RosterStore,
     },
     meeting::{Booking, MeetingStore, Response as MeetingResponse},
     memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
@@ -162,7 +162,8 @@ fn memory_json(m: &Memory) -> Value {
 fn hiring_json(h: &HiringRequest) -> Value {
     json!({
         "id": h.id.to_string(),
-        "requester_employment_id": h.requester_employment_id.to_string(),
+        "requester_employment_id": h.requester_employment_id.map(EmploymentId::into_uuid),
+        "owner_id":h.owner_id,"lead_department_id":h.lead_department_id,"candidate_name":h.candidate_name,
         "related_task_id": h.related_task_id.map(TaskId::into_uuid),
         "role_title": h.role_title,
         "skills_required": h.skills_required,
@@ -1421,9 +1422,24 @@ async fn answer_assistance<S: RuntimeStore>(
     Ok(Json(json!({"id":id})))
 }
 
+async fn reserve_leadership<S: FoundingStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Json(plan): Json<FoundingPlan>,
+) -> Reply {
+    store.reserve_leadership(p.human, plan).await?;
+    Ok(Json(json!({"reserved":true})))
+}
+
 pub fn owner_tasks<S>(store: Arc<S>) -> Router
 where
-    S: CredentialStore + DeliveryStore + TaskStore + RuntimeStore + ProfileStore + 'static,
+    S: CredentialStore
+        + DeliveryStore
+        + TaskStore
+        + RuntimeStore
+        + ProfileStore
+        + FoundingStore
+        + 'static,
 {
     let routes = Router::new()
         .route(
@@ -1431,6 +1447,7 @@ where
             get(owner_profile::<S>).put(update_profile::<S>),
         )
         .route("/assistance", get(assistance_requests::<S>))
+        .route("/leadership", post(reserve_leadership::<S>))
         .route("/jobs/{id}/assistance", post(answer_assistance::<S>))
         .route("/meetings/turn", post(opening_turn::<S>))
         .route(

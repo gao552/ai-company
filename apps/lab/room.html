@@ -11,13 +11,26 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 @media(max-width:850px){.grid{grid-template-columns:1fr;gap:16px}.intro{align-items:flex-start;gap:15px;flex-direction:column}.bar{height:62px}.brand small,.model,.actions small{display:none}.card{padding:17px}.compose textarea{min-height:200px}h1{font-size:24px}main{padding-top:21px}nav{gap:7px}nav b{width:13px}.actions{gap:8px}button,select{padding:8px 11px}.row{gap:6px;flex-wrap:wrap}.brand{font-size:16px}.brand svg{width:28px}}
 #usage{margin-top:12px;font-size:13px}#usage summary{cursor:pointer;color:var(--green)}#calls{max-height:380px;overflow:auto;overflow-wrap:anywhere}#calls article{padding:10px 0;border-top:1px solid var(--line)}#calls small{display:block}
 </style>
-<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span id="modelBadge" class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>结束实验</button></div></div></header>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#096b58"/><path d="M9 25V14l9-5 9 5v11m-13 0v-8l4-2 4 2v8M18 22v3" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>AI 公司实验室<small>本地测试</small></div><div class="row"><span id="modelBadge" class="model muted">DeepSeek V4.1 Flash · 高思考</span><span id="live" class="label">未启动</span><button id="stop" class="danger bare" hidden>关闭公司</button></div></div></header>
 <main class="wrap">
-<div class="intro between"><div><h1 id="heading">主持启动会</h1><p id="subtitle">先和负责人讨论需求，由你决定何时开始执行。</p></div><nav><span id="n1" class="active"><i>1</i>启动会</span><b></b><span id="n2"><i>2</i>自主执行</span><b></b><span id="n3"><i>3</i>交付验收</span></nav></div>
+<div class="intro between"><div><h1 id="heading">主持启动会</h1><p id="subtitle">先和负责人讨论需求，由你决定何时开始执行。</p></div><nav id="stepsNav"><span id="n1" class="active"><i>1</i>启动会</span><b></b><span id="n2"><i>2</i>自主执行</span><b></b><span id="n3"><i>3</i>交付验收</span></nav></div>
 <div id="error" hidden></div>
 <div class="grid">
 <section>
 <div class="card approval" id="hostNotice" hidden><h2>DSH · 本机完全访问</h2><p>执行和工程整合使用当前 Windows 账号，可安装软件，访问范围超出项目目录。请仅运行可信任务。</p><small id="hostRoot"></small></div>
+<div class="card" id="setup">
+<div class="between"><h2>公司编制</h2><button class="link" id="importPlan">导入编制</button><input type="file" id="planFile" accept=".json" hidden></div>
+<label for="companyName">公司名称</label><input id="companyName" placeholder="填写公司名称">
+<label for="companyId">公司 ID · 留空自动生成</label><input id="companyId" placeholder="仅字母、数字、下划线或连字符">
+<label for="chief">公司总负责人岗位</label><input id="chief" value="公司总负责人">
+<label for="chiefName">候选人姓名 · 可选</label><input id="chiefName" placeholder="未填时沿用岗位名称">
+<label for="chiefSkills">总负责人职责</label><textarea rows="2" id="chiefSkills" placeholder="可填写管理范围和岗位职责"></textarea>
+<label for="departments">每行一个部门，可依次用竖线补充岗位、职责和姓名</label>
+<textarea id="departments" rows="5" placeholder="研发部 | 研发负责人 | 负责技术方案与交付质量&#10;设计部"></textarea>
+<div class="actions"><small>先保存编制。招聘和培训由你另行启动。</small><button class="primary" id="createCompany">成立公司</button></div></div>
+<div class="card" hidden id="formation"><div class="between"><h2>负责人到岗情况</h2><span id="qualified" class="label"></span></div>
+<div id="seats"></div><div class="actions" id="startHiring"><small>总负责人通过考核后，各部门负责人开始培训。将调用模型。</small><button id="recruit" class="primary">招聘并培训负责人</button></div></div>
+<div class="card" id="newProject" hidden><h2>新项目</h2><label for="projectId">项目 ID · 留空自动生成</label><input id="projectId" placeholder="项目独立保存，沿用本公司员工"></div>
 <div class="card" id="chat" hidden><div class="between panelTitle"><h2>会议记录</h2><small id="turns"></small></div><div class="scroll" id="messages"></div></div>
 <div class="card compose" id="composer">
 <div class="between"><h2 id="composeTitle">你的开场发言</h2><button class="link" id="sample"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="12" height="12" rx="2"/><path d="M5 6h6M5 9h4"/></svg>载入 SVG 测试题</button></div>
@@ -32,8 +45,10 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 </section>
 <aside>
 <div class="card" id="decision" hidden><h2>会议决策</h2><p class="muted" style="margin:6px 0 16px">听完总结后，确认最终需求和交付要求，再由项目负责人安排任务。</p><button class="primary" id="release" style="width:100%">结束会议并下达任务</button></div>
-<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="projectId">持久化项目 ID · 留空自动生成</label><input id="projectId" placeholder="例如：project_demo_01（仅字母、数字、下划线或连字符）"><label for="departments">参会部门 · 逗号分隔</label><input id="departments" value="算法部，美术部"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
-<div class="card" id="projectsCard" hidden><div class="between panelTitle"><h2>持久化项目</h2><small id="projectsCount"></small></div><div id="projectsList"></div></div>
+<div class="card"><div class="between panelTitle"><h2 id="peopleTitle">参会人员</h2><small id="count"></small></div><div id="people"></div><div id="org"><label for="harness">执行 Harness</label><select id="harness" style="width:100%"><option value="dsh">DeepSeek Harness（本地 DSH Desktop）</option><option value="files">内置 Rust Harness（files）</option></select></div></div>
+<div class="card" id="companiesCard" hidden><h2>打开公司</h2><div id="companies"></div></div>
+<div class="card" id="archiveCard" hidden><h2>项目归档</h2><div id="history"></div><button id="archive" class="bare">归档并返回公司</button></div>
+<div class="card" id="projectsCard" hidden><div class="between panelTitle"><h2>旧版项目</h2><small id="projectsCount"></small></div><div id="projectsList"></div></div>
 <div class="card"><h2>本次用量</h2><div class="stats"><div><small>模型轮次</small><strong id="steps">0</strong></div><div><small>未命中输入</small><strong id="tin">0</strong></div><div><small>输出 Token</small><strong id="tout">0</strong></div></div>
 <div class="stats"><div><small>缓存读取</small><strong id="tcache">—</strong></div><div><small>缓存命中率</small><strong id="chit">—</strong></div></div>
 <div class="stats"><div><small>其中推理 Token</small><strong id="reason">—</strong></div><div><small>非推理输出 Token</small><strong id="other">—</strong></div></div>
@@ -76,6 +91,7 @@ async function act(action,payload={}){
  try{
   const next=await api(action,payload);
   if(action=='speak')$('text').value='';
+  if(action=='archive'){for(const id of ['text','projectId','req','goal'])$(id).value='';$('outputs').value='成果';$('criteria').value='满足原始需求，交付内容完整可用'}
   if(action=='release')$('form').close();
   if(action=='stop'){location.reload();return}
   state=next;
@@ -86,14 +102,21 @@ async function refresh(){
  try{const next=await api('state');if(!busy&&prev===state){state=next;draw()}}catch(e){error(e)}finally{polling=false}
 }
 function render(id,html){if($(id)._last!==html){$(id).innerHTML=html;$(id)._last=html}}
+function departmentList(){
+ const raw=$('departments').value;
+ return raw.split(raw.includes('|')?/\n/:/[\n,，]/).filter(s=>s.trim()).map(line=>{
+   const [department,title,skills,name]=line.split('|').map(v=>v.trim());
+   return {department,title,skills,name};
+ });
+}
 function people(){
- const preview=state.phase=='idle', roster=preview?[...$('departments').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean).map(x=>['',{name:x+'负责人'}]),['p',{name:'项目负责人'}]]:Object.entries(state.people);
+ const preview=state.phase==='idle', roster=preview?[...departmentList().map(x=>['',{name:x.name||x.title||x.department+'负责人'}]),['p',{name:$('chiefName').value||$('chief').value||'公司总负责人'}]]:Object.entries(state.people||{});
  if(state.phase==='meeting')roster.sort(([a],[b])=>Number(a===state.director)-Number(b===state.director));
  const list=[['me',{name:'你 · 主持人'}],...roster];
  txt('count',list.length+' 人');
  render('people',list.map(([id,p],i)=>{
   const j=state.jobs?.find(j=>j.employment_id===id&&j.current&&['ready','queued','failed'].includes(j.state));
-  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'待入会':j?.state==='queued'?'等待发言':j?esc(title(j.purpose))+(j.state==='failed'?'失败':''):'空闲')+'</small>'+(!preview&&i?'<button class="link" data-work="'+esc(id)+'" aria-label="'+esc(p.name)+'的工作安排">安排</button>':'')+'</div>'}).join(''));
+  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'拟招聘':j?.state==='queued'?'等待发言':j?esc(title(j.purpose))+(j.state==='failed'?'失败':''):'空闲')+'</small>'+(!preview&&i?'<button class="link" data-work="'+esc(id)+'" aria-label="'+esc(p.name)+'的工作安排">安排</button>':'')+'</div>'}).join(''));
  if(!preview)render('speaker','<option value="">全体负责人</option>'+roster.filter(([id,p])=>p.head).map(([id,p])=>'<option value="'+id+'">'+esc(p.name)+'</option>').join(''));
 }
 function info(t){return '<div class="body">'+esc(t)+'</div>'}
@@ -129,7 +152,7 @@ function drawTraining(records,jobs){
    '<details data-key="'+j.id+'"><summary>交付自评 · '+stamp(j.updated_at)+'</summary>'+j.self_review.map((v,i)=>
    '<div class="task"><b>'+esc(book?.standards[i]?.name)+' · '+esc(v.grade)+'</b>'+info(v.evidence+'\n改进　'+v.improvement)+'</div>').join('')+'</details>').join(''):'';
   return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
-   (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'负责人')+'正在等待到岗'))+
+   (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'所有者')+'正在等待到岗'))+
    '<small>第 '+t.attempt+' 次培训'+(t.score?' · 辨别题 '+esc(t.score):'')+'</small>'+
    (sources?'<details data-key="'+t.id+'"><summary>学习主题与岗位手册</summary>'+sources+details+'</details>':'')+
    (exam?'<details data-key="exam-'+t.id+'"><summary>查看考核结果</summary>'+exam+'</details>':'')+reviews+
@@ -140,7 +163,7 @@ function drawTraining(records,jobs){
  show('training',!!records.length);
 }
 function draw(){
- const idle=state.phase=='idle', meeting=state.phase=='meeting', running=state.phase=='running';
+ const idle=state.phase=='idle', company=state.phase==='company', meeting=state.phase=='meeting', running=state.phase=='running';
  const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current&&j.purpose==='meeting'&&!j.meeting_id);
  const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id);
  const assistance=jobs.filter(j=>j.current&&j.state==='waiting'&&j.owner_request);
@@ -149,21 +172,39 @@ function draw(){
  if(state.harness&&!harnessSynced){$('harness').value=state.harness;harnessSynced=true}
  if(state.dsh_available===false){const opt=$('harness').querySelector('option[value="dsh"]');if(opt){opt.disabled=true;opt.textContent='DeepSeek Harness（未检测到本地 DSH Desktop）'}}
  txt('modelBadge','DeepSeek V4.1 Flash · 高思考 · '+(($('harness').value||state.harness)==='dsh'?'DSH Desktop（全阶段）':'Rust files'));
- txt('heading',running?(done?'交付完成':review?'验收交付':'观察执行'):'主持启动会');
- txt('subtitle',running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
+ txt('heading',idle?'组建或打开公司':company?state.company_name:running?(done?'交付完成':review?'验收交付':'观察执行'):'主持启动会');
+ txt('subtitle',idle?'公司独立保存组织、人员和培训记录，可持续承接项目。':company?(state.ready?'负责人已到岗，可以发起新项目。':'完成招聘与考核后方可召开首次会议。'):running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
  const host=(idle?$('harness').value:state.harness)==='dsh'&&state.permission_mode==='danger-full-access';
  show('hostNotice',host);
- txt('hostRoot',(idle?'项目根目录　':'当前项目　')+(state.project_root||state.projects_root||''));
- txt('live',idle?'未启动':done?'已完成':review?'待你验收':assistance.length?'待你协助':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
+ txt('hostRoot',(idle?'工作目录　':company?'当前公司　':'当前项目　')+(state.project_root||state.company_root||state.projects_root||''));
+ txt('live',idle?'未启动':company?(state.ready?'公司运行中':'筹建中'):done?'已完成':review?'待你验收':assistance.length?'待你协助':failures.length?'任务失败':state.requests?.length?'待你审批':meeting?'会议中':'实验中');
  ['n1','n2','n3'].forEach((id,i)=>$(id).classList.toggle('active',i===(running?(done||review?2:1):0)));
- show('org',idle);show('sample',idle);show('explain',idle);show('composer',!running);show('stop',!idle);show('speaker',meeting);show('decision',meeting);show('chat',!idle);
+ const canStart=company&&state.ready;
+ show('setup',idle);show('formation',company);show('stepsNav',meeting||running);
+ show('org',idle);show('sample',canStart);show('explain',canStart);show('newProject',canStart);
+ show('composer',canStart||meeting);show('stop',!idle);show('speaker',meeting);
+ show('decision',meeting);show('chat',meeting||running);
+ show('todo',false);show('training',false);show('companiesCard',idle&&!!state.companies?.length);
+ show('archiveCard',!!state.company_id&&((company&&state.history?.length)||done||meeting));
+ show('archive',done||meeting);
+ txt('archive',meeting?'撤回未下达的项目':'归档并返回公司');
+ render('history',company?(state.history||[]).map(p=>'<div class="task"><h3>'+esc(p.id)+'</h3><small>'+esc(p.status==='completed'?'已验收':'未下达')+' · '+esc(p.updated_at)+'</small>'+info(p.path)+'</div>').join(''):'');
+ if(company){
+  const seats=state.staffing, filled=seats.filter(s=>s.employment).length;
+  txt('qualified',filled+' / '+seats.length+' 已到岗');
+  render('seats',seats.map(s=>{
+   const t=records.find(r=>r.id===s.id);
+   return '<div class="task between"><b>'+esc(s.title)+'</b><span class="label">'+esc(s.employment?'已到岗':t?.state==='failed'?'待重试':t?.stage||'待招聘')+'</span></div>';
+  }).join(''));
+  show('startHiring',!state.ready&&!records.some(t=>t.leader&&t.state==='training'));
+ }
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
- txt('peopleTitle',running?'项目团队':'参会人员');
- txt('composeTitle',idle?'你的开场发言':'继续主持');txt('send',idle?'发起启动会　↗':pending?'等待回复…':'发送发言　↗');
+ txt('peopleTitle',idle?'拟设岗位':company?'在职员工':running?'项目团队':'参会人员');
+ txt('composeTitle',canStart?'你的开场发言':'继续主持');txt('send',canStart?'发起启动会　↗':pending?'等待回复…':'发送发言　↗');
  $('send').disabled=meeting&&pending;
  $('speaker').disabled=meeting&&(!state.can_target||pending);
  $('release').disabled=meeting&&(!state.can_release||pending);
- txt('hint',idle?'发送后将启动独立测试环境，并调用真实模型。':'点名部门后，由该部门发言，项目负责人最后总结。');
+ txt('hint',canStart?'发送后创建项目，负责人按顺序讨论。':'点名部门后，由该部门发言，项目负责人最后总结。');
  $('text').style.minHeight=meeting?'108px':'';if(meeting)$('text').placeholder='输入追问、补充要求或会议决定…';
  people();
  let liveSteps=0,liveIn=0,liveOut=0,liveCache=0;
@@ -182,6 +223,7 @@ function draw(){
  drawUsage(jobs);
  if(idle){
   txt('foot','项目根目录　'+(state.projects_root||'')+'　·　仅在本机运行');
+  render('companies',(state.companies||[]).map(c=>'<div class="task"><h3>'+esc(c.company_name)+'</h3><small>'+esc(c.project_id||'无当前项目')+' · '+esc(c.updated_at)+'</small><div class="actions"><button data-company="'+esc(c.company_id)+'" class="primary">打开公司</button></div></div>').join(''));
   const list=state.projects||[];
   show('projectsCard',list.length>0);
   txt('projectsCount',list.length+' 个');
@@ -189,7 +231,8 @@ function draw(){
   return;
  }
  show('projectsCard',false);
- txt('foot','持久化项目　'+(state.project_root||state.folder)+'　·　结束实验仅清理可重建缓存，源码、制品与状态库均保留');
+ txt('foot',(state.company_name||'旧版项目')+'　·　'+(state.project_root||state.company_root||state.folder)+'　·　关闭后可恢复');
+ if(company){drawTraining(records.filter(t=>t.leader),jobs);return}
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
  const messages=state.rounds.map(r=>'<div class="bubble mine"><h3>你 · 主持人</h3>'+info(r.text)+'</div>'+Object.entries(r.jobs).map(([id,j])=>{
   const m=byId[j];return '<div class="bubble"><h3>'+name(id)+(id===state.director?' · 总结':'')+'</h3>'+info(m?.state==='failed'?'本轮发言失败，请检查本地服务日志。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
@@ -209,7 +252,7 @@ function draw(){
  const files=state.files||[];
  const lookup=id=>tasks.find(t=>t.id===id)?.title||'';
  const open=f=>'<button class="link" data-file="'+f.task+'" data-v="'+f.version+'">查看 v'+f.version+' 交付 ↗</button>';
- drawTraining(records,jobs);
+ drawTraining(records.filter(t=>!t.leader),jobs);
  const requests=unprocessed.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' 提出申请</p>'+info(r.reason)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并开始培训</button></div></div>').join('');
  const finalFile=files.find(f=>f.task===root?.id&&f.version===root?.version);
  const failed=failures.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'失败</h2>'+info(lookup(j.task_id))+info(j.progress||'未返回有效结果，请检查服务日志。')+'</div>').join('');
@@ -245,13 +288,27 @@ function draw(){
  render('events',timeline||'等待调度…');$('events').querySelectorAll('details').forEach(d=>{if(expanded.includes(d.textContent))d.open=true});
  txt('updated','更新于 '+stamp(Date.now()))
 }
-$('departments').oninput=people;
+$('departments').oninput=$('chief').oninput=$('chiefName').oninput=people;
+$('importPlan').onclick=()=>$('planFile').click();
+$('planFile').onchange=async()=>{
+ try{
+  const f=$('planFile').files[0];if(!f)return;
+  const p=JSON.parse((await f.text()).replace(/^\uFEFF/,''));
+  const rows=p.departments.map(v=>typeof v==='string'?v:[v.department,v.title,v.skills,v.name].join(' | '));
+  $('companyName').value=p.company_name||'';$('chief').value=p.director?.title||'公司总负责人';
+  $('chiefName').value=p.director?.name||'';$('chiefSkills').value=p.director?.skills||'';$('departments').value=rows.join('\n');people();
+ }catch(e){error(new Error('请检查编制 JSON 的部门和岗位字段'))}
+};
+$('createCompany').onclick=()=>act('company',{company_name:$('companyName').value,company_id:$('companyId').value,
+ director:{title:$('chief').value,name:$('chiefName').value,skills:$('chiefSkills').value},departments:departmentList(),harness:$('harness').value});
+$('recruit').onclick=()=>act('recruit');
+$('archive').onclick=()=>{if(confirm(state.phase==='meeting'?'保留会议记录并撤回本项目？':'归档已验收项目并返回公司？'))act('archive')};
 $('harness').onchange=draw;
 $('sample').onclick=async()=>{try{const d=await api('sample');$('text').value=d.text;$('goal').value='制作 SVG 插画并交付答案说明';$('outputs').value='result.svg，答案说明'}catch(e){error(e)}};
 $('send').onclick=()=>act('speak',{text:$('text').value,departments:$('departments').value,speaker:$('speaker').value,harness:$('harness').value,project_id:$('projectId').value});
 $('release').onclick=()=>{if(!$('req').value)$('req').value=state.requirement;if(!$('goal').value)$('goal').value='完成启动会确认的项目';$('form').showModal()};
 $('confirm').onclick=()=>act('release',{goal:$('goal').value,requirement:$('req').value,outputs:$('outputs').value,criteria:$('criteria').value});
-$('stop').onclick=()=>{if(confirm('停止当前实验？将关闭服务与持久化数据库、仅清理可重建缓存；项目源码、工作副本、制品和数据库状态均保留，可随时重新打开恢复。'))act('stop')};
+$('stop').onclick=()=>{if(confirm('暂停并关闭公司？公司与项目存档均保留，未完成的培训可在下次打开后重试。'))act('stop')};
 let editingProfile;
 $('people').addEventListener('click',async e=>{
  const employee=e.target.closest('[data-work]')?.dataset.work;
@@ -292,6 +349,7 @@ let urls=[];
 $('viewer').onclose=()=>{urls.forEach(u=>URL.revokeObjectURL(u));urls=[]};
 document.addEventListener('click',async e=>{
  const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.company)act('open-company',{company_id:b.dataset.company});
  if(b.dataset.open)act('open',{project_id:b.dataset.open,harness:$('harness').value});
  if(b.dataset.hire)act('hire',{id:b.dataset.hire,action:b.dataset.a});
  if(b.id=='pass'||b.id=='back'){

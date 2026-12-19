@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
+from lab_setup import prepare_company
 
 
 class LabPersistenceTest(unittest.TestCase):
@@ -120,6 +121,7 @@ class LabPersistenceTest(unittest.TestCase):
             self.addCleanup(lab1.close)
 
             # 1. Start persistent project & run opening meeting
+            prepare_company(lab1, "程序部，美术部")
             lab1.speak({
                 "text": "完成协作演示",
                 "departments": "程序部，美术部",
@@ -166,6 +168,8 @@ class LabPersistenceTest(unittest.TestCase):
             root_task_id = snap_before["tasks"][0]["id"]
             people_before = dict(snap_before["people"])
             project_root = Path(snap_before["project_root"])
+            company_root = Path(snap_before["company_root"])
+            company_id = lab1.company_id
 
             # 3. Populate durable layers + rebuildable cache layers
             (project_root / "repo" / "notes.txt").write_text("config_version=5\n", encoding="utf-8")
@@ -186,7 +190,7 @@ class LabPersistenceTest(unittest.TestCase):
             self.assertEqual((wt_dev / "player.gd").read_text(encoding="utf-8"), "extends Node2D\n")
             self.assertEqual(len((project_root / "artifacts" / "hero.png").read_bytes()), 516)
             self.assertEqual(len((project_root / "releases" / "demo.pck").read_bytes()), 516)
-            self.assertTrue((project_root / "state" / "pgdata" / "PG_VERSION").is_file())
+            self.assertTrue((company_root / "state" / "pgdata" / "PG_VERSION").is_file())
             self.assertTrue((project_root / "state" / "lab_session.json").is_file())
 
             self.assertTrue((wt_dev / ".local" / "cache.bin").is_file())
@@ -197,9 +201,9 @@ class LabPersistenceTest(unittest.TestCase):
             self.addCleanup(lab2.close)
             idle_snap = lab2.snapshot()
             self.assertEqual(idle_snap["phase"], "idle")
-            self.assertTrue(any(p["id"] == pid for p in idle_snap["projects"]))
+            self.assertTrue(any(c["company_id"] == company_id for c in idle_snap["companies"]))
 
-            lab2.reopen(pid)
+            lab2.open_company(company_id)
             snap_after = lab2.snapshot()
             self.assertEqual(snap_after["phase"], "running")
             self.assertEqual(snap_after["project_id"], pid)

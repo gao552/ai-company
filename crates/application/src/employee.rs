@@ -91,7 +91,10 @@ impl HiringRequestStatus {
 #[derive(Debug, Clone)]
 pub struct HiringRequest {
     pub id: Uuid,
-    pub requester_employment_id: EmploymentId,
+    pub requester_employment_id: Option<EmploymentId>,
+    pub owner_id: Option<Uuid>,
+    pub lead_department_id: Option<Uuid>,
+    pub candidate_name: Option<String>,
     pub related_task_id: Option<TaskId>,
     pub role_title: String,
     pub skills_required: String,
@@ -100,6 +103,42 @@ pub struct HiringRequest {
     pub version: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadershipSeat {
+    pub id: Uuid,
+    pub dept: Uuid,
+    pub position: Uuid,
+    pub name: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoundingPlan {
+    pub seats: Vec<LeadershipSeat>,
+}
+
+impl FoundingPlan {
+    pub fn valid(&self) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        let mut departments = std::collections::HashSet::new();
+        let mut positions = std::collections::HashSet::new();
+        !self.seats.is_empty()
+            && self.seats.iter().all(|s| {
+                ids.insert(s.id)
+                    && departments.insert(s.dept)
+                    && positions.insert(s.position)
+                    && !s.name.trim().is_empty()
+                    && !s.name.contains('\0')
+            })
+    }
+}
+
+#[async_trait]
+pub trait FoundingStore: Send + Sync {
+    async fn reserve_leadership(&self, owner: HumanId, plan: FoundingPlan) -> Result<()>;
 }
 
 pub struct HiringRequestDraft<'a> {

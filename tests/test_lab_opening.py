@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
+from lab_setup import prepare_company
 
 
 class OpeningTest(unittest.TestCase):
@@ -53,6 +54,7 @@ class OpeningTest(unittest.TestCase):
 
         with patch.object(room, "GATEWAY", f"http://127.0.0.1:{gateway.server_port}/"), \
                 patch.object(room, "load_hhh_key", return_value=""):
+            prepare_company(lab, "算法部，美术部")
             lab.speak({"text": "讨论风险", "departments": "算法部，美术部", "harness": "off"})
         wait_for(lambda: len(calls) == 3)
         self.assertEqual([c[0] for c in calls], ["算法部负责人", "美术部负责人", "项目负责人"])

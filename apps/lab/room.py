@@ -1,6 +1,5 @@
-"""Loopback-only experiment console. The owner opens the project. Employees schedule their own discussions."""
+"""Local company console. A team can operate before, between and after projects."""
 import json, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, uuid, webbrowser
-from datetime import datetime
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "tests"), str(ROOT / "dsh-poc")]
 from training import Onboarding
+from company import CompanyLifecycle
 from e2e import build_server, free_port
 from gateway_proxy import load_hhh_key
 
@@ -39,25 +39,25 @@ SELECT json_build_object(
  CASE WHEN r.purpose='execute' AND r.state='done' AND r.progress IS JSON OBJECT
       THEN r.progress::jsonb->'self_review' END AS self_review,
  EXISTS(SELECT 1 FROM scoped_runtime_jobs s WHERE s.id=r.id) AS current
- FROM runtime_jobs r) j),
+ FROM selected_jobs r) j),
  'tasks',(SELECT coalesce(json_agg(json_build_object('id',id,'parent',parent_id,'actor',coalesce(assignee,candidate),
- 'title',objective,'version',version,'state',state,'delivery',delivery)),'[]') FROM tasks),
+ 'title',objective,'version',version,'state',state,'delivery',delivery)),'[]') FROM tasks WHERE id IN (SELECT * FROM selected)),
  'events',(SELECT coalesce(json_agg(json_build_object('time',occurred_at,'action',action,'task',task_id,
- 'actor',actor_employment,'note',left(note,4000)) ORDER BY occurred_at),'[]') FROM task_events),
+ 'actor',actor_employment,'note',left(note,4000)) ORDER BY occurred_at),'[]') FROM task_events WHERE task_id IN (SELECT * FROM selected)),
  'requests',(SELECT coalesce(json_agg(json_build_object('id',id,'actor',requester_employment_id,
- 'title',role_title,'reason',reason,'version',version,'skills',skills_required)),'[]') FROM hiring_requests WHERE status='pending'),
+ 'title',role_title,'reason',reason,'version',version,'skills',skills_required)),'[]') FROM hiring_requests WHERE status='pending' AND requester_employment_id IS NOT NULL AND (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))),
  'files',(SELECT coalesce(json_agg(json_build_object('task',s.task_id,'version',s.version,'keys',jsonb_object_keys_list.keys)),'[]')
- FROM task_submissions s CROSS JOIN LATERAL (SELECT json_agg(k) AS keys FROM jsonb_object_keys(s.outputs) k) jsonb_object_keys_list),
+ FROM scoped_submissions s CROSS JOIN LATERAL (SELECT json_agg(k) AS keys FROM jsonb_object_keys(s.outputs) k) jsonb_object_keys_list),
  'plans',(SELECT coalesce(json_agg(json_build_object('actor',employment_id,'task',task_id,'created',created_at,
  'source',coalesce((SELECT CASE WHEN w.agent_id IS NULL THEN 'duty' ELSE 'initiative' END FROM work_patterns w WHERE w.id=employee_plans.pattern_id),'personal'),
  'due',due_at,'wake_on',wake_on,'ready',ready_at,'reason',reason,'closed',closed_at,'outcome',outcome)
- ORDER BY created_at),'[]') FROM employee_plans),
+ ORDER BY created_at),'[]') FROM employee_plans WHERE task_id IS NULL OR task_id IN (SELECT * FROM selected)),
  'dialogues',(SELECT coalesce(json_agg(json_build_object('id',m.id,'host',m.host,'topic',m.topic,
  'start',m.starts_at,'closed',d.closed_at,'conclusion',d.conclusion)
- ORDER BY m.starts_at),'[]') FROM meetings m JOIN project_dialogues d ON d.id=m.id),
+ ORDER BY m.starts_at),'[]') FROM meetings m JOIN discussions d ON d.id=m.id),
  'meetings',(SELECT coalesce(json_agg(json_build_object('topic',topic,'start',starts_at,'end',ends_at)),'[]')
- FROM (SELECT topic,starts_at,ends_at FROM current_kickoffs
- UNION ALL SELECT m.topic,m.starts_at,m.ends_at FROM meetings m JOIN project_dialogues d ON m.id=d.id
+ FROM (SELECT topic,starts_at,ends_at FROM current_kickoffs WHERE task_id IN (SELECT * FROM selected)
+ UNION ALL SELECT m.topic,m.starts_at,m.ends_at FROM meetings m JOIN discussions d ON m.id=d.id
  WHERE d.closed_at IS NULL AND NOT m.cancelled) calendar)
 )
 """
@@ -108,12 +108,14 @@ def detect_dsh_available():
     return False
 
 
-class Lab:
+class Lab(CompanyLifecycle):
     def __init__(self):
         self.phase = "idle"
         self.people, self.rounds = {}, []
-        self.proc = self.tmp = self.folder = None
+        self.proc = self.folder = None
         self.project_id = self.project_dir = self.pgdata = self.server_exe = None
+        self.company_dir = self.company_id = self.company_name = self.director = None
+        self.staffing, self.history = [], []
         self.active_projects_root = None
         self.started = False
         self.requirement = self.root = None
@@ -166,28 +168,6 @@ class Lab:
         items.sort(key=lambda x: str(x.get("updated_at", "")), reverse=True)
         return items
 
-    def save_session_state(self):
-        if not self.project_dir:
-            return
-        state_dir = self.project_dir / "state"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "project_id": self.project_id,
-            "phase": self.phase,
-            "harness": self.harness,
-            "director": getattr(self, "director", None),
-            "source": self.source,
-            "root": self.root,
-            "requirement": self.requirement,
-            "rounds": self.rounds,
-            "people": self.people,
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        target = state_dir / "lab_session.json"
-        tmp = state_dir / f"lab_session.{secrets.token_hex(4)}.tmp"
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(target)
-
     def refresh_people_from_db(self):
         rows = self.query(
             """SELECT coalesce(json_agg(json_build_object(
@@ -196,7 +176,7 @@ class Lab:
                      SELECT 1 FROM departments d WHERE d.leader_employment_id = e.id AND d.status = 'active'))
                ) ORDER BY e.created_at), '[]')
                FROM employments e JOIN agents a ON a.id = e.agent_id
-               WHERE e.status <> 'ended'"""
+               WHERE e.status = 'active'"""
         )
         self.people = {
             r["id"]: {"name": r["name"], "dept": r["dept"], "head": bool(r["head"])}
@@ -252,6 +232,13 @@ class Lab:
 
     def _build_runtime_env(self, project_dir, port, pgport, dbpass, desktop):
         tmp = project_dir / "cache" / "tmp"
+        endpoint = "http://127.0.0.1:18000/v1/chat/completions" if desktop else GATEWAY
+        try:
+            key = "" if desktop else load_hhh_key()
+        except (OSError, KeyError, RuntimeError):
+            if self.project_id:
+                raise ValueError("请先配置模型网关凭据") from None
+            endpoint, key = "", ""
         env = dict(
             os.environ,
             HOST="127.0.0.1",
@@ -260,13 +247,13 @@ class Lab:
             DATABASE_URL=f"postgres://tester:{dbpass}@127.0.0.1:{pgport}/room",
             MIGRATIONS_DIR=str(ROOT / "migrations"),
             RUNTIME_MODEL=MODEL,
-            RUNTIME_MODEL_URL="http://127.0.0.1:18000/v1/chat/completions" if desktop else GATEWAY,
-            RUNTIME_MODEL_KEY="" if desktop else load_hhh_key(),
+            RUNTIME_MODEL_URL=endpoint,
+            RUNTIME_MODEL_KEY=key,
             RUNTIME_REASONING_EFFORT="high",
             RUNTIME_THINKING="true",
             RUST_LOG="warn,company_lab=debug",
             NO_COLOR="1",
-            AI_COMPANY_PROJECTS_ROOT=str(self.projects_root()),
+            AI_COMPANY_PROJECTS_ROOT=str(self.active_projects_root or self.projects_root()),
             AI_COMPANY_REPO_ROOT=str(project_dir / "repo"),
             AI_COMPANY_ARTIFACTS_ROOT=str(project_dir / "artifacts"),
             RUNTIME_HARNESS=self.harness,
@@ -288,6 +275,8 @@ class Lab:
         return env
 
     def _prepare_server_binary(self, project_dir):
+        if self.server_exe:
+            return self.server_exe
         exe = build_server()
         if os.name == "nt":
             # Windows locks a running executable. Copy into rebuildable cache/bin.
@@ -299,7 +288,7 @@ class Lab:
         return exe
 
     def _init_project_layout(self, project_id):
-        raw_exe = build_server()
+        raw_exe = self.server_exe or build_server()
         out = subprocess.check_output(
             [raw_exe, "project", "init", project_id],
             cwd=ROOT, env=self._project_env(), creationflags=HIDDEN, text=True, encoding="utf-8"
@@ -309,7 +298,7 @@ class Lab:
 
     def _launch_server(self, exe, env, rotate_token=False):
         self.onboarding = Onboarding(self, LOCK, exe, env)
-        if self.harness == "dsh":
+        if self.harness == "dsh" and self.project_id:
             preflight = subprocess.run(
                 [exe, "preflight-sandbox"], cwd=ROOT, env=env,
                 creationflags=HIDDEN, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45
@@ -345,33 +334,28 @@ class Lab:
         else:
             raise RuntimeError("本地服务启动超时")
 
-    def start(self, departments, harness=None, project_id=None):
-        chosen = (harness or self.harness or "files").strip()
-        if chosen not in ("dsh", "files", "off"):
-            raise ValueError("不支持的 Harness 类型：" + chosen)
-        if os.name == "nt":
-            import ctypes
-            if ctypes.windll.shell32.IsUserAnAdmin():
-                raise RuntimeError("当前测试台以管理员身份运行。请关闭启动窗口，用普通用户双击启动测试台.cmd，再重新发起会议。")
-        self.harness = chosen
-        desktop = chosen == "dsh" and os.environ.get("LAB_DSH_DESKTOP") == "1"
-        if desktop:
-            credentials = Path.home() / ".dsh" / ".credentials.yaml"
-            if not credentials.is_file():
-                raise ValueError("请在 DeepSeek Harness 中配置 deepp 凭据")
-            self.check_dsh_gateway()
-        pid = (project_id or "").strip() or ("proj_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
-        self.active_projects_root = self.projects_root()
-        project_dir, _ = self._init_project_layout(pid)
-        pgdata = project_dir / "state" / "pgdata"
-        if (pgdata / "PG_VERSION").is_file():
-            raise ValueError(f"项目 `{pid}` 已存在持久化状态库，请使用“打开并恢复”重连，或更换新项目 ID。")
-        self.phase = "opening"
-        self.project_id = pid
-        self.project_dir = project_dir
-        self.pgdata = pgdata
+    def _database(self, fresh):
+        project_dir = self.company_dir
+        pgdata = self.pgdata = project_dir / "state" / "pgdata"
         self.folder = project_dir / "logs"
         self.folder.mkdir(parents=True, exist_ok=True)
+        if not fresh:
+            creds = json.loads((project_dir / "state" / "pg_credentials.json").read_text(encoding="utf-8"))
+            pgport = str(free_port())
+            self.pg_env = dict(
+                os.environ,
+                PGHOST="127.0.0.1",
+                PGPORT=pgport,
+                PGUSER="postgres",
+                PGPASSWORD=creds["pg_password"],
+                PGDATABASE="postgres",
+                PGCLIENTENCODING="UTF8",
+            )
+            self.pg("pg_ctl", "-D", str(pgdata), "-w", "-l", str(self.folder / "postgres.log"),
+                    "-o", f"-h 127.0.0.1 -p {pgport}", "start")
+            self.started = True
+            self.pg_env.update(PGDATABASE="room", PGUSER="tester", PGPASSWORD=creds["db_password"])
+            return
         password = secrets.token_hex(24)
         dbpass = secrets.token_hex(24)
         pw = project_dir / "cache" / "tmp" / f"pw_{secrets.token_hex(6)}"
@@ -394,99 +378,40 @@ class Lab:
         self.pg("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", sql=f"CREATE ROLE tester LOGIN PASSWORD '{dbpass}'")
         self.pg("createdb", "-w", "-O", "tester", "room")
         self.pg_env.update(PGDATABASE="room", PGUSER="tester", PGPASSWORD=dbpass)
-        port = str(free_port())
-        self.base = "http://127.0.0.1:" + port
-        env = self._build_runtime_env(project_dir, port, pgport, dbpass, desktop)
-        exe = self._prepare_server_binary(project_dir)
-        self._launch_server(exe, env, rotate_token=False)
-        company = self.api("/v1/company", {"name": "自主协作实验室", "root_name": "总办"})
-        root = company["root_department"]["id"]
-        self.director = self.hire("项目负责人", root, None)
-        for title in departments:
-            dept = self.api("/v1/departments", {"name": title, "parent_id": root})
-            head = self.hire(title + "负责人", dept["id"], self.director)
-            self.api(f"/v1/departments/{dept['id']}/leader", {"leader_employment_id": head}, "PUT", dept["version"])
-        self.phase = "meeting"
-        self.save_session_state()
 
-    def reopen(self, project_id, harness=None):
-        if self.phase != "idle":
-            raise ValueError("当前已有运行中的实验，请先结束当前实验后再打开其他项目。")
-        pid = (project_id or "").strip()
-        if not pid:
-            raise ValueError("请指定要恢复的项目 ID")
-        if os.name == "nt":
-            import ctypes
-            if ctypes.windll.shell32.IsUserAnAdmin():
-                raise RuntimeError("当前测试台以管理员身份运行。请关闭启动窗口，用普通用户双击启动测试台.cmd，再重新打开项目。")
-        self.active_projects_root = self.projects_root()
-        project_dir, _ = self._init_project_layout(pid)
-        pgdata = project_dir / "state" / "pgdata"
-        creds_file = project_dir / "state" / "pg_credentials.json"
-        sess_file = project_dir / "state" / "lab_session.json"
-        if not (pgdata / "PG_VERSION").is_file() or not creds_file.is_file() or not sess_file.is_file():
-            raise ValueError(f"项目 `{pid}` 缺少持久化数据库或会话状态，无法恢复。")
-        saved = json.loads(sess_file.read_text(encoding="utf-8"))
-        creds = json.loads(creds_file.read_text(encoding="utf-8"))
-        chosen = (harness or saved.get("harness") or self.harness or "files").strip()
-        if chosen not in ("dsh", "files", "off"):
-            raise ValueError("不支持的 Harness 类型：" + chosen)
-        self.harness = chosen
-        desktop = chosen == "dsh" and os.environ.get("LAB_DSH_DESKTOP") == "1"
-        if desktop:
-            credentials = Path.home() / ".dsh" / ".credentials.yaml"
-            if not credentials.is_file():
-                raise ValueError("请在 DeepSeek Harness 中配置 deepp 凭据")
-            self.check_dsh_gateway()
-        self.phase = "opening"
-        self.project_id = pid
-        self.project_dir = project_dir
-        self.pgdata = pgdata
-        self.folder = project_dir / "logs"
-        self.folder.mkdir(parents=True, exist_ok=True)
-        pgport = str(free_port())
-        self.pg_env = dict(
-            os.environ,
-            PGHOST="127.0.0.1",
-            PGPORT=pgport,
-            PGUSER="postgres",
-            PGPASSWORD=creds["pg_password"],
-            PGDATABASE="postgres",
-            PGCLIENTENCODING="UTF8",
-        )
-        self.pg("pg_ctl", "-D", str(pgdata), "-w", "-l", str(self.folder / "postgres.log"),
-                "-o", f"-h 127.0.0.1 -p {pgport}", "start")
-        self.started = True
-        self.pg_env.update(PGDATABASE="room", PGUSER="tester", PGPASSWORD=creds["db_password"])
+    def _serve(self, fresh=False):
+        workspace = self.project_dir or self.company_dir
+        self.folder = workspace / "logs"
+        self.trace_offset, self.tools, self.usage = 0, [], {}
         port = str(free_port())
         self.base = "http://127.0.0.1:" + port
-        env = self._build_runtime_env(project_dir, port, pgport, creds["db_password"], desktop)
-        exe = self._prepare_server_binary(project_dir)
-        self._launch_server(exe, env, rotate_token=True)
-        self.director = saved.get("director")
-        self.source = saved.get("source") or uid()
-        self.root = saved.get("root")
-        self.requirement = saved.get("requirement")
-        self.rounds = saved.get("rounds") or []
-        self.phase = saved.get("phase") or ("running" if self.root else "meeting")
-        self.refresh_people_from_db()
-        self.save_session_state()
+        desktop = self.harness == "dsh" and os.environ.get("LAB_DSH_DESKTOP") == "1"
+        env = self._build_runtime_env(workspace, port, self.pg_env["PGPORT"], self.pg_env["PGPASSWORD"], desktop)
+        exe = self._prepare_server_binary(self.company_dir)
+        self._launch_server(exe, env, rotate_token=not fresh)
+
+    def _stop_service(self):
+        if self.onboarding:
+            self.onboarding.stop.set()
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+        self.proc = self.onboarding = None
 
     def clean_cache(self, project_id=None):
         pid = (project_id or self.project_id or "").strip()
         if not pid:
             raise ValueError("请指定要清理缓存的项目 ID")
-        raw_exe = build_server()
+        raw_exe = self.server_exe if self.company_id and self.server_exe else build_server()
         cmd = [raw_exe, "project", "clean-cache", pid]
         out = subprocess.check_output(
             cmd, cwd=ROOT, env=self._project_env(), creationflags=HIDDEN, text=True, encoding="utf-8"
         )
         return json.loads(out)
-
-    def hire(self, title, dept, manager):
-        key = uid()
-        pos = self.api("/v1/positions", {"title": title, "responsibilities": [title]}, key="pos-" + key)
-        return self.appoint(title, dept, manager, key, pos["id"], head=True)
 
     def appoint(self, title, dept, manager, key, position, head):
         agent = self.api("/v1/agents", {"name": title, "assignment": {"department_id": dept,
@@ -500,10 +425,10 @@ class Lab:
             return {"phase": "idle", "people": {}, "rounds": [],
                     "harness": self.harness, "dsh_available": self.dsh_available,
                     "projects_root": str(self.projects_root()), "permission_mode": self.permission_mode,
-                    "projects": self.list_persisted_projects()}
+                    "companies": self.list_companies(), "projects": self.list_persisted_projects()}
         if self.proc.poll() is not None:
             raise RuntimeError("Rust 服务已退出，请查看 " + str(self.folder / "server.log"))
-        state = self.query(SNAPSHOT)
+        state = self.query(self.scoped(SNAPSHOT))
         with (self.folder / "server.log").open("rb") as log:
             log.seek(self.trace_offset)
             for line in log:
@@ -537,7 +462,8 @@ class Lab:
                 if call.get("first_write"):
                     job["first_write_reasoning_tokens"] = total
             job["reasoning_tokens"] = total if calls else None
-        state["tools"] = self.tools
+        job_ids = {j["id"] for j in state["jobs"]}
+        state["tools"] = [t for t in self.tools if t["job"] in job_ids]
         state["training"] = [dict(record) for record in self.onboarding.records.values()]
         if self.phase == "meeting":
             jobs = {j["id"]: j for j in state["jobs"]}
@@ -545,6 +471,8 @@ class Lab:
             summary = self.rounds[-1]["jobs"].get(self.director) if self.rounds else None
             state["can_release"] = state["can_target"] and jobs.get(summary, {}).get("state") == "done"
         state.update(phase=self.phase, people=self.people, rounds=self.rounds, folder=str(self.folder),
+                     company_id=self.company_id, company_name=self.company_name, company_root=str(self.company_dir),
+                     staffing=self.staffing, ready=self.leaders_ready(), history=self.history,
                      project_id=self.project_id, project_root=str(self.project_dir) if self.project_dir else None,
                      requirement=self.requirement, director=self.director,
                      harness=self.harness, dsh_available=self.dsh_available, permission_mode=self.permission_mode)
@@ -553,20 +481,14 @@ class Lab:
 
     def speak(self, body):
         text = body["text"].strip()
-        if not text or self.phase not in ("idle", "meeting"):
-            raise ValueError("请在启动会阶段输入发言")
-        if self.phase == "idle":
-            names = [s.strip() for s in body["departments"].replace("，", ",").split(",") if s.strip()]
-            if not names or len(set(names)) != len(names):
-                raise ValueError("请填写不重复的部门名称")
+        if not text or self.phase not in ("company", "meeting"):
+            raise ValueError("请先成立或打开公司，待负责人到岗后再发言")
+        if not self.leaders_ready():
+            raise ValueError("请等待全部负责人培训合格并正式到岗")
+        self.check_dsh_gateway()
+        if self.phase == "company":
+            self.begin_project(body.get("project_id"))
             self.requirement = text
-            try:
-                self.start(names, body.get("harness"), body.get("project_id"))
-            except Exception:
-                self.close()
-                raise
-        else:
-            self.check_dsh_gateway()
         state = self.snapshot()
         jobs = {j["id"]: j for j in state["jobs"]}
         if any(j["state"] == "ready" and j["purpose"] == "meeting" and not j.get("meeting_id") for j in jobs.values()):
@@ -577,9 +499,9 @@ class Lab:
             for emp, jid in turn["jobs"].items():
                 if jobs[jid]["state"] == "done":
                     history.append(self.people[emp]["name"] + "：" + jobs[jid]["progress"])
-        members = [emp for emp in self.people if emp != self.director]
+        members = [emp for emp in self.leaders() if emp != self.director]
         target = body.get("speaker")
-        if target and target not in self.people:
+        if target and target not in self.leaders():
             raise ValueError("请选择参会人员")
         # A failed opening must be retried as a full round before directed questions.
         if target and not self.has_full_round(jobs):
@@ -598,14 +520,14 @@ class Lab:
         self.save_session_state()
 
     def has_full_round(self, jobs):
-        return any(turn["jobs"].keys() == self.people.keys()
+        return any(turn["jobs"].keys() == set(self.leaders())
                    and all(jobs[jid]["state"] == "done" for jid in turn["jobs"].values())
                    for turn in self.rounds)
 
     def release(self, b):
         if self.phase != "meeting" or not self.rounds:
             raise ValueError("请先召开启动会")
-        if not self.snapshot()["can_release"]:
+        if not self.leaders_ready() or not self.snapshot()["can_release"]:
             raise ValueError("请等全体发言和项目负责人总结完成。发言失败时请重新发送。")
         self.check_dsh_gateway()
         goal, requirements = b["goal"].strip(), b["requirement"].strip()
@@ -654,19 +576,40 @@ class Lab:
         if path == "/files":
             task = str(uuid.UUID(body["task"]))
             version = int(body["version"])
-            return self.query(f"SELECT outputs FROM task_submissions WHERE task_id='{task}' AND version={version}")
-        if path == "/speak":
+            return self.query(self.scoped(f"SELECT outputs FROM scoped_submissions WHERE task_id='{task}' AND version={version}"))
+        if path in ("/company", "/open-company"):
+            if self.phase != "idle":
+                raise ValueError("请先关闭当前公司")
+            try:
+                if path == "/company":
+                    self.create_company(body)
+                else:
+                    self.open_company(body["company_id"], body.get("harness"))
+            except Exception:
+                self.close()
+                raise
+        elif path == "/recruit":
+            self.recruit()
+        elif path == "/archive":
+            self.archive()
+        elif path == "/speak":
             self.speak(body)
         elif path == "/open":
+            if self.phase != "idle":
+                raise ValueError("请先关闭当前公司")
             try:
                 self.reopen(body.get("project_id"), body.get("harness"))
             except Exception:
                 self.close()
                 raise
         elif path == "/clean-cache":
+            if self.phase != "idle":
+                raise ValueError("运行中不能清理缓存")
             return self.clean_cache(body.get("project_id"))
         elif path == "/release":
             self.release(body)
+        elif path == "/hire" and any(s["id"] == body["id"] for s in self.staffing):
+            self.recruit(body["id"])
         elif path == "/hire":
             req = next((r for r in self.snapshot()["requests"] if r["id"] == body["id"]), None)
             if not req:
@@ -692,19 +635,15 @@ class Lab:
         if self.onboarding:
             self.onboarding.stop.set()
         if self.proc:
-            if self.phase in ("running", "meeting") and self.started and self.proc.poll() is None:
+            if self.phase in ("company", "running", "meeting") and self.started and self.proc.poll() is None:
                 try:
                     self.snapshot()
-                    outputs = self.query("SELECT coalesce(json_agg(s),'[]') FROM task_submissions s")
-                    (self.folder / "deliveries.json").write_text(json.dumps(outputs, ensure_ascii=False, indent=2), encoding="utf-8")
+                    if self.project_dir:
+                        self.save_deliveries()
                     self.save_session_state()
                 except Exception:
                     pass
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+            self._stop_service()
         if self.started and pgdata and pgdata.is_dir():
             try:
                 self.pg("pg_ctl", "-D", str(pgdata), "-w", "-m", "fast", "stop")
@@ -712,14 +651,15 @@ class Lab:
                 pass
         # Preserve durable repo, worktrees, artifacts, releases, state/pgdata and logs.
         # Only prune rebuildable cache directories (cache/tmp, cache/dsh_home, cache/bin).
-        if pid:
+        if pid and self.started:
             try:
                 self.clean_cache(pid)
             except Exception:
                 pass
-        if self.tmp:
+        if self.server_exe and self.company_id and os.name == "nt":
+            # Windows may briefly hold the executable after the last child exits.
             try:
-                self.tmp.cleanup()
+                Path(self.server_exe).unlink(missing_ok=True)
             except OSError:
                 pass
         self.__init__()

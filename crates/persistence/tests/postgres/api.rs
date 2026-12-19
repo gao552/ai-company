@@ -877,3 +877,96 @@ async fn duties_and_initiative_use_different_scopes() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn founding_is_owner_only_atomic_and_gates_opening() {
+    use uuid::Uuid;
+    async fn check(db: &Database) {
+        let store = Arc::new(db.clone());
+        let app = management(store.clone()).merge(ai_company_api::owner_tasks(store));
+        let owner = Client {
+            app: app.clone(),
+            token: db.init_owner("owner").await.unwrap(),
+        };
+        let org = owner
+            .post(
+                "company",
+                "company",
+                json!({"name":"Firm","root_name":"HQ"}),
+            )
+            .await;
+        let root = &org["root_department"]["id"];
+        let dept = owner
+            .post(
+                "departments",
+                "dept",
+                json!({"name":"Dept","parent_id":root}),
+            )
+            .await;
+        let a = owner.post("positions", "a", json!({"title":"chief"})).await;
+        let b = owner.post("positions", "b", json!({"title":"head"})).await;
+        let path = "/owner/v1/leadership";
+        let id = Uuid::new_v4();
+        let seats = json!({"seats":[
+            {"id":id,"dept":root,"position":a["id"],"name":"CEO"},
+            {"id":Uuid::new_v4(),"dept":dept["id"],"position":b["id"],"name":"Head"}]});
+        let stranger = Client {
+            app,
+            token: "".to_string(),
+        };
+        stranger
+            .request("POST", path, "", None, seats.clone(), 401)
+            .await;
+        let mut bad = seats.clone();
+        bad["seats"][1]["position"] = json!(Uuid::new_v4());
+        owner.request("POST", path, "", None, bad, 409).await;
+        assert_eq!(owner.get("/v1/hiring-requests").await, json!([]));
+        owner.post(path, "", seats.clone()).await;
+        owner.post(path, "", seats.clone()).await;
+        let pending = owner.get("/v1/hiring-requests").await;
+        assert_eq!(pending.as_array().unwrap().len(), 2);
+        assert!(pending[0]["requester_employment_id"].is_null());
+        assert!(pending[0]["owner_id"].is_string());
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_records WHERE action='leadership.requested'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(audit, 2);
+        owner
+            .request(
+                "POST",
+                &format!("/v1/hiring-requests/{id}/fulfill"),
+                "no",
+                Some(1),
+                json!({}),
+                409,
+            )
+            .await;
+        let candidate =
+            json!({"name":"CEO","assignment":{"department_id":root,"position_id":a["id"]}});
+        sqlx::query("UPDATE role_training SET passed_at=now(),handbook=$2 WHERE request_id=$1")
+            .bind(id)
+            .bind(json!({"standards":[{},{},{}]}))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let hired = owner.post("agents", "hire", candidate).await;
+        let emp: Uuid = serde_json::from_value(hired["current"]["id"].clone()).unwrap();
+        // A qualified director cannot launch a project before the other seats are filled.
+        let failed = sqlx::query(
+            "INSERT INTO runtime_jobs(employment_id,purpose,meeting_turn,prompt)
+            VALUES($1,'meeting',true,'{\"opening\":\"test\"}')",
+        )
+        .bind(emp)
+        .execute(db.pool())
+        .await
+        .unwrap_err();
+        assert_eq!(
+            failed.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+    }
+    with_db(check).await;
+}

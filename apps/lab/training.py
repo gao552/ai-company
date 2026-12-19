@@ -119,14 +119,43 @@ class Onboarding:
         self.records = {}
         self.slots = threading.BoundedSemaphore(2)
 
+    def restore(self):
+        rows = self.lab.query("""SELECT coalesce(json_agg(json_build_object(
+            'id',r.request_id,'title',h.role_title,'actor',h.requester_employment_id,
+            'leader',h.owner_id IS NOT NULL,'employment',r.employment_id,
+            'state',h.status,'handbook',r.handbook,'progress',r.progress)),'[]')
+            FROM role_training r JOIN hiring_requests h ON h.id=r.request_id
+            WHERE (r.progress IS NOT NULL OR r.employment_id IS NOT NULL OR r.passed_at IS NOT NULL)
+              AND h.status<>'dismissed'""")
+        for row in rows:
+            progress = row.pop("progress") or {}
+            active = row.pop("state") == "fulfilled"
+            record = dict(attempt=0, turns=0, input_tokens=0, output_tokens=0)
+            record.update(progress)
+            record.update(row)
+            if active:
+                record.update(state="active", stage="已上岗")
+            elif record.get("state") != "failed":
+                record.update(state="failed", stage="上次中断，请继续办理上岗" if row["handbook"] else "培训中断，请重试")
+            self.records[row["id"]] = record
+
+    def _save(self, record):
+        data = json.dumps(record, ensure_ascii=False).encode().hex()
+        key = UUID(record["id"])
+        self.lab.query(f"""UPDATE role_training SET progress=convert_from(decode('{data}','hex'),'UTF8')::jsonb
+            WHERE request_id='{key}' RETURNING to_json(true)""")
+
     def enroll(self, req):
         key = str(UUID(req["id"]))
         old = self.records.get(key, {})
         if old and old["state"] != "failed":
             raise ValueError("该申请已进入培训流程")
-        pos = self.lab.api("/v1/positions", {"title": req["title"], "responsibilities": [req["skills"]]},
-                           key="pos-" + key)
-        position = str(UUID(pos["id"]))
+        if req.get("leader"):
+            position = str(UUID(req["position"]))
+        else:
+            pos = self.lab.api("/v1/positions", {"title": req["title"], "responsibilities": [req["skills"]]},
+                               key="pos-" + key)
+            position = str(UUID(pos["id"]))
         row = self.lab.query(f"""
             WITH enrolled AS (INSERT INTO role_training(request_id,position_id)
                 SELECT id,'{position}' FROM hiring_requests WHERE id='{key}' AND status='pending'
@@ -134,11 +163,15 @@ class Onboarding:
                 WHERE role_training.position_id=excluded.position_id
                 RETURNING passed_at IS NOT NULL AS passed)
             SELECT to_json(passed) FROM enrolled""")
+        if row is None:
+            raise ValueError("申请状态已变化，请刷新")
         record = dict(id=key, title=req["title"], actor=req["actor"], state="training",
+                      leader=bool(req.get("leader")), candidate=req.get("name", req["title"]),
                       stage="等待培训", attempt=old.get("attempt", 0)+1, turns=old.get("turns", 0),
                       input_tokens=old.get("input_tokens", 0), output_tokens=old.get("output_tokens", 0))
         if row:
             record.update({k: old[k] for k in ("handbook", "sources", "exam", "score") if k in old})
+        self._save(record)
         self.records[key] = record
         threading.Thread(target=self._run, args=(req, position, record, row), daemon=True).start()
 
@@ -150,6 +183,8 @@ class Onboarding:
                 if self.stop.is_set():
                     raise TrainingError("培训已结束")
                 record.update(fields)
+                if "stage" in fields or "exam" in fields:
+                    self._save(record)
 
         def ask(instruction, material):
             reply = model_turn(self.exe, self.env, self.stop, instruction, material)
@@ -160,7 +195,11 @@ class Onboarding:
         try:
             if not passed:
                 with self.slots:
-                    book = study(req["title"], ask, update)
+                    role = req["title"]
+                    if req.get("leader"):
+                        role = dict(title=role, candidate=record["candidate"], department=req["department"], responsibilities=req["skills"],
+                                    management_scope="公司" if not req["ordinal"] else "部门")
+                    book = study(role, ask, update)
                 with self.lock:
                     if self.stop.is_set():
                         return
@@ -175,14 +214,23 @@ class Onboarding:
                 if self.stop.is_set():
                     return
                 record.update(stage="正在办理上岗")
-                emp = self.lab.appoint(req["title"], self.lab.people[actor]["dept"], actor,
-                                       key, position, head=False)
+                leader = bool(req.get("leader"))
+                dept = req["dept"] if leader else self.lab.people[actor]["dept"]
+                emp = self.lab.appoint(record["candidate"], dept, actor, key, position, head=leader)
+                if leader:
+                    self.lab.api(f"/v1/departments/{dept}/leader", {"leader_employment_id": emp},
+                                 "PUT", req["dept_version"], key="leader-" + key)
                 self.lab.query(f"""UPDATE role_training SET employment_id='{UUID(emp)}'
                     WHERE request_id='{key}' AND passed_at IS NOT NULL RETURNING to_json(true)""")
                 self.lab.api(f"/v1/hiring-requests/{key}/fulfill", {}, version=req["version"], key="trained-"+key)
                 record.update(state="active", stage="已上岗", employment=emp)
+                self._save(record)
+                if leader:
+                    self.lab.leader_joined(req)
         except Exception as exc:
             with self.lock:
                 if not self.stop.is_set():
                     message = str(exc) if isinstance(exc, TrainingError) else f"{record['stage']}失败（{type(exc).__name__}）"
-                    record.update(state="failed", stage=message)
+                    if record["state"] != "active":
+                        record.update(state="failed", stage=message)
+                        self._save(record)

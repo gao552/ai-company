@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import monitor, room
+from lab_setup import prepare_company
 import training
 
 
@@ -112,6 +113,7 @@ class TrainingTest(unittest.TestCase):
         self.addCleanup(proceed.set)
         with patch.object(room, "GATEWAY", f"http://127.0.0.1:{gateway.server_port}/"), \
                 patch.object(room, "load_hhh_key", return_value=""), patch.object(training,"learning_topics",readings):
+            prepare_company(lab, "美术部")
             lab.speak({"text":"设计", "departments":"美术部", "harness":"off"})
             wait_for(lambda s: s["can_release"])
             lab.release(dict(goal="设计", requirement="给出方案", outputs="answer", criteria="明确"))
@@ -131,7 +133,7 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(len(lab.people),2)
             self.assertEqual(calls[-1], ("美术部负责人","plan"))
             proceed.set()
-            wait_for(lambda s:s["training"][0]["state"]=="failed")
+            wait_for(lambda s:any(t["state"]=="failed" for t in s["training"]))
             with room.LOCK:
                 lab.command("/hire", approve)
             waiting = wait_for(lambda s: any(j["owner_request"] for j in s["jobs"]))
@@ -162,8 +164,9 @@ class TrainingTest(unittest.TestCase):
                     console.shutdown()
             state = wait_for(lambda s:any(j["self_review"] for j in s["jobs"]))
             self.assertFalse(state["requests"])
-            self.assertEqual(state["training"][0]["state"], "active")
-            self.assertEqual(state["training"][0]["attempt"], 2)
+            worker = next(t for t in state["training"] if not t["leader"])
+            self.assertEqual(worker["state"], "active")
+            self.assertEqual(worker["attempt"], 2)
             self.assertEqual(len(lab.people),3)
             self.assertEqual(calls[4],("概念设计师","kickoff"))
             self.assertIn("核心知识",executions[0])
@@ -172,6 +175,33 @@ class TrainingTest(unittest.TestCase):
             self.assertIn("所有者已确认完成", executions[1])
             self.assertIn("岗位自评未通过", executions[2])
             self.assertEqual(len(executions), 3)
+            # Finishing the first project must leave the company and the new hire intact.
+            state = wait_for(lambda s:any(t["id"]==lab.root and t["state"]=="submitted" for t in s["tasks"]))
+            root = next(t for t in state["tasks"] if t["id"] == lab.root)
+            original, cluster, team = lab.project_dir, lab.pgdata, set(lab.people)
+            with room.LOCK:
+                with self.assertRaisesRegex(ValueError, "验收"):
+                    lab.command("/archive", {})
+                lab.command("/review", {"expected":root["version"],"decision":"approve"})
+                standing = lab.command("/archive", {})
+            self.assertEqual(standing["phase"], "company")
+            self.assertFalse(standing["tasks"] or standing["files"] or standing["rounds"])
+            self.assertEqual(standing["history"][0]["root"], root["id"])
+            self.assertTrue((original / "logs" / "deliveries.json").is_file())
+            self.assertEqual(lab.pgdata, cluster)
+            with self.assertRaises(ValueError):
+                lab.begin_project(original.name)
+            with room.LOCK:
+                lab.command("/speak", {"text":"新计划","project_id":"second"})
+            second = wait_for(lambda s:s.get("can_release"))
+            self.assertEqual(lab.pgdata, cluster)
+            self.assertEqual(set(second["people"]),team)
+            self.assertEqual(len(second["rounds"][0]["jobs"]),2)
+            self.assertNotEqual(lab.project_dir, original)
+            self.assertFalse(second["tasks"] or second["files"] or second["events"])
+            self.assertTrue(all(j["purpose"]=="meeting" for j in second["jobs"]))
+            self.assertEqual(len(second["training"]),3)
+            self.assertEqual(lab.query("SELECT to_json(count(*)) FROM tasks WHERE parent_id IS NULL"),1)
 
 
 if __name__ == "__main__":

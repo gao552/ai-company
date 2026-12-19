@@ -56,7 +56,12 @@ fn decode_hiring(row: PgRow) -> HiringRequest {
     let status_str: &str = row.get("status");
     HiringRequest {
         id: row.get("id"),
-        requester_employment_id: EmploymentId::from_uuid(row.get("requester_employment_id")),
+        requester_employment_id: row
+            .get::<Option<Uuid>, _>("requester_employment_id")
+            .map(EmploymentId::from_uuid),
+        owner_id: row.get("owner_id"),
+        lead_department_id: row.get("lead_department_id"),
+        candidate_name: row.get("candidate_name"),
         related_task_id: row
             .get::<Option<Uuid>, _>("related_task_id")
             .map(TaskId::from_uuid),
@@ -198,7 +203,10 @@ pub(crate) async fn resolve_hiring_in_tx(
         .map_err(db_error)?
         .map(decode_hiring)
         .ok_or(EmployeeToolError::NotFound)?;
-    if old.version != expected || old.status != HiringRequestStatus::Pending {
+    if old.version != expected
+        || old.status != HiringRequestStatus::Pending
+        || (old.owner_id.is_some() && status != HiringRequestStatus::Fulfilled)
+    {
         return Err(EmployeeToolError::Conflict);
     }
     if status == HiringRequestStatus::Fulfilled {
@@ -206,7 +214,9 @@ pub(crate) async fn resolve_hiring_in_tx(
             "SELECT EXISTS(SELECT 1 FROM role_training r JOIN hiring_requests h ON h.id=r.request_id
              WHERE r.request_id=$1 AND NOT EXISTS (SELECT 1 FROM employments e
              WHERE e.id=r.employment_id AND e.position_id=r.position_id AND e.status='active'
-             AND e.manager_employment_id=h.requester_employment_id AND r.passed_at IS NOT NULL))",
+             AND r.passed_at IS NOT NULL AND (e.manager_employment_id=h.requester_employment_id
+               OR (h.owner_id IS NOT NULL AND EXISTS(SELECT FROM departments d
+                 WHERE d.id=h.lead_department_id AND d.leader_employment_id=e.id)))))",
         )
         .bind(id)
         .fetch_one(&mut **tx)
@@ -496,4 +506,68 @@ pub(super) async fn insert_hiring(
         .await
         .map_err(db_error)?;
     Ok(req)
+}
+
+#[async_trait]
+impl ai_company_application::employee::FoundingStore for Database {
+    async fn reserve_leadership(
+        &self,
+        owner: HumanId,
+        plan: ai_company_application::employee::FoundingPlan,
+    ) -> Result<()> {
+        if !plan.valid() {
+            return Err(EmployeeToolError::Invalid);
+        }
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        sqlx::query("SELECT id FROM companies FOR UPDATE")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        require_owner(&mut tx, owner).await?;
+        let existing: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM hiring_requests WHERE owner_id IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        if existing != 0 && existing != plan.seats.len() as i64 {
+            return Err(EmployeeToolError::Conflict);
+        }
+        let root = plan.seats[0].dept;
+        for seat in plan.seats {
+            if existing != 0 {
+                // Replay only the exact same approved set after a lost response.
+                sqlx::query("SELECT h.id FROM hiring_requests h JOIN role_training r ON h.id=r.request_id
+                    WHERE h.id=$1 AND h.owner_id=$2 AND h.lead_department_id=$3 AND r.position_id=$4
+                    AND h.candidate_name=$5 AND EXISTS(SELECT FROM departments WHERE id=$6 AND parent_id IS NULL)")
+                    .bind(seat.id).bind(owner.into_uuid()).bind(seat.dept).bind(seat.position).bind(seat.name.trim()).bind(root)
+                    .fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(EmployeeToolError::Conflict)?;
+                continue;
+            }
+            sqlx::query("INSERT INTO hiring_requests(id,owner_id,lead_department_id,candidate_name,
+                        role_title,skills_required,reason)
+                SELECT $1,$2,d.id,$5,p.title,coalesce(nullif(p.responsibilities->>0,''),p.title),'组建公司管理团队'
+                FROM departments d CROSS JOIN positions p WHERE d.id=$3 AND p.id=$4
+                  AND p.status='active' AND d.status='active' AND d.leader_employment_id IS NULL
+                  AND ((d.id=$6 AND d.parent_id IS NULL) OR d.parent_id=$6)
+                  AND NOT EXISTS(SELECT FROM employments)
+                  AND NOT EXISTS(SELECT FROM role_training WHERE position_id=p.id)
+                ON CONFLICT DO NOTHING RETURNING id")
+                .bind(seat.id).bind(owner.into_uuid()).bind(seat.dept).bind(seat.position)
+                .bind(seat.name.trim()).bind(root)
+                .fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(EmployeeToolError::Conflict)?;
+            sqlx::query("INSERT INTO role_training(request_id,position_id) VALUES($1,$2)")
+                .bind(seat.id)
+                .bind(seat.position)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            sqlx::query("INSERT INTO audit_records(actor_type,actor_human_id,action,target_type,target_id,after)
+                VALUES('human',$1,'leadership.requested','hiring_request',$2,$3)")
+                .bind(owner.into_uuid()).bind(seat.id)
+                .bind(json!({"department":seat.dept,"position":seat.position,"candidate":seat.name.trim()}))
+                .execute(&mut *tx).await.map_err(db_error)?;
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
 }
