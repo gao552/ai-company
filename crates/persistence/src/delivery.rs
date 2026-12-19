@@ -4,7 +4,7 @@ use crate::{
     Database,
 };
 use ai_company_application::{
-    delivery::{matches_kind, Binding, DeliveryStore, FileDraft, Outputs},
+    delivery::{is_valid_output_value, matches_kind, Binding, DeliveryStore, FileDraft, Outputs},
     ports::{StoreError, StoreResult},
     task::{Result, TaskError},
 };
@@ -34,9 +34,7 @@ pub(super) async fn validate_submission(
     }
     let brief = load_brief(tx, id).await?;
     for (key, v) in outputs {
-        if !brief.as_ref().is_some_and(|b| b.outputs.contains(key))
-            || !(matches_kind(v, "integer") || matches_kind(v, "text"))
-        {
+        if !brief.as_ref().is_some_and(|b| b.outputs.contains(key)) || !is_valid_output_value(v) {
             return Err(TaskError::Invalid);
         }
     }

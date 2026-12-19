@@ -256,9 +256,20 @@ impl RuntimeStore for Database {
                     for (direction, name, kind, phase) in contracts {
                         if direction == "output" {
                             output_kinds.insert(name.clone(), serde_json::json!(kind));
-                            interface.push(format!(
-                                "交付字段 {name} 的 JSON 类型为 {kind}。单独要求的说明也须作为交付项写入 outputs。"
-                            ));
+                            match kind.as_str() {
+                                "artifact" => interface.push(format!(
+                                    "交付字段 {name} 的契约类型为 artifact（制品引用，工作区产出同名或指定相对路径文件后由系统生成带路径/大小/SHA-256 的引用对象，无需内联二进制正文）。"
+                                )),
+                                "manifest" => interface.push(format!(
+                                    "交付字段 {name} 的契约类型为 manifest（完整目录快照引用，系统自动捕获工作区全部文件并生成校验清单引用，无需内联目录全文）。"
+                                )),
+                                "git_ref" => interface.push(format!(
+                                    "交付字段 {name} 的契约类型为 git_ref（JSON 对象 {{\"ref_type\":\"git_ref\",\"commit\":\"<提交哈希>\",\"branch\":\"<分支名>\"}}）。"
+                                )),
+                                _ => interface.push(format!(
+                                    "交付字段 {name} 的 JSON 类型为 {kind}。单独要求的说明也须作为交付项写入 outputs。"
+                                )),
+                            }
                         } else if phase == "integrate" && kind == "integer" {
                             interface.push(format!("整数 {name} 在整合时提供。原文中引用该结果的位置只预留 {{{{{name}}}}}，无需猜值或等待。"));
                         } else {
