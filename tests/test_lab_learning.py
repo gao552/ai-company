@@ -1,0 +1,295 @@
+"""Offline sources, isolated snapshots, real Rust file tools and loopback recruitment."""
+from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from apps.lab import room
+from lab_setup import fixture_doc, lesson, prepare_company
+from company import save_json, read_json
+import learning
+import research
+import training
+
+
+class ResearchTests(unittest.TestCase):
+    def test_pinned_public_https_rejects_local_and_redirects(self):
+        for address in ("file:///private", "https://user:pass@site.org", "http://site.org",
+                        "https://site.org:99", "https://host.local", "https://site.org/\nHost:test"):
+            with self.assertRaises(research.ResearchError):
+                research.public_url(address)
+        for ip in ("127.0.0.1", "169.254.169.254", "192.168.1.1", "::1", "::ffff:127.0.0.1", "224.0.0.1"):
+            addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, 443)) for addr in ("8.8.8.8", ip)]
+            with patch.object(socket, "getaddrinfo", return_value=addresses), patch.object(socket, "socket") as conn:
+                with self.assertRaises(research.ResearchError):
+                    research.connect("test.example")
+                conn.assert_not_called()
+        fake = Mock()
+        response = fake.getresponse.return_value
+        response.status = 302
+        response.getheader.return_value = "file:///secret"
+        with patch.object(research, "connect", return_value=fake) as connect:
+            with self.assertRaises(research.ResearchError):
+                research.download("https://test.example")
+            connect.assert_called_once()
+            response.status, response.headers = 200, Message()
+            response.headers["Content-Type"] = "text/plain; charset=utf-8"
+            response.read1.side_effect = io.BytesIO(b"abcde").read1
+            with self.assertRaises(research.ResearchError):
+                research.download("https://test.example", 4)
+
+    def test_textbook_download_and_text_extraction(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=200, height=200)
+        font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                 NameObject("/Subtype"): NameObject("/Type1"),
+                                 NameObject("/BaseFont"): NameObject("/Helvetica")})
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+        stream = DecodedStreamObject()
+        stream.set_data(b"BT /F1 12 Tf 12 140 Td (Chapter One) Tj ET")
+        page[NameObject("/Contents")] = stream
+        pdf = io.BytesIO()
+        writer.write(pdf)
+        response = Mock(status=200, headers=Message())
+        response.headers["Content-Type"] = "application/pdf"
+        response.read1.side_effect = io.BytesIO(pdf.getvalue()).read1
+        with patch.object(research, "connect") as conn:
+            conn.return_value.getresponse.return_value = response
+            doc = research.download("https://ref.test/book.pdf")
+            self.assertIn("Chapter One", research.extract(doc)[1])
+
+    def test_html_search_and_picture(self):
+        html = b'<a class="result__a" href="//x.test/?uddg=https%3A%2F%2Fref.test%2Fbook">Book</a>'
+        with patch.object(research, "download", return_value=research.Download(
+                "https://search.test/", "text/html", html)):
+            self.assertEqual(research.search("topic", research.DEFAULT_SEARCH),
+                             [dict(url="https://ref.test/book", title="Book")])
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (13, 15), "red").save(buf, "PNG")
+        self.assertTrue(research.extract(research.Download("https://ref.test/case", "image/png", buf.getvalue()))[3])
+
+
+class GraphTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.request = str(uuid4())
+        self.role = dict(title="岗位甲", responsibilities="独立职责", skills_required="能力")
+        self.progress = {}
+
+    def open(self, budget=None, exe=None, key=None):
+        def commit(path, data, **fields):
+            save_json(path, data)
+            self.progress.update(fields)
+        return learning.Learning(self.root, key or self.request, self.role, exe,
+                                 dict(os.environ, RUNTIME_SANDBOX_IMAGE=""), commit, budget)
+
+    def test_recursive_reuse_resume_and_coverage(self):
+        fetches = []
+
+        def offline(url, limit):
+            fetches.append(url)
+            html = '<title>岗位资料</title><script>hidden</script><a href="/c">案例</a>定义' + '文'*6000
+            return research.Download(url, "text/html", html.encode())
+
+        first = self.open(5)
+        steps = iter([
+            dict(action="fetch", goal=1, url="https://ref.test/a"),
+            dict(action="discover", goal=1, title="基础", relation="理解定义"),
+            dict(action="discover", goal=2, title="ABC", relation="前提"),
+            dict(action="note", goal=3, conclusion="可复用的结论", sources=[1], complete=True),
+            dict(action="discover", goal=1, title="Ａbc ", relation="复用"),
+        ])
+        with patch.object(research, "download", offline):
+            with self.assertRaisesRegex(learning.Paused, "轮次"):
+                first.run(lambda *_: next(steps))
+            self.assertEqual(first.state["used"], 5)
+            self.assertEqual(len(first.goals), 3)
+            self.assertEqual(len(first.edges), 3)
+            self.assertTrue(first.state["last"]["reused"])
+            with self.assertRaises(learning.Paused):
+                self.open().run(lambda *_: self.fail("retry bypassed budget"))
+            resumed = self.open(10)
+            with self.assertRaises(learning.InvalidAction):
+                resumed.apply(dict(action="link", goal=3, target=1, relation="循环"))
+            with self.assertRaises(learning.InvalidAction):
+                resumed.apply(dict(action="finish", goal=1, sources=[9], conclusion="虚构"))
+            self.assertEqual(resumed.apply(dict(action="recall", goal=2, query="可复用"))["matches"][0]["id"], 3)
+            self.assertNotIn("hidden", resumed.apply(dict(action="read", source=1))["text"])
+            self.assertIn("文", resumed.apply(dict(action="read", source=1, offset=5000))["text"])
+            for url in ("https://ref.test/a#fragment", "https://ref.test/b"):
+                self.assertTrue(resumed.apply(dict(action="fetch", url=url))["reused"])
+            self.assertEqual(fetches, ["https://ref.test/a", "https://ref.test/b"])
+            self.assertEqual(len(resumed.sources), 1)
+            result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[1]))
+            self.assertEqual(result[0]["notes"][1]["conclusion"], "可复用的结论")
+            self.assertEqual(self.open().run(lambda *_: self.fail("replayed")), result)
+            self.assertEqual(self.open().apply(dict(action="catalog"))["counts"]["goals"], 3)
+            next((resumed.root/"materials").glob("*.bin")).write_bytes(b"tampered")
+            with self.assertRaises(training.TrainingError):
+                self.open().readings()
+        other = self.open(key=str(uuid4()))
+        self.assertFalse(other.sources)
+        self.assertFalse(other.practices)
+        self.assertEqual(len(other.goals), 1)
+        with self.assertRaises(learning.InvalidAction):
+            other.apply(dict(action="read", source=1))
+        self.role = dict(title="岗位乙")
+        with self.assertRaises(training.TrainingError):
+            self.open()
+
+    def test_tool_output_and_drafts_survive_restart(self):
+        exe = room.build_server()
+        session = self.open(exe=exe)
+        steps = iter([dict(action="practice", goal=1, tool="write_file", purpose="写一份练习",
+                           args=dict(path="练习/草稿.txt", content="练习成果")),
+                      dict(action="pause", reason="回顾")])
+        with self.assertRaisesRegex(learning.Paused, "回顾"):
+            session.run(lambda *_: next(steps))
+        resumed = self.open(exe=exe)
+        self.assertEqual(resumed.files(), {"练习/草稿.txt":"练习成果"})
+        result = resumed.apply(dict(action="practice", goal=1, tool="read_file", purpose="检查",
+                                    args=dict(path="练习/草稿.txt")))
+        self.assertEqual(result["result"]["content"], "练习成果")
+        self.assertEqual(resumed.apply(dict(action="inspect", practice=1))["tool"], "write_file")
+        for tool, args in [("write_file", dict(path="../escape", content="x")),
+                           ("shell", dict(command="exit 0")), ("read_shared_file", dict(id=str(uuid4())))]:
+            with self.assertRaises(learning.InvalidAction):
+                resumed.apply(dict(action="practice", goal=1, tool=tool, purpose="测试", args=args))
+        self.assertFalse((self.root / "escape").exists())
+
+    def test_search_reuse_block_repetition_and_no_fake_evidence(self):
+        session = self.open()
+        with patch.object(research, "search", return_value=[dict(url="https://ref.test/", title="结果")]) as search:
+            with self.assertRaisesRegex(learning.Paused, "重复"):
+                session.run(lambda *_: dict(action="search", query="同一查询"))
+            search.assert_called_once()
+        self.assertFalse(session.sources)
+        self.assertFalse(session.state["finished"])
+        with self.assertRaises(learning.InvalidAction):
+            session.apply(dict(action="finish", sources=[], conclusion="未读原文"))
+
+
+class RecruitmentTrainingTests(unittest.TestCase):
+    def test_concept_hire_pause_budget_and_appointment(self):
+        role = dict(role_title="记录员", responsibilities="核对决定", skills_required="归纳",
+                    reason="需要独立复核")
+        calls = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                data = json.loads(payload["messages"][1]["content"])
+                assignment = json.loads(data["assignment"])
+                calls.append(assignment)
+                answer = (dict(action="done", progress="公开回复") if assignment["recruitment"]["pending"]
+                          else dict(action="request_hire", role=role))
+                body = json.dumps({"choices": [{"message":{"content":json.dumps(answer)}, "finish_reason":"stop"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        lab = room.Lab()
+        gateway = ThreadingHTTPServer(("127.0.0.1",0), Gateway)
+        threading.Thread(target=gateway.serve_forever,daemon=True).start()
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        started, proceed = threading.Event(), threading.Event()
+        seen = []
+
+        def teach(exe, env, stop, instruction, material):
+            seen.append(material["role"])
+            if not started.is_set():
+                started.set()
+                proceed.wait(15)
+            return lesson(exe, env, stop, instruction, material)
+
+        def wait_for(predicate):
+            until = time.monotonic()+35
+            while time.monotonic() < until:
+                with room.LOCK:
+                    state = lab.snapshot()
+                if predicate(state):
+                    return state
+                time.sleep(.2)
+            self.fail(str(state["training"]))
+
+        with tempfile.TemporaryDirectory() as base, patch.dict(os.environ, {"AI_COMPANY_PROJECTS_ROOT":base}), \
+                patch.object(room, "GATEWAY", f"http://127.0.0.1:{gateway.server_port}/"), \
+                patch.object(room, "load_hhh_key", return_value=""), \
+                patch.object(training, "model_turn", teach), patch.object(research, "download", fixture_doc):
+            try:
+                prepare_company(lab, "事务部")
+                actor = lab.leaders()[1]
+                onboarding = lab.onboarding
+                lab.command("/consult", dict(text="了解需求", recipients=[actor]))
+                self.assertIs(lab.onboarding, onboarding)
+                state = wait_for(lambda s:s["requests"] and s["consultations"][0]["response"])
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(state["consultations"][0]["response"], "公开回复")
+                self.assertFalse(state["tasks"])
+                req, = state["requests"]
+                self.assertEqual((req["origin"],req["dept"]), ("concept",lab.people[actor]["dept"]))
+                self.assertEqual(req["responsibilities"], role["responsibilities"])
+                self.assertFalse(started.is_set())
+                with self.assertRaises(ValueError):
+                    lab.api(f"/v1/hiring-requests/{req['id']}/fulfill", {}, version=1)
+                key = req["id"]
+                again = dict(id=key, action="fulfill")
+                lab.onboarding.env["LAB_LEARNING_TURNS"] = "2"
+                with room.LOCK:
+                    lab.command("/hire", again)
+                self.assertTrue(started.wait(10))
+                with room.LOCK:
+                    lab.command("/hire", dict(id=key,action="pause"))
+                proceed.set()
+                def paused(state):
+                    return any(r["id"]==key and r["state"]=="paused" for r in state["training"])
+                wait_for(paused)
+                self.assertEqual(len(lab.people), 2)
+                with room.LOCK:
+                    lab.command("/hire", again)
+                wait_for(paused)
+                self.assertEqual(lab.onboarding.records[key]["learning"]["used"], 2)
+                folder = lab.company_dir / "training" / key
+                self.assertEqual(len(read_json(folder/"graph.json")["sources"]), 1)
+                self.assertFalse((lab.project_dir / "training").exists())
+                with room.LOCK:
+                    lab.close()
+                    lab.command("/open-company", dict(company_id=state["company_id"]))
+                    self.assertEqual(lab.onboarding.records[key]["state"], "paused")
+                    lab.command("/hire", dict(again,extra=2))
+                result = wait_for(lambda s:len(s["people"])==3 and not s["requests"])
+                worker = lab.onboarding.records[key]["employment"]
+                self.assertEqual(result["people"][worker]["dept"], req["dept"])
+                self.assertNotIn(worker, [member["employee"] for member in result["team"]["members"]])
+                self.assertTrue(all(r["responsibilities"]=="核对决定" and r["skills_required"]=="归纳" for r in seen))
+                self.assertEqual(read_json(folder/"graph.json")["used"], 4)
+                self.assertEqual(len(list((folder/"materials").glob("*.bin"))), 2)
+            finally:
+                proceed.set()
+                lab.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

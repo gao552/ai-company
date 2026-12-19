@@ -60,6 +60,28 @@ impl Harness {
         Ok(Self { image, max_rounds })
     }
 
+    /// Training has only a private snapshot. There is no task, shared file or
+    /// employee credential to resolve. Commands require a configured sandbox.
+    pub async fn practice(&self, files: &mut Files, name: &str, args: &Value) -> Result<Value> {
+        ensure!(tools::valid_files(files), "invalid training snapshot");
+        ensure!(
+            matches!(
+                name,
+                "list_files"
+                    | "write_file"
+                    | "edit_file"
+                    | "read_file"
+                    | "search_files"
+                    | "shell"
+                    | "run_python"
+            ),
+            "unavailable training tool"
+        );
+        tools::execute(files, self.image.as_deref(), name, &args.to_string())
+            .await
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn prepare(&self, session: &Session, request: &mut Value) -> Result<()> {
         let messages = request["messages"]
             .as_array_mut()
@@ -200,6 +222,34 @@ mod tests {
     }
     fn batch(calls: Value) -> Value {
         json!({"choices":[{"finish_reason":"tool_calls","message":{"reasoning_content":"opaque-fixture","tool_calls":calls}}]})
+    }
+
+    #[tokio::test]
+    async fn training_tools_are_private_and_fail_closed() {
+        let harness = Harness::new(None, 1).unwrap();
+        let mut files = Files::new();
+        let args = json!({"path":"draft.txt","content":"初稿"});
+        harness
+            .practice(&mut files, "write_file", &args)
+            .await
+            .unwrap();
+        let reply = harness
+            .practice(&mut files, "read_file", &json!({"path":"draft.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(reply["content"], "初稿");
+        for (name, input) in [
+            ("read_shared_file", json!({"id":uuid::Uuid::new_v4()})),
+            ("shell", json!({"command":"echo unavailable"})),
+            ("write_file", json!({"path":"../file","content":"x"})),
+        ] {
+            assert!(harness.practice(&mut files, name, &input).await.is_err());
+        }
+        files.insert("/host".into(), String::new());
+        assert!(harness
+            .practice(&mut files, "list_files", &json!({}))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

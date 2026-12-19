@@ -4,7 +4,20 @@ from unittest.mock import patch
 from apps.lab import room
 import training
 
-readings = training.learning_topics
+import research
+
+
+def fixture_doc(url, limit):
+    assert url.startswith("https://example.org/")
+    data = ("<title>资料 " + url[-1] + "</title><p>岗位说明和练习案例</p>").encode()
+    return research.Download(url, "text/html", data)
+
+
+def choose(material):
+    count = len(material["sources"])
+    if count < 2:
+        return dict(action="fetch", goal=1, url=f"https://example.org/{count+1}")
+    return dict(action="finish", goal=1, conclusion="结合资料理解岗位职责", sources=[1, 2])
 
 
 def lesson(exe, env, stop, instruction, material):
@@ -18,7 +31,7 @@ def lesson(exe, env, stop, instruction, material):
             dict(name=f"标准{i}", good="正确示例", bad="错误示例", check="核对产出", source=1+i%2)
             for i in range(3)])
     else:
-        answer = {"topics": ["组织管理", "岗位实践"]}
+        answer = choose(material)
     return dict(answer=answer, input_tokens=1, output_tokens=1)
 
 
@@ -35,7 +48,7 @@ def wait_leaders(lab, timeout=45):
 
 
 def prepare_company(lab, departments, harness="off"):
-    with patch.object(training, "model_turn", lesson), patch.object(training, "learning_topics", readings):
+    with patch.object(training, "model_turn", lesson), patch.object(research, "download", fixture_doc):
         with room.LOCK:
             lab.command("/company", dict(company_name="测试公司", departments=departments,
                                          harness=harness, director={"title":"项目负责人"}))

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import monitor, room
-from lab_setup import prepare_company
+from lab_setup import choose, fixture_doc, prepare_company, research
 import training
 
 
@@ -29,13 +29,14 @@ class TrainingTest(unittest.TestCase):
                 return {"answers": [dict(choice="B", reason="判断依据", fix="改进方法")] * 3}
             if "handbook" in data:
                 return {"cases": [dict(good="方案甲", bad="方案乙", reason="原因")] * 3}
-            return {"topics":["结构分析","表达"]}
+            self.fail("unexpected assessment request")
 
+        docs = [{"id":1, "title":"结构分析"}, {"id":2, "title":"表达"}]
         with patch.object(training.secrets, "choice", return_value=True):
             with self.assertRaises(training.TrainingError):
-                training.study("原画师", ask, record.update)
+                training.assess("原画师", docs, ask, record.update)
         self.assertEqual(record["score"], "0/3")
-        self.assertEqual(record["sources"], [{"id":1, "title":"结构分析"}, {"id":2, "title":"表达"}])
+        self.assertTrue(all(q["choice"] != q["expected"] for q in record["exam"]))
 
     def test_wait_exam_retry_and_review(self):
         lab = room.Lab()
@@ -63,7 +64,7 @@ class TrainingTest(unittest.TestCase):
             if "handbook" in x:
                 return {"cases": [dict(good="正项", bad="负项", reason="参考解答") for _ in range(3)]}
             if "role" in x:
-                return {"topics": ["Concept art", "Visual hierarchy"]}
+                return choose(x)
             data = json.loads(x["assignment"])
             calls.append((x["employee"], x["purpose"]))
             knowledge.append((x["employee"], x["purpose"], data.get("training", {})))
@@ -88,14 +89,12 @@ class TrainingTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
 
-        select_topics = training.learning_topics
-
-        def readings(topics):
+        def readings(url, limit):
             if not started.is_set():
                 started.set()
                 proceed.wait(15)
                 raise training.TrainingError("资料暂不可用")
-            return select_topics(topics)
+            return fixture_doc(url, limit)
 
         def wait_for(predicate):
             until = time.monotonic() + 50
@@ -114,7 +113,7 @@ class TrainingTest(unittest.TestCase):
         self.addCleanup(lab.close)
         self.addCleanup(proceed.set)
         with patch.object(room, "GATEWAY", f"http://127.0.0.1:{gateway.server_port}/"), \
-                patch.object(room, "load_hhh_key", return_value=""), patch.object(training,"learning_topics",readings):
+                patch.object(room, "load_hhh_key", return_value=""), patch.object(research,"download",readings):
             prepare_company(lab, "美术部")
             lab.speak({"text":"设计", "departments":"美术部", "harness":"off"})
             wait_for(lambda s: s["can_release"])

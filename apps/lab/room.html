@@ -241,7 +241,17 @@ function drawTraining(records,jobs){
  const expanded=new Set([...panel.querySelectorAll('details[open]')].map(d=>d.dataset.key));
  const html=records.map(t=>{
   const book=t.handbook, active=t.state==='active';
-  const label=active?'已上岗':t.state==='failed'?'待重试':'培训中';
+  const label=({active:'已上岗',failed:'待重试',paused:'已暂停',pausing:'正在暂停'})[t.state]||'培训中';
+  const l=t.learning, resumable=['failed','paused'].includes(t.state);
+  const graph=l?'<details data-key="goals-'+t.id+'"><summary>学习进度 · '+l.used+' / '+l.limit+' 轮 · '+l.goals.length+' 项目标 · '+l.practices+' 次练习</summary>'+
+   l.goals.map(g=>'<div class="task"><b>'+g.id+'　'+esc(g.title)+'</b> · '+(g.complete?'已归纳':'待研究')+
+     l.edges.filter(e=>e.goal===g.id).map(e=>info('关联目标 '+e.target+'　'+e.relation)).join('')+'</div>').join('')+
+   '<small>原始资料 '+(l.bytes/1048576).toFixed(2)+' MiB · 归纳进度由学员记录，任职须另行考核</small>'+info('公司培训目录　training/'+t.id)+'</details>':'';
+  const button=(action,title)=>'<button data-hire="'+t.id+'" data-a="'+action+'">'+title+'</button>';
+  const controls=t.state==='training'?button('pause','暂停培训'):resumable?
+   '<div class="actions">'+(!l||l.finished||l.used<l.limit?button('fulfill',t.state==='paused'?'继续培训':'重试'):'')+
+   (l&&!t.employment?button('extend',l.finished?'追加预算并复习':'追加轮次并继续'):'')+
+   (l?.finished&&!t.employment&&l.used<l.limit?button('revisit','继续研究'):'')+'</div>':'';
   const details=book?info(book.purpose)+info(book.concepts)+book.standards.map((c,i)=>
    '<div class="task"><b>'+esc(c.name)+' · 条目 '+esc(c.source)+'</b>'+info('好例　'+c.good+'\n差例　'+c.bad+'\n检查　'+c.check)+'</div>').join(''):'';
   const sources=(t.sources||[]).map(d=>!d.url?info(d.id+'　'+d.title+'（自主归纳）'):'<p><a target="_blank" rel="noreferrer noopener" href="'+esc(d.url)+'">'+esc(d.id)+'　'+esc(d.title)+'</a></p>').join('');
@@ -253,9 +263,9 @@ function drawTraining(records,jobs){
   return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
    (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'所有者')+'正在等待到岗'))+
    '<small>第 '+t.attempt+' 次培训'+(t.score?' · 辨别题 '+esc(t.score):'')+'</small>'+
-   (sources?'<details data-key="'+t.id+'"><summary>学习主题与岗位手册</summary>'+sources+details+'</details>':'')+
+   graph+(sources?'<details data-key="'+t.id+'"><summary>学习资料与岗位手册</summary>'+sources+details+'</details>':'')+
    (exam?'<details data-key="exam-'+t.id+'"><summary>查看考核结果</summary>'+exam+'</details>':'')+reviews+
-   (t.state==='failed'?'<button class="primary" data-hire="'+t.id+'" data-a="fulfill">重试</button>':'')+'</div>';
+   controls+'</div>';
  }).join('');
  render('training',html);
  panel.querySelectorAll('details').forEach(d=>{if(expanded.has(d.dataset.key))d.open=true});
@@ -500,7 +510,7 @@ function draw(){
    const t=records.find(r=>r.id===s.id);
    return '<div class="task between"><b>'+esc(s.title)+'</b><span class="label">'+esc(s.employment?'已到岗':t?.state==='failed'?'待重试':t?.stage||'待招聘')+'</span></div>';
   }).join(''));
-  show('startHiring',!state.ready&&!records.some(t=>t.leader&&t.state==='training'));
+  show('startHiring',!state.ready&&!records.some(t=>t.leader&&['training','pausing','paused'].includes(t.state)));
  }
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
  txt('peopleTitle',idle?'拟设岗位':'在职员工');
@@ -822,7 +832,17 @@ document.addEventListener('click',async e=>{
  const b=e.target.closest('button');if(!b)return;
  if(b.dataset.company)act('open-company',{company_id:b.dataset.company});
  if(b.dataset.open)act('open',{project_id:b.dataset.open,harness:$('harness').value});
- if(b.dataset.hire)act('hire',{id:b.dataset.hire,action:b.dataset.a});
+ if(b.dataset.hire){
+   const id=b.dataset.hire,action=b.dataset.a;
+   if(action==='extend'){
+     const record=state.training.find(t=>t.id===id);
+     const extra=prompt('增加多少轮学习预算？当前上限 '+record.learning.limit+' 轮，累计最多 4096 轮','32');
+     if(extra===null)return;
+     if(!Number.isInteger(Number(extra))||Number(extra)<=0)return error(new Error('请输入正整数'));
+     act('hire',{id,action:'fulfill',extra:Number(extra),revisit:record.learning.finished});
+   }else if(action==='revisit')act('hire',{id,action:'fulfill',revisit:true});
+   else act('hire',{id,action});
+ }
  if(b.id=='pass'||b.id=='back'){
    const r=state.tasks.find(t=>!t.parent);
    const reason=b.id=='back'?prompt('请填写退回原因'):null;

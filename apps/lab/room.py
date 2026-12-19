@@ -88,7 +88,8 @@ def load_lab_settings(path=ROOT / ".env.lab.local.json"):
     settings = json.loads(path.read_text(encoding="utf-8-sig"))
     allowed = {"AI_COMPANY_PROJECTS_ROOT", "LAB_HARNESS", "LAB_DSH_DESKTOP",
                "RUNTIME_DSH_EXE", "RUNTIME_DSH_BIN_JS", "RUNTIME_DSH_PERMISSION_MODE",
-               "LAB_CHROME_GOOGLE_LOGIN", "LAB_FFMPEG"}
+               "LAB_CHROME_GOOGLE_LOGIN", "LAB_FFMPEG", "RUNTIME_SANDBOX_IMAGE",
+               "LAB_LEARNING_TURNS", "LAB_STUDY_SEARCH"}
     if not isinstance(settings, dict) or any(
             k not in allowed or not isinstance(v, str) or "\0" in v for k, v in settings.items()):
         raise ValueError(f"测试台配置项无效，请检查 {path}")
@@ -315,7 +316,8 @@ class Lab(CompanyLifecycle):
         return Path(info["layout"]["root"]), info
 
     def _launch_server(self, exe, env, rotate_token=False):
-        self.onboarding = Onboarding(self, LOCK, exe, env)
+        if self.onboarding is None:
+            self.onboarding = Onboarding(self, LOCK, exe, env)
         if self.harness == "dsh" and self.project_id:
             preflight = subprocess.run(
                 [exe, "preflight-sandbox"], cwd=ROOT, env=env,
@@ -408,9 +410,10 @@ class Lab(CompanyLifecycle):
         exe = self._prepare_server_binary(self.company_dir)
         self._launch_server(exe, env, rotate_token=not fresh)
 
-    def _stop_service(self):
-        if self.onboarding:
+    def _stop_service(self, *, keep_training=False):
+        if self.onboarding and not keep_training:
             self.onboarding.stop.set()
+            self.onboarding = None
         if self.proc:
             self.proc.terminate()
             try:
@@ -418,7 +421,7 @@ class Lab(CompanyLifecycle):
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=10)
-        self.proc = self.onboarding = None
+        self.proc = None
 
     def clean_cache(self, project_id=None):
         pid = (project_id or self.project_id or "").strip()
@@ -676,6 +679,7 @@ class Lab(CompanyLifecycle):
                 w[key + "_name"] = self.people.get(w[key], {}).get("name") if w[key] else None
         return dict(project=self.project_id, phase=self.phase, pending=pending, approval=approvals,
                     training_failed=failed_training, alerts=alerts, waits=waits,
+                    training_paused=[v["id"] for v in records.values() if v.get("state") == "paused"],
                     repeats=ops.get("repeats", []), stalled_tasks=ops.get("stalled_tasks", []),
                     no_progress=ops.get("no_progress", False),
                     paused=ops.get("paused", False),
@@ -782,15 +786,19 @@ class Lab(CompanyLifecycle):
             if body["action"] == "restore":
                 self.sync_stage()
                 self.save_session_state()
+        elif path == "/hire" and body.get("action") == "pause":
+            self.onboarding.pause(body["id"])
         elif path == "/hire" and any(s["id"] == body["id"] for s in self.staffing):
-            self.recruit(body["id"])
+            if body.get("action") != "fulfill":
+                raise ValueError("无效操作")
+            self.recruit(body["id"], extra=body.get("extra", 0), revisit=body.get("revisit", False))
         elif path == "/hire":
             req = next((r for r in self.snapshot()["requests"] if r["id"] == body["id"]), None)
             if not req:
                 raise ValueError("申请已处理")
             action = body["action"]
             if action == "fulfill":
-                self.onboarding.enroll(req)
+                self.onboarding.enroll(req, extra=body.get("extra", 0), revisit=body.get("revisit", False))
             elif action == "dismiss" and req["id"] not in self.onboarding.records:
                 self.api(f"/v1/hiring-requests/{req['id']}/dismiss", {}, version=req["version"])
             else:

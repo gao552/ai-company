@@ -26,16 +26,47 @@ async fn main() -> Result<()> {
         .init();
 
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["training-practice"] {
+        let mut input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+        let mut files = serde_json::from_value(input["files"].take())?;
+        let harness = ai_company_harness::Harness::new(
+            std::env::var("RUNTIME_SANDBOX_IMAGE")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            1,
+        )?;
+        let response = match harness
+            .practice(
+                &mut files,
+                input["tool"].as_str().context("missing tool")?,
+                &input["args"],
+            )
+            .await
+        {
+            Ok(result) => serde_json::json!({"files":files,"result":result}),
+            Err(error) => serde_json::json!({"error":error.to_string()}),
+        };
+        println!("{response}");
+        return Ok(());
+    }
     if args == ["training-turn"] {
         let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
         let model = runtime::Settings::load()?.context("training model unavailable")?;
+        let images: Vec<_> = input["jpeg"]
+            .as_str()
+            .map(|jpeg| ai_company_harness::runtime::RuntimeImage {
+                mime_type: "image/jpeg".to_string(),
+                base64_data: jpeg.to_string(),
+            })
+            .into_iter()
+            .collect();
         let answer = model
             .assess(
                 input["instruction"]
                     .as_str()
                     .context("missing instruction")?,
                 &input["material"].to_string(),
-                &[],
+                &images,
             )
             .await?;
         println!("{answer}");

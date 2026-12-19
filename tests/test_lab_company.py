@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
-from lab_setup import lesson, wait_leaders
+from lab_setup import fixture_doc, lesson, research, wait_leaders
 import training
 
 
@@ -19,6 +19,7 @@ class FoundingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as base, \
              patch.dict(os.environ, {"AI_COMPANY_PROJECTS_ROOT":base}), \
              patch.object(room, "GATEWAY", "http://127.0.0.1:1/"), \
+             patch.object(research, "download", fixture_doc), \
              patch.object(room, "load_hhh_key", return_value=""):
             lab = room.Lab()
             try:

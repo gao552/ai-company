@@ -185,19 +185,17 @@ class CompanyLifecycle:
 
     def _switch_workspace(self, pid, directory):
         # DSH binds its repository, artifact store and worktrees at process start.
-        # Keep PostgreSQL and identities in place while rebinding the worker.
+        # Recruitment belongs to the company, even while the project worker rebinds.
         old = self.project_id, self.project_dir
-        self._stop_service()
+        self._stop_service(keep_training=True)
         self.project_id, self.project_dir = pid, directory
         try:
             self._serve()
         except Exception:
-            self._stop_service()
+            self._stop_service(keep_training=True)
             self.project_id, self.project_dir = old
             self._serve()
-            self.onboarding.restore()
             raise
-        self.onboarding.restore()
 
     def team_path(self):
         if not self.project_lead or not self.project_id:
@@ -319,7 +317,7 @@ class CompanyLifecycle:
             return bool(self.director)
         return bool(self.staffing) and all(s.get("employment") in self.people for s in self.staffing)
 
-    def recruit(self, retry=None):
+    def recruit(self, retry=None, *, extra=0, revisit=False):
         if self.phase != "company":
             raise ValueError("请在公司筹建阶段招聘负责人")
         self.sync_leaders()
@@ -334,9 +332,9 @@ class CompanyLifecycle:
             if seat.get("employment") or (retry and seat["id"] != retry):
                 continue
             old = self.onboarding.records.get(seat["id"])
-            if old and old["state"] != "failed":
+            if old and old["state"] != "failed" and not (retry and old["state"] == "paused"):
                 continue
-            self.onboarding.enroll(dict(seat, actor=self.director, version=1))
+            self.onboarding.enroll(dict(seat, actor=self.director, version=1), extra=extra, revisit=revisit)
             queued = True
         if not queued:
             raise ValueError("没有可以启动的招聘任务")
