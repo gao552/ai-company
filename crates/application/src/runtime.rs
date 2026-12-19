@@ -44,7 +44,24 @@ pub struct PackageBinding {
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Report(Uuid),
-    Vacancy(String),
+    Vacancy(Vacancy),
+}
+
+#[derive(serde::Deserialize, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum Vacancy {
+    Title(String),
+    Defined(crate::employee::RoleDefinition),
+}
+
+impl Vacancy {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Title(title) => title,
+            Self::Defined(role) => &role.role_title,
+        }
+        .trim()
+    }
 }
 
 impl Delegation {
@@ -93,6 +110,7 @@ impl Delegation {
         if plan.packages.is_empty() {
             return Err("必须提出至少一个可独立交付的工作包。");
         }
+        let mut vacancies = std::collections::HashMap::new();
         let mut kinds = std::collections::HashMap::new();
         for (index, work) in plan.packages.iter().enumerate() {
             let mut seen = HashSet::new();
@@ -130,7 +148,15 @@ impl Delegation {
             match &work.owner{
                 Target::Report(id) if *id==manager.into_uuid() || !reports.contains(id)=>
                     return Err("只能委派 direct_reports 中的任职 ID，不能分给自己。无人可用时填写 vacancy。"),
-                Target::Vacancy(role) if role.trim().is_empty()=>return Err("请说明待招岗位所需能力。"),
+                Target::Vacancy(role) => {
+                    if role.title().is_empty() || role.title().contains('\0')
+                       || matches!(role, Vacancy::Defined(def) if !def.valid()) {
+                        return Err("请完整说明待招岗位、职责、能力要求和原因。");
+                    }
+                    if vacancies.insert(role.title(),role).is_some_and(|prev|prev!=role) {
+                        return Err("同名空缺的岗位说明须一致。");
+                    }
+                }
                 _=>{}
             }
         }

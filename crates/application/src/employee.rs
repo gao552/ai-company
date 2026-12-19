@@ -96,6 +96,9 @@ pub struct HiringRequest {
     pub lead_department_id: Option<Uuid>,
     pub candidate_name: Option<String>,
     pub related_task_id: Option<TaskId>,
+    pub requesting_department_id: Option<Uuid>,
+    pub origin: String,
+    pub responsibilities: Option<String>,
     pub role_title: String,
     pub skills_required: String,
     pub reason: String,
@@ -141,7 +144,30 @@ pub trait FoundingStore: Send + Sync {
     async fn reserve_leadership(&self, owner: HumanId, plan: FoundingPlan) -> Result<()>;
 }
 
+#[derive(serde::Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleDefinition {
+    pub role_title: String,
+    pub responsibilities: String,
+    pub skills_required: String,
+    pub reason: String,
+}
+
+impl RoleDefinition {
+    pub fn valid(&self) -> bool {
+        [
+            &self.role_title,
+            &self.responsibilities,
+            &self.skills_required,
+            &self.reason,
+        ]
+        .iter()
+        .all(|s| !s.trim().is_empty() && !s.contains('\0'))
+    }
+}
+
 pub struct HiringRequestDraft<'a> {
+    pub responsibilities: Option<&'a str>,
     pub key: Option<&'a str>,
     pub related_task_id: Option<TaskId>,
     pub role_title: &'a str,
@@ -190,7 +216,10 @@ impl<'a> HiringRequestService<'a> {
         actor: EmploymentId,
         draft: HiringRequestDraft<'_>,
     ) -> Result<HiringRequest> {
-        if draft.role_title.trim().is_empty()
+        if draft
+            .responsibilities
+            .is_some_and(|s| s.trim().is_empty() || s.contains('\0'))
+            || draft.role_title.trim().is_empty()
             || draft.skills_required.trim().is_empty()
             || draft.reason.trim().is_empty()
         {

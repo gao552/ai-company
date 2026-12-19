@@ -9,6 +9,9 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
+    RequestHire {
+        role: crate::employee::RoleDefinition,
+    },
     InviteProject {
         employee: Uuid,
         support_minutes: Option<u32>,
@@ -75,6 +78,9 @@ pub enum Coordination {
 impl Coordination {
     pub fn parse(raw: &str, purpose: &str, host: Uuid) -> Option<Self> {
         let command: Self = serde_json::from_str(raw).ok()?;
+        if let Self::RequestHire { role } = &command {
+            return (matches!(purpose, "agenda" | "meeting") && role.valid()).then_some(command);
+        }
         let valid = |s: &str| !s.trim().is_empty() && !s.contains('\0');
         if !matches!(
             purpose,
@@ -165,6 +171,11 @@ impl Coordination {
 
 pub fn available(job: &Job) -> Vec<&'static str> {
     let mut result = Vec::new();
+    if matches!(job.purpose.as_str(), "agenda" | "meeting")
+        && assignment(job)["recruitment"].is_object()
+    {
+        result.push("request_hire");
+    }
     if let Some(data) = &job.coordination {
         if job.purpose == "agenda" && assignment(job)["source"] == "project_invitation" {
             return vec!["accept_project", "decline_project"];
@@ -221,14 +232,15 @@ fn assignment(job: &Job) -> Value {
 }
 
 pub fn is_coordination(job: &Job, raw: &str) -> bool {
-    job.coordination.is_some()
+    (job.coordination.is_some() || job.purpose == "meeting")
         && matches!(
             serde_json::from_str::<Value>(raw)
                 .ok()
                 .as_ref()
                 .and_then(|v| v["action"].as_str()),
             Some(
-                "accept_project"
+                "request_hire"
+                    | "accept_project"
                     | "decline_project"
                     | "invite_project"
                     | "read_material"

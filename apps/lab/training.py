@@ -153,7 +153,13 @@ class Onboarding:
         if req.get("leader"):
             position = str(UUID(req["position"]))
         else:
-            pos = self.lab.api("/v1/positions", {"title": req["title"], "responsibilities": [req["skills"]]},
+            if not self.lab.query(f"""SELECT to_json(EXISTS(SELECT FROM hiring_requests h
+                JOIN employments e ON e.id=h.requester_employment_id AND e.status='active'
+                JOIN departments d ON d.id=e.department_id AND d.status='active'
+                WHERE h.id='{key}' AND h.status='pending' AND e.department_id=h.requesting_department_id))"""):
+                raise ValueError("申请人任职或所属部门已变更，请重新申请")
+            duties = req.get("responsibilities") or req["skills"]
+            pos = self.lab.api("/v1/positions", {"title": req["title"], "responsibilities": [duties]},
                                key="pos-" + key)
             position = str(UUID(pos["id"]))
         row = self.lab.query(f"""
@@ -195,10 +201,11 @@ class Onboarding:
         try:
             if not passed:
                 with self.slots:
-                    role = req["title"]
+                    role = dict(title=req["title"], department=req["department"],
+                                responsibilities=req.get("responsibilities") or req["skills"],
+                                skills_required=req["skills"])
                     if req.get("leader"):
-                        role = dict(title=role, candidate=record["candidate"], department=req["department"], responsibilities=req["skills"],
-                                    management_scope="公司" if not req["ordinal"] else "部门")
+                        role.update(candidate=record["candidate"], management_scope="公司" if not req["ordinal"] else "部门")
                     book = study(role, ask, update)
                 with self.lock:
                     if self.stop.is_set():
@@ -215,7 +222,7 @@ class Onboarding:
                     return
                 record.update(stage="正在办理上岗")
                 leader = bool(req.get("leader"))
-                dept = req["dept"] if leader else self.lab.people[actor]["dept"]
+                dept = req["dept"]
                 emp = self.lab.appoint(record["candidate"], dept, actor, key, position, head=leader)
                 if leader:
                     self.lab.api(f"/v1/departments/{dept}/leader", {"leader_employment_id": emp},

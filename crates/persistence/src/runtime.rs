@@ -2,7 +2,7 @@ use crate::{repository::db_error, Database};
 use ai_company_application::{
     context::ContextBuilder,
     ports::{StoreError, StoreResult},
-    runtime::{Delegation, Job, Outcome, RunStatus, RuntimeStore, Step, Target, Work},
+    runtime::{Delegation, Job, Outcome, RunStatus, RuntimeStore, Step, Target, Vacancy, Work},
     task::{Proposal, TaskError},
 };
 use ai_company_domain::{identity::TaskId, task::Participant, AgentId, EmploymentId};
@@ -84,16 +84,21 @@ async fn delegate(
         .map_err(db_error)?
         .ok_or(StoreError::StaleVersion)?;
         // The parent row lock serializes concurrent plans and retries for this task.
-        let mut roles = std::collections::BTreeMap::<&str, Vec<String>>::new();
+        let mut roles = std::collections::BTreeMap::<&str, (&Vacancy, Vec<String>)>::new();
         for package in &plan.packages {
             if let Target::Vacancy(role) = &package.owner {
                 roles
-                    .entry(role.trim())
-                    .or_default()
+                    .entry(role.title())
+                    .or_insert_with(|| (role, Vec::new()))
+                    .1
                     .push(format!("{} — {}", package.objective, package.criteria));
             }
         }
-        for (role, work) in roles {
+        for (role, (vacancy, work)) in roles {
+            let detail = match vacancy {
+                Vacancy::Defined(def) => Some(def),
+                Vacancy::Title(_) => None,
+            };
             let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hiring_requests WHERE requester_employment_id=$1 AND related_task_id=$2 AND role_title=$3 AND status='pending')")
                 .bind(job.employment.into_uuid()).bind(parent).bind(role).fetch_one(&mut **tx).await.map_err(db_error)?;
             if !pending {
@@ -106,9 +111,11 @@ async fn delegate(
                         key: None,
                         related_task_id: Some(TaskId::from_uuid(parent)),
                         role_title: role,
-                        skills_required: role,
-                        reason: &work.join("\n"),
+                        responsibilities: detail.map(|d| d.responsibilities.as_str()),
+                        skills_required: detail.map_or(role, |d| &d.skills_required),
+                        reason: detail.map_or(&work.join("\n"), |d| &d.reason),
                     },
+                    "task",
                 )
                 .await?;
             }
@@ -692,6 +699,11 @@ impl Database {
     }
     async fn select_job(&self, agent: AgentId, automatic: bool) -> StoreResult<Option<Job>> {
         let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,
+            (SELECT jsonb_build_object('origin',s.origin,'department_id',s.department_id,
+                'pending',ARRAY(SELECT role_title FROM hiring_requests h
+                    WHERE h.requester_employment_id=e.id AND h.requesting_department_id=s.department_id
+                    AND h.status='pending' AND h.related_task_id IS NULL ORDER BY h.created_at))
+             FROM recruitment_scope s WHERE s.job=j.id) AS recruitment,
             CASE WHEN j.purpose IN ('meeting','kickoff') AND j.assignment IS JSON OBJECT THEN
                 (j.assignment::jsonb || jsonb_build_object('my_profile',wp.profile))::text
             WHEN j.purpose IN ('plan','integrate') AND EXISTS (SELECT FROM tasks WHERE id=j.task_id AND project_id IS NOT NULL)
@@ -790,13 +802,20 @@ impl Database {
                     WHERE a.job_id=j.id AND w.agent_id IS NOT NULL),j.queue_position LIMIT 1")
             .bind(agent.into_uuid()).bind(automatic).bind(self.occupied()).fetch_optional(self.pool()).await.map_err(db_error)?;
         let Some(r) = row else { return Ok(None) };
+        let mut prompt: String = r.get("work_context");
+        if let Some(scope) = r.get::<Option<serde_json::Value>, _>("recruitment") {
+            let mut data: serde_json::Value =
+                serde_json::from_str(&prompt).map_err(|_| StoreError::StaleVersion)?;
+            data["recruitment"] = scope;
+            prompt = data.to_string();
+        }
         let mut job = Job {
             images: vec![],
             id: r.get("id"),
             employment: EmploymentId::from_uuid(r.get("employment_id")),
             name: r.get("name"),
             position: r.get("title"),
-            prompt: ContextBuilder::with_handbook(r.get("work_context"), r.get("handbook")),
+            prompt: ContextBuilder::with_handbook(prompt, r.get("handbook")),
             coordination: r.get("coordination"),
             progress: r.get("progress"),
             purpose: r.get("purpose"),

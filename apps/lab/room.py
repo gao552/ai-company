@@ -50,7 +50,9 @@ SELECT json_build_object(
  'events',(SELECT coalesce(json_agg(json_build_object('time',occurred_at,'action',action,'task',task_id,
  'actor',actor_employment,'note',left(note,4000)) ORDER BY occurred_at),'[]') FROM task_events WHERE task_id IN (SELECT * FROM selected)),
  'requests',(SELECT coalesce(json_agg(json_build_object('id',id,'actor',requester_employment_id,
- 'title',role_title,'reason',reason,'version',version,'skills',skills_required)),'[]') FROM hiring_requests WHERE status='pending' AND requester_employment_id IS NOT NULL AND (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))),
+ 'title',role_title,'reason',reason,'version',version,'skills',skills_required,
+ 'responsibilities',responsibilities,'origin',origin,'dept',requesting_department_id,
+ 'department',(SELECT name FROM departments WHERE id=requesting_department_id))),'[]') FROM hiring_requests WHERE status='pending' AND requester_employment_id IS NOT NULL AND (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))),
  'files',(SELECT coalesce(json_agg(json_build_object('task',s.task_id,'version',s.version,'keys',jsonb_object_keys_list.keys,
  'title',t.objective,'submitted',e.occurred_at,'root',t.parent_id IS NULL,'employee',e.actor_employment,
  'revision',t.brief->'source'->'version') ORDER BY e.occurred_at DESC),'[]')
@@ -653,7 +655,8 @@ class Lab(CompanyLifecycle):
             project_jobs = {j["id"] for j in ops["jobs"]}
             pending = [v for v in pending if v["id"] in project_jobs]
         hiring = self.query(self.scoped("""SELECT coalesce(json_agg(json_build_object(
-            'id',id,'title',role_title,'task',related_task_id) ORDER BY id),'[]')
+            'id',id,'title',role_title,'task',related_task_id,'origin',origin,'department',requesting_department_id,
+            'reason',reason,'responsibilities',responsibilities,'skills',skills_required) ORDER BY id),'[]')
             FROM hiring_requests WHERE status='pending' AND
             (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))"""))
         records = self.onboarding.records.copy()

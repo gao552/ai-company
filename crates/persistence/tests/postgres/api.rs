@@ -543,9 +543,10 @@ async fn employee_harness_round_trip() {
             )
             .await;
         assert_eq!(result["state"], "completed");
-        let draft = json!({"role_title":"dev","skills_required":"Rust","reason":"help"});
+        let draft = json!({"role_title":"dev","skills_required":"Rust","reason":"help","responsibilities":"维护服务"});
         let req = || lead.post("/employee/v1/hiring-requests", "hire", draft.clone());
         assert_eq!(req().await, req().await);
+        assert_eq!(req().await["responsibilities"], "维护服务");
         assert_eq!(
             owner.get("hiring-requests").await.as_array().unwrap().len(),
             1

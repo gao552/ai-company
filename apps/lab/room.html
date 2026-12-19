@@ -537,7 +537,10 @@ function draw(){
  }
  show('projectsCard',false);
  txt('foot',(state.company_name||'旧版项目')+'　·　'+(state.project_root||state.company_root||state.folder)+'　·　关闭后可恢复');
- if(company){drawTraining(records.filter(t=>t.leader),jobs);return}
+ drawTraining(company?records:records.filter(t=>!t.leader),jobs);
+ const requests=unprocessed.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' · '+esc(r.department)+' · '+esc(({concept:'概念阶段',daily:'日常工作',task:'任务补员'})[r.origin]||'员工申请')+'</p>'+info('招聘原因　'+r.reason+'\n岗位职责　'+(r.responsibilities||r.skills)+'\n能力要求　'+r.skills)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并开始培训</button></div></div>').join('');
+ if(!running){render('todo',requests);show('todo',!!requests)}
+ if(company)return;
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
  const messages=state.rounds.map(r=>'<div class="bubble mine"><h3>你 · 主持人</h3>'+info(r.text)+(r.materials||[]).map(m=>materialButtons(m,m.name)).join(' ')+'</div>'+Object.entries(r.jobs).map(([id,j])=>{
   const m=byId[j];return '<div class="bubble"><h3>'+name(id)+(id===state.director?' · 总结':'')+'</h3>'+info(m?.state==='failed'?'本轮发言失败，可在项目监测中重试。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
@@ -557,8 +560,6 @@ function draw(){
  const files=state.files||[];
  const lookup=id=>tasks.find(t=>t.id===id)?.title||'';
  const open=f=>'<button class="link" data-file="'+f.task+'" data-v="'+f.version+'">查看 v'+f.version+' 交付 ↗</button>';
- drawTraining(records.filter(t=>!t.leader),jobs);
- const requests=unprocessed.map(r=>'<div class="card approval"><h2>招聘申请 · '+esc(r.title)+'</h2><p>'+name(r.actor)+' 提出申请</p>'+info(r.reason)+'<div class="actions"><button data-hire="'+r.id+'" data-a="dismiss">驳回</button><button class="primary" data-hire="'+r.id+'" data-a="fulfill">批准并开始培训</button></div></div>').join('');
  const finalFile=files.find(f=>f.task===root?.id&&f.version===root?.version);
  const failed=failures.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'失败</h2>'+info(lookup(j.task_id))+info(j.progress||'未返回有效结果，请检查服务日志。')+'</div>').join('');
  const help=assistance.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · 等待协助</h2>'+info(j.owner_request)+'</div>').join('');

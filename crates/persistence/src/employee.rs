@@ -66,6 +66,9 @@ fn decode_hiring(row: PgRow) -> HiringRequest {
             .get::<Option<Uuid>, _>("related_task_id")
             .map(TaskId::from_uuid),
         role_title: row.get("role_title"),
+        responsibilities: row.get("responsibilities"),
+        requesting_department_id: row.get("requesting_department_id"),
+        origin: row.get("origin"),
         skills_required: row.get("skills_required"),
         reason: row.get("reason"),
         status: HiringRequestStatus::parse(status_str).expect("hiring_requests status constraint"),
@@ -211,8 +214,8 @@ pub(crate) async fn resolve_hiring_in_tx(
     }
     if status == HiringRequestStatus::Fulfilled {
         let incomplete: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM role_training r JOIN hiring_requests h ON h.id=r.request_id
-             WHERE r.request_id=$1 AND NOT EXISTS (SELECT 1 FROM employments e
+            "SELECT EXISTS(SELECT 1 FROM hiring_requests h LEFT JOIN role_training r ON h.id=r.request_id
+             WHERE h.id=$1 AND (r.request_id IS NOT NULL OR h.origin IN ('concept','daily')) AND NOT EXISTS (SELECT 1 FROM employments e
              WHERE e.id=r.employment_id AND e.position_id=r.position_id AND e.status='active'
              AND r.passed_at IS NOT NULL AND (e.manager_employment_id=h.requester_employment_id
                OR (h.owner_id IS NOT NULL AND EXISTS(SELECT FROM departments d
@@ -380,13 +383,16 @@ impl HiringRequestStore for Database {
         }
         let id = Uuid::new_v4();
         if let Some(key) = draft.key {
-            let payload = json!([
+            let mut payload = json!([
                 "hiring",
                 draft.related_task_id.map(TaskId::into_uuid),
                 draft.role_title,
                 draft.skills_required,
                 draft.reason
             ]);
+            if let Some(duties) = draft.responsibilities {
+                payload.as_array_mut().unwrap().push(json!(duties));
+            }
             if let Some(existing) = crate::repository::reserve_tool(
                 &mut tx,
                 "employment",
@@ -409,7 +415,7 @@ impl HiringRequestStore for Database {
                 .ok_or(EmployeeToolError::NotFound);
             }
         }
-        let req = insert_hiring(&mut tx, id, actor, agent_id, draft).await?;
+        let req = insert_hiring(&mut tx, id, actor, agent_id, draft, "employee").await?;
         tx.commit().await.map_err(db_error)?;
         Ok(req)
     }
@@ -466,23 +472,77 @@ impl HiringRequestStore for Database {
     }
 }
 
+pub(super) async fn request_staff(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &ai_company_application::runtime::Job,
+    role: &ai_company_application::employee::RoleDefinition,
+) -> StoreResult<&'static str> {
+    // Serialize requests from two independent work slots of the same manager.
+    let host = job.employment.into_uuid();
+    let (agent, department, origin): (Uuid, Uuid, String) = sqlx::query_as(
+        "SELECT s.agent_id,s.department_id,s.origin FROM recruitment_scope s
+         JOIN employments e ON e.id=s.requester JOIN departments d ON d.id=s.department_id
+         WHERE s.job=$1 AND s.requester=$2 FOR UPDATE OF e FOR SHARE OF d",
+    )
+    .bind(job.id)
+    .bind(host)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(ai_company_application::ports::StoreError::StaleVersion)?;
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM hiring_requests
+        WHERE requester_employment_id=$1 AND requesting_department_id=$2 AND related_task_id IS NULL
+          AND lower(role_title)=lower($3) AND status='pending')",
+    )
+    .bind(host)
+    .bind(department)
+    .bind(role.role_title.trim())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    if duplicate {
+        return Ok("同岗位已有待处理的申请。");
+    }
+    insert_hiring(
+        tx,
+        Uuid::new_v4(),
+        job.employment,
+        agent,
+        HiringRequestDraft {
+            key: None,
+            related_task_id: None,
+            role_title: &role.role_title,
+            responsibilities: Some(&role.responsibilities),
+            skills_required: &role.skills_required,
+            reason: &role.reason,
+        },
+        &origin,
+    )
+    .await?;
+    Ok("已提交用人申请，等待所有者审批。")
+}
+
 pub(super) async fn insert_hiring(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     actor: EmploymentId,
     agent_id: Uuid,
     draft: HiringRequestDraft<'_>,
+    origin: &str,
 ) -> StoreResult<HiringRequest> {
     let row = sqlx::query(
-            "INSERT INTO hiring_requests(id,requester_employment_id, related_task_id, role_title, skills_required, reason)
-            VALUES ($6, $1, $2, $3, $4, $5)
+            "INSERT INTO hiring_requests(id,requester_employment_id, related_task_id, role_title, skills_required, reason,
+                responsibilities,requesting_department_id,origin)
+            SELECT $6, id, $2, $3, $4, $5, $7,department_id,$8
+            FROM employments WHERE id=$1 AND status='active'
             RETURNING *",
         )
         .bind(actor.into_uuid())
         .bind(draft.related_task_id.map(TaskId::into_uuid))
         .bind(draft.role_title.trim())
         .bind(draft.skills_required.trim())
-        .bind(draft.reason.trim()).bind(id)
+        .bind(draft.reason.trim()).bind(id).bind(draft.responsibilities.map(str::trim)).bind(origin)
         .fetch_one(&mut **tx)
         .await
         .map_err(db_error)?;
@@ -497,6 +557,9 @@ pub(super) async fn insert_hiring(
             "requester_employment_id": actor.to_string(),
             "related_task_id": req.related_task_id.map(|t| t.to_string()),
             "role_title": req.role_title,
+            "responsibilities": req.responsibilities,
+            "requesting_department_id": req.requesting_department_id,
+            "origin": req.origin,
             "skills_required": req.skills_required,
             "status": req.status.as_str(),
             "version": req.version,
@@ -544,8 +607,9 @@ impl ai_company_application::employee::FoundingStore for Database {
                 continue;
             }
             sqlx::query("INSERT INTO hiring_requests(id,owner_id,lead_department_id,candidate_name,
-                        role_title,skills_required,reason)
-                SELECT $1,$2,d.id,$5,p.title,coalesce(nullif(p.responsibilities->>0,''),p.title),'组建公司管理团队'
+                        role_title,skills_required,reason,responsibilities,origin)
+                SELECT $1,$2,d.id,$5,p.title,coalesce(nullif(p.responsibilities->>0,''),p.title),'组建公司管理团队',
+                     coalesce(nullif(p.responsibilities->>0,''),p.title),'founding'
                 FROM departments d CROSS JOIN positions p WHERE d.id=$3 AND p.id=$4
                   AND p.status='active' AND d.status='active' AND d.leader_employment_id IS NULL
                   AND ((d.id=$6 AND d.parent_id IS NULL) OR d.parent_id=$6)

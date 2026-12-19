@@ -274,7 +274,7 @@ async fn plans_wait_for_staff_then_propose_without_auto_accepting() {
         let id = db.enqueue(boss, Work::Plan(main.id)).await.unwrap();
         let agent = db.ready_agents().await.unwrap()[0];
         let first = db.next_job(agent).await.unwrap().unwrap();
-        db.checkpoint(&first, &plan(json!({"vacancy":"算法工程师"})))
+        db.checkpoint(&first, &plan(json!({"vacancy":{"role_title":"算法工程师","responsibilities":"独立求解","skills_required":"证明","reason":"团队缺人"}})))
             .await
             .unwrap();
         assert_eq!(db.status(boss, id).await.unwrap().unwrap().state, "waiting");
@@ -287,6 +287,12 @@ async fn plans_wait_for_staff_then_propose_without_auto_accepting() {
         let roles:Vec<String>=sqlx::query_scalar("SELECT role_title FROM hiring_requests WHERE related_task_id=$1 AND requester_employment_id=$2 AND status='pending'")
             .bind(main.id.into_uuid()).bind(boss.into_uuid()).fetch_all(db.pool()).await.unwrap();
         assert_eq!(roles, ["算法工程师"]);
+        let fields: (String,String,String) = sqlx::query_as("SELECT responsibilities,skills_required,reason FROM hiring_requests WHERE related_task_id=$1")
+            .bind(main.id.into_uuid()).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            fields,
+            ("独立求解".into(), "证明".into(), "团队缺人".into())
+        );
         let (_, hire) = org
             .hire(
                 profile("算法员工"),

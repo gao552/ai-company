@@ -96,7 +96,10 @@ impl Booking {
 
 pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreResult<()> {
     let host = job.employment.into_uuid();
-    let task: Option<Uuid> = if job.purpose == "agenda" {
+    let command = Coordination::parse(raw, &job.purpose, host);
+    let task: Option<Uuid> = if job.purpose == "meeting" {
+        None
+    } else if job.purpose == "agenda" {
         sqlx::query_scalar("SELECT task_id FROM employee_plans WHERE job_id=$1 AND employment_id=$2 AND closed_at IS NULL FOR UPDATE")
             .bind(job.id).bind(host).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?
     } else {
@@ -114,7 +117,12 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
             .ok_or(StoreError::StaleVersion)?,
         )
     };
-    match Coordination::parse(raw, &job.purpose, host) {
+    match command {
+        Some(Coordination::RequestHire { role }) => {
+            let note = crate::employee::request_staff(tx, job, &role).await?;
+            // Never use the application or its receipt as a public speech.
+            resume(tx, job.id, if job.purpose == "meeting" { "" } else { note }).await
+        }
         Some(command @ (Coordination::AcceptProject | Coordination::DeclineProject)) => {
             let id=sqlx::query_scalar("SELECT project_id FROM pending_project_invitations WHERE job_id=$1 AND employee=$2")
                 .bind(job.id).bind(host).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;

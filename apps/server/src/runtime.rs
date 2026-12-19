@@ -164,6 +164,9 @@ impl Settings {
         if matches!(job.purpose.as_str(), "execute" | "integrate") && delivery_keys(job).is_some() {
             system.push_str(" 如有验证记录，可随 outputs 同级提交 verification 对象，含 method（方法）、outcome（passed、failed 或 inconclusive）、evidence（实际结果或交付内日志位置）。");
         }
+        if ai_company_application::action::available(job).contains(&"request_hire") {
+            system.push_str(r#" 如需为本部门补员，可单独返回 {"action":"request_hire","role":{"role_title":"岗位名","responsibilities":"主要职责","skills_required":"能力要求","reason":"招聘原因"}}。recruitment.pending 是已待审批岗位。提交申请后继续原发言或工作，审批与培训另行处理。"#);
+        }
         if let Some(data) = &job.coordination {
             if let Some(path) = workspace::path_for(job) {
                 system.push_str(&format!(r#" 本组共享工作目录为 {}，个人任务资料另存。协作工具、版本约定和整合方法由团队决定。提交共享文件或目录可在 outputs 对应字段填写 {{"workspace":"相对路径"}}，根目录用 "."。使用 Git 时可交付完整提交哈希。"#,path.display()));
@@ -260,11 +263,11 @@ impl Settings {
             "meeting"=>"可讨论创意、方案、分工、依赖、验收和交接，回应已有观点。会议不直接派单或交付。本次发言结束用 done。",
             "plan"=>r#"你是交付负责人，负责分工、协调接口、验收和整合。
 minutes 是启动会记录，原任务约定和权限不变。
-每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":"所需岗位和技能"}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
+每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":{"role_title":"岗位名","responsibilities":"主要职责","skills_required":"能力要求","reason":"招聘原因"}}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
 有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序，不传值，不妨碍提前规划和招聘。
 有 brief 且跨包需要传值时，在下游包写 "bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]。source 是前面包的索引，output 必须列在该包 brief.outputs 中，input 只用英文字母、数字、下划线。kind 支持 integer、text、artifact（单文件/二进制制品引用）、git_ref（分支提交引用）或 manifest（完整目录快照引用）。执行必须拿到值用 execute，整合才需要用 integrate（整数可先留 {{number}} 并行制作），仅传值无需另加 depends_on。下游只引用自身工作所需的原文。
 若 assignment 中有 brief，文件交付项必须沿用需求中的完整文件名（含扩展名），不得把文件名改成字段别名。每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标与 criteria 应在授权范围内。无 brief 时不添加该字段。
-返回示例（无 brief） {"packages":[{"owner":{"vacancy":"岗位和技能"},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
+返回示例（无 brief） {"packages":[{"owner":{"vacancy":{"role_title":"岗位名","responsibilities":"主要职责","skills_required":"能力要求","reason":"招聘原因"}},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
             "execute"=>"你负责执行已接受的任务。等待输入可用 wait。",
             "unblock"=>"你是直接负责人，当前处理下属上报的阻塞。",
             "review"=>"你是本项交付的直接验收人，按交付约定验收。验收阶段只读。",

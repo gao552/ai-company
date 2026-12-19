@@ -325,6 +325,9 @@ fn hiring_json(h: &HiringRequest) -> Value {
         "owner_id":h.owner_id,"lead_department_id":h.lead_department_id,"candidate_name":h.candidate_name,
         "related_task_id": h.related_task_id.map(TaskId::into_uuid),
         "role_title": h.role_title,
+        "responsibilities": h.responsibilities,
+        "requesting_department_id": h.requesting_department_id,
+        "origin": h.origin,
         "skills_required": h.skills_required,
         "reason": h.reason,
         "status": h.status.as_str(),
@@ -1046,6 +1049,7 @@ async fn retire_memory<S: MemoryStore>(
 struct HiringSubmitBody {
     related_task_id: Option<Uuid>,
     role_title: String,
+    responsibilities: Option<String>,
     skills_required: String,
     reason: String,
 }
@@ -1071,6 +1075,7 @@ async fn submit_hiring_request<S: HiringRequestStore>(
                 key: creation_key(&headers)?,
                 related_task_id: body.related_task_id.map(TaskId::from_uuid),
                 role_title: &body.role_title,
+                responsibilities: body.responsibilities.as_deref(),
                 skills_required: &body.skills_required,
                 reason: &body.reason,
             },
