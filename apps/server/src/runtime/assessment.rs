@@ -20,6 +20,7 @@ impl Settings {
                 followup_prompt: None,
                 workspace_dir: None,
                 shared_files: &[],
+                input_mounts: &[],
                 images,
                 json_schema: None,
                 expect_json_object: true,

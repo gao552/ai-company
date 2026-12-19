@@ -17,8 +17,8 @@ use crate::{
     godot,
     process_guard::ProcessTreeGuard,
     runtime::{
-        AgentRuntime, CapabilityTier, EventCallback, RuntimeEvent, RuntimeOutcome, RuntimeRequest,
-        RuntimeSession, RuntimeStepUsage,
+        AgentRuntime, CapabilityTier, EventCallback, InputMount, RuntimeEvent, RuntimeOutcome,
+        RuntimeRequest, RuntimeSession, RuntimeStepUsage,
     },
     toolchain::ToolchainRegistry,
     win_acl, Files,
@@ -886,6 +886,59 @@ impl DshHarness {
             }
         }
 
+        // Materialize authorized upstream artifact/manifest bindings into `_inputs/<name>/`.
+        let inputs_dir = ws_dir.join("_inputs");
+        if inputs_dir.exists() {
+            let _ = fs::remove_dir_all(&inputs_dir);
+        }
+        let mut mounted_inputs = Vec::new();
+        if !req.input_mounts.is_empty() {
+            let store = self.artifact_store()?;
+            fs::create_dir_all(&inputs_dir).context("create _inputs directory")?;
+            for (idx, mount) in req.input_mounts.iter().enumerate() {
+                match mount {
+                    InputMount::Artifact {
+                        input_name,
+                        artifact,
+                    } => {
+                        let safe_slot = sanitize_shared_name(input_name, idx);
+                        let slot_dir = inputs_dir.join(&safe_slot);
+                        store
+                            .materialize_artifact_in_dir(artifact, &slot_dir)
+                            .with_context(|| {
+                                format!(
+                                    "物化上游制品输入 {input_name}（{}）失败",
+                                    artifact.artifact_id
+                                )
+                            })?;
+                        mounted_inputs.push(format!(
+                            "_inputs/{safe_slot}/{} (artifact {}, {} bytes)",
+                            artifact.path, artifact.artifact_id, artifact.size_bytes
+                        ));
+                    }
+                    InputMount::Manifest {
+                        input_name,
+                        manifest,
+                    } => {
+                        let safe_slot = sanitize_shared_name(input_name, idx);
+                        let slot_dir = inputs_dir.join(&safe_slot);
+                        store
+                            .materialize_manifest(&manifest.manifest_id, &slot_dir)
+                            .with_context(|| {
+                                format!(
+                                    "物化上游目录清单输入 {input_name}（{}）失败",
+                                    manifest.manifest_id
+                                )
+                            })?;
+                        mounted_inputs.push(format!(
+                            "_inputs/{safe_slot}/ (manifest {}, {} files, {} bytes)",
+                            manifest.manifest_id, manifest.file_count, manifest.total_bytes
+                        ));
+                    }
+                }
+            }
+        }
+
         let patch_path = base_dir.join("runtime.patch.yml");
         fs::write(
             &patch_path,
@@ -906,6 +959,10 @@ impl DshHarness {
             if !shared_names.is_empty() {
                 full.push_str("\n\n当前任务已授权的只读共享参考文件位于工作目录：");
                 full.push_str(&shared_names.join("、"));
+            }
+            if !mounted_inputs.is_empty() {
+                full.push_str("\n\n当前任务已授权物化的上游制品/目录输入位于工作目录（只读参考，不会被当作本任务交付物自动提交）：");
+                full.push_str(&mounted_inputs.join("；"));
             }
             if let Some(tools_note) = toolchain.prompt_summary() {
                 full.push_str("\n\n");
@@ -2043,6 +2100,7 @@ mod tests {
             followup_prompt: None,
             workspace_dir: None,
             shared_files: &[],
+            input_mounts: &[],
             images: &[],
             json_schema: None,
             expect_json_object: false,

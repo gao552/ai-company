@@ -1,13 +1,14 @@
 //! One dispatcher per server. A slot is held only for a cooperative decision slice.
 use ai_company_application::context::{ContextBuilder, ResolvedBrief};
-use ai_company_application::delivery::DeliveryStore;
+use ai_company_application::delivery::{is_valid_output_value, matches_kind, DeliveryStore};
 use ai_company_application::runtime::{Delegation, Job, Outcome, Rotation, RuntimeStore, Step};
 use ai_company_domain::AgentId;
 use ai_company_harness::{
+    artifact_store::{ArtifactRef, ArtifactStore, CaptureOptions, ManifestRef},
     dsh::{self, DshHarness},
     runtime::{
-        prompt_digest, AgentRuntime, CapabilityTier, RuntimeEvent, RuntimeImage, RuntimeRequest,
-        RuntimeRouter, RuntimeSession, SharedFile,
+        prompt_digest, AgentRuntime, CapabilityTier, InputMount, RuntimeEvent, RuntimeImage,
+        RuntimeRequest, RuntimeRouter, RuntimeSession, SharedFile,
     },
     Harness, Session, Turn,
 };
@@ -160,7 +161,7 @@ impl Settings {
 现在进入正式分工阶段。以已确认的需求为准，参考 minutes 中的成员意见和负责人总结，确定每项成果的负责人，处理重复、遗漏和依赖冲突。发言不能增加用户需求。按能独立交付的成果拆分，同一成果的思考和制作步骤由执行者决定。验收由你负责，不额外安排同事互评、复算或专职复核。
 每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":"所需岗位和技能"}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
 有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序，不传值，不妨碍提前规划和招聘。
-有 brief 且跨包需要传值时，在下游包写 "bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]。source 是前面包的索引，output 必须列在该包 brief.outputs 中，input 只用英文字母、数字、下划线。kind 为 integer 或 text。执行必须拿到值用 execute，整合才需要用 integrate（整数可先留 {{number}} 并行制作），仅传值无需另加 depends_on。若仅在成品中填入上游结果，选 integrate 并行制作。下游只引用自身工作所需的原文。
+有 brief 且跨包需要传值时，在下游包写 "bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]。source 是前面包的索引，output 必须列在该包 brief.outputs 中，input 只用英文字母、数字、下划线。kind 支持 integer、text、artifact（单文件/二进制制品引用）、git_ref（分支提交引用）或 manifest（完整目录快照引用）。执行必须拿到值用 execute，整合才需要用 integrate（整数可先留 {{number}} 并行制作），仅传值无需另加 depends_on。若仅在成品中填入上游结果，选 integrate 并行制作。下游只引用自身工作所需的原文。
 若 assignment 中有 brief，文件交付项必须沿用需求中的完整文件名（含扩展名），不得把文件名改成字段别名。每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标只写工作结果，criteria 只写必要验收要求，不转述会议、不预设创作方法或添加无关指标。无 brief 时不添加该字段。
 返回示例（无 brief） {"packages":[{"owner":{"vacancy":"岗位和技能"},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
             "execute"=>"你独立执行本人任务。只按所给目标和验收条件完成并自检。缺少输入时用 wait 指明缺口，不向同事征集答案或参与平级互审。",
@@ -286,7 +287,11 @@ impl Settings {
         }
         let mut step = parse_step(&self.send(job, &payload).await?, job);
         if job.purpose == "execute" && step.outcome == Outcome::Done {
-            finish_delivery(job, &mut step, &Default::default());
+            finish_delivery(
+                job,
+                &mut step,
+                &DeliveryContext::inline(&Default::default()),
+            );
         }
         Ok(step)
     }
@@ -398,7 +403,7 @@ impl Settings {
             Ok(Turn::Finished(text)) => {
                 step.outcome = Outcome::Done;
                 step.progress = text;
-                finish_delivery(job, &mut step, session.files());
+                finish_delivery(job, &mut step, &DeliveryContext::inline(session.files()));
             }
             Err(_) => return Ok((step, None)),
         }
@@ -485,9 +490,79 @@ impl Settings {
         let mut preview_files = Vec::new();
         let mut images = Vec::new();
 
+        let artifact_store = resolve_artifact_store(None);
         if let Some(outputs) = assignment["outputs"].as_object() {
             for (idx, (key, value)) in outputs.iter().enumerate() {
                 let safe_name = sanitize_snapshot_name(key, idx);
+                if matches_kind(value, "manifest") {
+                    let meta_name = format!("{safe_name}.manifest.json");
+                    std::fs::write(
+                        submitted_dir.join(&meta_name),
+                        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+                    )
+                    .context("write review manifest summary")?;
+                    written_files.push(format!("submitted/{meta_name}"));
+                    if let (Some(store), Ok(mref)) = (
+                        artifact_store.as_ref(),
+                        serde_json::from_value::<ManifestRef>(value.clone()),
+                    ) {
+                        let mat_dir = submitted_dir.join(&safe_name);
+                        if store
+                            .materialize_manifest(&mref.manifest_id, &mat_dir)
+                            .is_ok()
+                        {
+                            written_files.push(format!(
+                                "submitted/{safe_name}/ ({} files, {} bytes)",
+                                mref.file_count, mref.total_bytes
+                            ));
+                            if let Ok(full_mf) = store.load_manifest(&mref.manifest_id) {
+                                for entry in full_mf.entries.iter().filter(|e| {
+                                    e.media_type == "image/png" && e.size_bytes <= 8 * 1024 * 1024
+                                }) {
+                                    if images.len() >= 2 {
+                                        break;
+                                    }
+                                    let p = mat_dir.join(&entry.path);
+                                    if let Ok(img) = dsh::read_png_as_runtime_image(&p) {
+                                        images.push(img);
+                                        preview_files
+                                            .push(format!("submitted/{safe_name}/{}", entry.path));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if matches_kind(value, "artifact") {
+                    let meta_name = format!("{safe_name}.artifact.json");
+                    std::fs::write(
+                        submitted_dir.join(&meta_name),
+                        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+                    )
+                    .context("write review artifact summary")?;
+                    written_files.push(format!("submitted/{meta_name}"));
+                    if let (Some(store), Ok(aref)) = (
+                        artifact_store.as_ref(),
+                        serde_json::from_value::<ArtifactRef>(value.clone()),
+                    ) {
+                        let dst = submitted_dir.join(&safe_name);
+                        if store.materialize_artifact_to_path(&aref, &dst).is_ok() {
+                            written_files
+                                .push(format!("submitted/{safe_name} ({} bytes)", aref.size_bytes));
+                            if aref.media_type.as_deref() == Some("image/png")
+                                && images.len() < 2
+                                && aref.size_bytes <= 8 * 1024 * 1024
+                            {
+                                if let Ok(img) = dsh::read_png_as_runtime_image(&dst) {
+                                    images.push(img);
+                                    preview_files.push(format!("submitted/{safe_name}"));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let text = match value.as_str() {
                     Some(s) => s.to_owned(),
                     None => value.to_string(),
@@ -557,6 +632,21 @@ impl Settings {
         } else {
             Vec::new()
         };
+        let input_mounts = if tier == CapabilityTier::WorkspaceExec {
+            collect_input_mounts(job)
+        } else {
+            Vec::new()
+        };
+        // On returned-task rework, seed the fresh workspace from the previously
+        // submitted directory manifest reference (never inlining full files into prompts).
+        if tier == CapabilityTier::WorkspaceExec
+            && session.external_session_id.is_none()
+            && session.latest_manifest_id.is_none()
+        {
+            if let Some(manifest_id) = rework_manifest_id(job) {
+                session.latest_manifest_id = Some(manifest_id);
+            }
+        }
         let (_review_guard, images, review_dir) = if tier == CapabilityTier::ReadOnlyInspect {
             let (guard, imgs, note) = Self::prepare_review_snapshot(job).await?;
             let dir = guard.0.clone();
@@ -631,6 +721,7 @@ impl Settings {
                     followup_prompt: followup,
                     workspace_dir: review_dir.as_deref(),
                     shared_files: &shared,
+                    input_mounts: &input_mounts,
                     images: &images,
                     json_schema: None,
                     expect_json_object,
@@ -641,6 +732,14 @@ impl Settings {
             .await?;
         db.check_execution(job).await?;
 
+        let artifact_store = resolve_artifact_store(Some(&session));
+        let ws_path = session.workspace_dir.as_deref().map(PathBuf::from);
+        let delivery_ctx = DeliveryContext {
+            files: &session.files,
+            workspace_dir: ws_path.as_deref(),
+            artifact_store: artifact_store.as_ref(),
+            latest_manifest: session.latest_manifest.as_ref(),
+        };
         let mut step = if !output.completed || output.text.trim().is_empty() {
             Step {
                 outcome: Outcome::Failed,
@@ -659,7 +758,7 @@ impl Settings {
                 input_tokens: output.input_tokens,
                 output_tokens: output.output_tokens,
             };
-            finish_delivery(job, &mut s, &session.files);
+            finish_delivery(job, &mut s, &delivery_ctx);
             s
         } else {
             let normalized = dsh::unwrap_json_response(&output.text).unwrap_or(output.text);
@@ -669,7 +768,7 @@ impl Settings {
             && job.purpose == "execute"
             && step.outcome == Outcome::Done
         {
-            finish_delivery(job, &mut step, &session.files);
+            finish_delivery(job, &mut step, &delivery_ctx);
         }
         Ok((step, Some(serde_json::to_vec(&session)?)))
     }
@@ -746,7 +845,118 @@ fn output_kinds(job: &Job) -> std::collections::BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files) {
+struct DeliveryContext<'a> {
+    files: &'a ai_company_harness::Files,
+    workspace_dir: Option<&'a std::path::Path>,
+    artifact_store: Option<&'a ArtifactStore>,
+    latest_manifest: Option<&'a ManifestRef>,
+}
+
+impl<'a> DeliveryContext<'a> {
+    fn inline(files: &'a ai_company_harness::Files) -> Self {
+        Self {
+            files,
+            workspace_dir: None,
+            artifact_store: None,
+            latest_manifest: None,
+        }
+    }
+}
+
+fn resolve_artifact_store(session: Option<&RuntimeSession>) -> Option<ArtifactStore> {
+    if let Some(root) = session.and_then(|s| s.artifact_store_root.as_deref()) {
+        if let Ok(store) = ArtifactStore::new(PathBuf::from(root)) {
+            return Some(store);
+        }
+    }
+    if let Ok(explicit) = env::var("AI_COMPANY_ARTIFACTS_ROOT") {
+        if !explicit.trim().is_empty() {
+            if let Ok(store) = ArtifactStore::new(PathBuf::from(explicit.trim())) {
+                return Some(store);
+            }
+        }
+    }
+    if let Ok(ws_root) = env::var("RUNTIME_DSH_WORKSPACE_ROOT") {
+        if !ws_root.trim().is_empty() {
+            if let Ok(store) =
+                ArtifactStore::for_workspace_root(std::path::Path::new(ws_root.trim()))
+            {
+                return Some(store);
+            }
+        }
+    }
+    None
+}
+
+fn collect_input_mounts(job: &Job) -> Vec<InputMount> {
+    let Ok(data) = serde_json::from_str::<Value>(&job.prompt) else {
+        return Vec::new();
+    };
+    let Some(map) = data.get("resolved_inputs").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut mounts = Vec::new();
+    for (input_name, value) in map {
+        if matches_kind(value, "artifact") {
+            if let Ok(artifact) = serde_json::from_value::<ArtifactRef>(value.clone()) {
+                mounts.push(InputMount::Artifact {
+                    input_name: input_name.clone(),
+                    artifact,
+                });
+            }
+        } else if matches_kind(value, "manifest") {
+            if let Ok(manifest) = serde_json::from_value::<ManifestRef>(value.clone()) {
+                mounts.push(InputMount::Manifest {
+                    input_name: input_name.clone(),
+                    manifest,
+                });
+            }
+        }
+    }
+    mounts
+}
+
+fn rework_manifest_id(job: &Job) -> Option<String> {
+    let data: Value = serde_json::from_str(&job.prompt).ok()?;
+    let refs = data.get("rework_ref")?.get("output_refs")?.as_object()?;
+    for value in refs.values() {
+        if matches_kind(value, "manifest") {
+            if let Some(id) = value.get("manifest_id").and_then(Value::as_str) {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn verify_reference_with_store(value: &Value, store: Option<&ArtifactStore>) -> bool {
+    let Some(store) = store else {
+        return true;
+    };
+    if matches_kind(value, "artifact") {
+        serde_json::from_value::<ArtifactRef>(value.clone())
+            .ok()
+            .is_some_and(|art| store.verify_artifact_ref(&art).is_ok())
+    } else if matches_kind(value, "manifest") {
+        serde_json::from_value::<ManifestRef>(value.clone())
+            .ok()
+            .is_some_and(|mf| {
+                store
+                    .verify_manifest(&mf.manifest_id)
+                    .ok()
+                    .is_some_and(|rep| {
+                        rep.ok
+                            && rep.root_sha256 == mf.root_sha256
+                            && rep.verified_files == mf.file_count
+                            && rep.verified_bytes == mf.total_bytes
+                    })
+            })
+    } else {
+        true
+    }
+}
+
+fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
     let Some(keys) = delivery_keys(job) else {
         return;
     };
@@ -768,33 +978,144 @@ fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files
     for key in keys {
         let supplied = &answer["outputs"][&key];
         let expected_kind = kinds.get(&key).map(String::as_str);
-        // An explicit file reference may use a field alias (e.g. result_svg).
-        // Never collect other workspace files or follow host filesystem paths.
-        let svg_ref = supplied.as_str().map(str::trim).filter(|path| {
-            path.to_ascii_lowercase().ends_with(".svg")
-                && !path.contains(['\n', '\r', '<'])
-                && (key == *path || key == path.replace('.', "_"))
-        });
-        let value = files
-            .get(&key)
-            .or_else(|| svg_ref.and_then(|path| files.get(path)))
-            .map(|text| json!(text))
-            .unwrap_or_else(|| supplied.clone());
-        let svg = key.to_ascii_lowercase().ends_with(".svg") || svg_ref.is_some();
-        let valid = if svg {
-            value.as_str().is_some_and(ai_company_harness::is_svg)
-        } else if expected_kind == Some("integer") {
-            value.is_i64()
-        } else if expected_kind == Some("text") {
-            value
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
-        } else {
-            value.is_i64()
-                || value
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+
+        let (value, valid, reason_hint) = match expected_kind {
+            Some("manifest") => {
+                let candidate = if matches_kind(supplied, "manifest") {
+                    Some(supplied.clone())
+                } else if let Some(mf) = ctx.latest_manifest {
+                    serde_json::to_value(mf).ok()
+                } else if let (Some(ws), Some(store)) = (ctx.workspace_dir, ctx.artifact_store) {
+                    store
+                        .capture_directory(ws, &CaptureOptions::default())
+                        .ok()
+                        .and_then(|m| serde_json::to_value(m.to_ref()).ok())
+                } else {
+                    None
+                };
+                match candidate {
+                    Some(v)
+                        if matches_kind(&v, "manifest")
+                            && verify_reference_with_store(&v, ctx.artifact_store) =>
+                    {
+                        (v, true, "")
+                    }
+                    _ => (
+                        Value::Null,
+                        false,
+                        "该交付项契约类型为 manifest（目录快照引用），请确认工作区产物完整且校验通过。",
+                    ),
+                }
+            }
+            Some("git_ref") => {
+                if matches_kind(supplied, "git_ref") {
+                    (supplied.clone(), true, "")
+                } else {
+                    (
+                        Value::Null,
+                        false,
+                        r#"该交付项契约类型为 git_ref，请在 outputs 中提交 {"ref_type":"git_ref","commit":"<提交哈希>","branch":"<分支名>"}。"#,
+                    )
+                }
+            }
+            Some("artifact") => {
+                let candidate = if matches_kind(supplied, "artifact") {
+                    Some(supplied.clone())
+                } else if let (Some(ws), Some(store)) = (ctx.workspace_dir, ctx.artifact_store) {
+                    let rel = supplied
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(key.as_str());
+                    store
+                        .capture_file(ws, rel)
+                        .or_else(|_| store.capture_file(ws, &key))
+                        .ok()
+                        .and_then(|a| serde_json::to_value(a).ok())
+                } else {
+                    None
+                };
+                match candidate {
+                    Some(v)
+                        if matches_kind(&v, "artifact")
+                            && verify_reference_with_store(&v, ctx.artifact_store) =>
+                    {
+                        (v, true, "")
+                    }
+                    _ => (
+                        Value::Null,
+                        false,
+                        "该交付项契约类型为 artifact（制品引用），请在工作区生成对应文件或提交经校验的制品引用对象。",
+                    ),
+                }
+            }
+            _ => {
+                // First, if untyped and model already provided a valid reference object, verify and accept it.
+                if expected_kind.is_none()
+                    && (matches_kind(supplied, "artifact")
+                        || matches_kind(supplied, "manifest")
+                        || matches_kind(supplied, "git_ref"))
+                {
+                    let ok = verify_reference_with_store(supplied, ctx.artifact_store);
+                    (
+                        supplied.clone(),
+                        ok,
+                        "所引用的制品或目录清单在本地制品库中不存在或校验不通过。",
+                    )
+                } else {
+                    // An explicit file reference may use a field alias (e.g. result_svg).
+                    // Never collect other workspace files or follow host filesystem paths.
+                    let svg_ref = supplied.as_str().map(str::trim).filter(|path| {
+                        path.to_ascii_lowercase().ends_with(".svg")
+                            && !path.contains(['\n', '\r', '<'])
+                            && (key == *path || key == path.replace('.', "_"))
+                    });
+                    let disk_artifact = if expected_kind != Some("integer")
+                        && expected_kind != Some("text")
+                        && !ctx.files.contains_key(&key)
+                    {
+                        if let (Some(ws), Some(store)) = (ctx.workspace_dir, ctx.artifact_store) {
+                            store
+                                .capture_file(ws, &key)
+                                .ok()
+                                .and_then(|a| serde_json::to_value(a).ok())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let value = ctx
+                        .files
+                        .get(&key)
+                        .or_else(|| svg_ref.and_then(|path| ctx.files.get(path)))
+                        .map(|text| json!(text))
+                        .or(disk_artifact)
+                        .unwrap_or_else(|| supplied.clone());
+                    let svg = key.to_ascii_lowercase().ends_with(".svg") || svg_ref.is_some();
+                    let ok = if svg {
+                        value.as_str().is_some_and(ai_company_harness::is_svg)
+                    } else if expected_kind == Some("integer") {
+                        value.is_i64()
+                    } else if expected_kind == Some("text") {
+                        value
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+                    } else {
+                        is_valid_output_value(&value)
+                    };
+                    let hint = if svg {
+                        "缺少有效 SVG 源码，请检查工作区文件或在 outputs 中提交完整 SVG，不能只交文件名。"
+                    } else if expected_kind == Some("integer") {
+                        "该交付项的契约类型为 JSON 整数（例如 21，不能加引号写成字符串），请修正类型后重新提交完整 JSON。"
+                    } else {
+                        "请重新提交完整 JSON，所有非文件交付项都要在 outputs 中用原名逐项给出，不能只写在 progress 中。"
+                    };
+                    (value, ok, hint)
+                }
+            }
         };
+
         if !valid {
             const CORRECTION: &str = "缺少有效交付项：";
             step.outcome = if job.progress.starts_with(CORRECTION) {
@@ -802,13 +1123,7 @@ fn finish_delivery(job: &Job, step: &mut Step, files: &ai_company_harness::Files
             } else {
                 Outcome::Continue
             };
-            step.progress = if svg {
-                format!("{CORRECTION}{key}。缺少有效 SVG 源码，请检查工作区文件或在 outputs 中提交完整 SVG，不能只交文件名。")
-            } else if expected_kind == Some("integer") {
-                format!("{CORRECTION}{key}。该交付项的契约类型为 JSON 整数（例如 21，不能加引号写成字符串），请修正类型后重新提交完整 JSON。")
-            } else {
-                format!("{CORRECTION}{key}。请重新提交完整 JSON，所有非文件交付项都要在 outputs 中用原名逐项给出，不能只写在 progress 中。")
-            };
+            step.progress = format!("{CORRECTION}{key}。{reason_hint}");
             return;
         }
         outputs[key] = value;
@@ -938,7 +1253,15 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
             ("integrate", Some("done")) => {
                 step.outcome = Outcome::Done;
                 step.progress = result.to_string();
-                finish_delivery(job, &mut step, &Default::default());
+                let store = resolve_artifact_store(None);
+                let empty = ai_company_harness::Files::new();
+                let ctx = DeliveryContext {
+                    files: &empty,
+                    workspace_dir: None,
+                    artifact_store: store.as_ref(),
+                    latest_manifest: None,
+                };
+                finish_delivery(job, &mut step, &ctx);
                 return step;
             }
             _ => {}
@@ -1103,7 +1426,7 @@ mod context_tests {
                 input_tokens: 0,
                 output_tokens: 0,
             };
-            finish_delivery(&job, &mut step, files);
+            finish_delivery(&job, &mut step, &DeliveryContext::inline(files));
             step
         };
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>{{answer_value}}</text></svg>"#;
@@ -1144,7 +1467,11 @@ mod context_tests {
                 input_tokens: 0,
                 output_tokens: 0,
             };
-            finish_delivery(job, &mut step, &Default::default());
+            finish_delivery(
+                job,
+                &mut step,
+                &DeliveryContext::inline(&Default::default()),
+            );
             step
         };
         let first = submit(&job, json!({"number":21}));
@@ -1186,7 +1513,11 @@ mod context_tests {
                 input_tokens: 0,
                 output_tokens: 0,
             };
-            finish_delivery(job, &mut step, &Default::default());
+            finish_delivery(
+                job,
+                &mut step,
+                &DeliveryContext::inline(&Default::default()),
+            );
             step
         };
         let wrong_type = submit(&job, json!({"结果数值":"21","答案说明":"证明"}));
@@ -1199,6 +1530,135 @@ mod context_tests {
             .contains("结果数值"));
         let fixed = submit(&job, json!({"结果数值":21,"答案说明":"证明"}));
         assert_eq!(fixed.outcome, Outcome::Done);
+    }
+
+    #[test]
+    fn finish_delivery_resolves_binary_artifact_manifest_and_git_ref_contracts() {
+        let root = env::temp_dir().join(format!(
+            "ai-company-finish-ref-{}",
+            EmploymentId::generate().into_uuid().simple()
+        ));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("assets")).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinary-payload";
+        std::fs::write(ws.join("assets/hero.png"), png_bytes).unwrap();
+        std::fs::write(ws.join("project.godot"), "config_version=5\n").unwrap();
+
+        let store = ArtifactStore::new(root.join("artifacts")).unwrap();
+        let mf = store
+            .capture_directory(&ws, &CaptureOptions::default())
+            .unwrap();
+        let mf_ref = mf.to_ref();
+        let empty = ai_company_harness::Files::new();
+        let ctx = DeliveryContext {
+            files: &empty,
+            workspace_dir: Some(&ws),
+            artifact_store: Some(&store),
+            latest_manifest: Some(&mf_ref),
+        };
+
+        let employee = EmploymentId::generate();
+        let job = Job {
+            id: employee.into_uuid(),
+            employment: employee,
+            name: String::new(),
+            position: String::new(),
+            purpose: "execute".into(),
+            prompt: json!({
+                "work_prompt": "交付资产与工程快照",
+                "delivery_keys": ["assets/hero.png", "project_snapshot", "branch_ref"],
+                "output_kinds": {
+                    "assets/hero.png": "artifact",
+                    "project_snapshot": "manifest",
+                    "branch_ref": "git_ref"
+                }
+            })
+            .to_string(),
+            progress: String::new(),
+            steps: 0,
+        };
+
+        // Invalid git_ref triggers one self-correction.
+        let mut bad_step = Step {
+            outcome: Outcome::Done,
+            progress: json!({
+                "progress": "已完成",
+                "outputs": {
+                    "assets/hero.png": "assets/hero.png",
+                    "project_snapshot": "workspace",
+                    "branch_ref": "not-a-git-ref"
+                }
+            })
+            .to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        finish_delivery(&job, &mut bad_step, &ctx);
+        assert_eq!(bad_step.outcome, Outcome::Continue);
+        assert!(bad_step.progress.contains("git_ref"));
+
+        // Valid git_ref + auto-captured binary artifact + auto-bound directory manifest pass.
+        let mut ok_step = Step {
+            outcome: Outcome::Done,
+            progress: json!({
+                "progress": "已完成全部资产与工程交付",
+                "outputs": {
+                    "assets/hero.png": "assets/hero.png",
+                    "project_snapshot": "workspace",
+                    "branch_ref": {
+                        "ref_type": "git_ref",
+                        "commit": "0123456789abcdef0123456789abcdef01234567",
+                        "branch": "feat/hero-art"
+                    }
+                }
+            })
+            .to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        finish_delivery(&job, &mut ok_step, &ctx);
+        assert_eq!(ok_step.outcome, Outcome::Done);
+        let parsed: Value = serde_json::from_str(&ok_step.progress).unwrap();
+        assert_eq!(parsed["outputs"]["assets/hero.png"]["ref_type"], "artifact");
+        assert_eq!(
+            parsed["outputs"]["assets/hero.png"]["size_bytes"],
+            png_bytes.len() as u64
+        );
+        assert_eq!(
+            parsed["outputs"]["project_snapshot"]["manifest_id"],
+            mf.manifest_id
+        );
+        assert_eq!(parsed["outputs"]["branch_ref"]["branch"], "feat/hero-art");
+
+        // Tampered manifest digest fails closed!
+        let mut forged = Step {
+            outcome: Outcome::Done,
+            progress: json!({
+                "progress": "伪造提交",
+                "outputs": {
+                    "assets/hero.png": "assets/hero.png",
+                    "project_snapshot": {
+                        "ref_type": "manifest",
+                        "manifest_id": mf.manifest_id,
+                        "root_sha256": "0".repeat(64),
+                        "file_count": mf.file_count,
+                        "total_bytes": mf.total_bytes
+                    },
+                    "branch_ref": {
+                        "ref_type": "git_ref",
+                        "commit": "0123456789abcdef0123456789abcdef01234567"
+                    }
+                }
+            })
+            .to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        finish_delivery(&job, &mut forged, &ctx);
+        assert_eq!(forged.outcome, Outcome::Continue);
+        assert!(forged.progress.contains("manifest"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

@@ -6,11 +6,15 @@ use ai_company_domain::{
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use uuid::Uuid;
 pub type Outputs = std::collections::BTreeMap<String, Value>;
 
 pub const VALID_BINDING_KINDS: &[&str] = &["integer", "text", "artifact", "git_ref", "manifest"];
+pub const REWORK_INLINE_SINGLE_MAX_CHARS: usize = 512;
+pub const REWORK_INLINE_TOTAL_MAX_CHARS: usize = 2048;
+pub const REWORK_PREVIEW_CHARS: usize = 120;
+pub const REWORK_MAX_SAMPLE_PATHS: usize = 16;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +69,80 @@ pub fn is_valid_output_value(value: &Value) -> bool {
         || matches_kind(value, "artifact")
         || matches_kind(value, "git_ref")
         || matches_kind(value, "manifest")
+}
+
+/// Build a strictly bounded rework context from a returned submission so large
+/// engineering projects never overflow the rework prompt.
+///
+/// - `manifest`, `artifact`, and `git_ref` outputs are passed as compact
+///   references (with `sample_paths` capped to `REWORK_MAX_SAMPLE_PATHS`).
+/// - Small inline strings (`<= 512` chars, cumulative `<= 2048` chars) and
+///   integers remain inline for backward compatibility with lightweight tasks.
+/// - Large text outputs are replaced by a `submission_output` reference carrying
+///   `submission_version`, `submission_sha256`, `size_bytes`, and a short preview.
+pub fn summarize_rework_submission(
+    reason: &str,
+    submission_version: i32,
+    submission_sha256: &str,
+    outputs: &Value,
+) -> Value {
+    let mut output_refs = serde_json::Map::new();
+    let mut inline_chars = 0usize;
+    if let Some(map) = outputs.as_object() {
+        for (key, value) in map {
+            let compact = if matches_kind(value, "manifest") {
+                let mut obj = value.as_object().cloned().unwrap_or_default();
+                if let Some(paths) = obj.get_mut("sample_paths").and_then(Value::as_array_mut) {
+                    paths.truncate(REWORK_MAX_SAMPLE_PATHS);
+                }
+                Value::Object(obj)
+            } else if matches_kind(value, "artifact")
+                || matches_kind(value, "git_ref")
+                || value.is_i64()
+            {
+                value.clone()
+            } else if let Some(text) = value.as_str() {
+                let char_len = text.chars().count();
+                if char_len <= REWORK_INLINE_SINGLE_MAX_CHARS
+                    && inline_chars + char_len <= REWORK_INLINE_TOTAL_MAX_CHARS
+                {
+                    inline_chars += char_len;
+                    Value::String(text.to_owned())
+                } else {
+                    let preview_raw: String = text.chars().take(REWORK_PREVIEW_CHARS).collect();
+                    let omitted_bytes = text.len().saturating_sub(preview_raw.len());
+                    let preview = if omitted_bytes > 0 {
+                        format!("{preview_raw}...")
+                    } else {
+                        preview_raw
+                    };
+                    json!({
+                        "ref_type": "submission_output",
+                        "key": key,
+                        "submission_version": submission_version,
+                        "submission_sha256": submission_sha256,
+                        "size_bytes": text.len(),
+                        "omitted_bytes": omitted_bytes,
+                        "preview": preview,
+                    })
+                }
+            } else {
+                json!({
+                    "ref_type": "submission_output",
+                    "key": key,
+                    "submission_version": submission_version,
+                    "submission_sha256": submission_sha256,
+                })
+            };
+            output_refs.insert(key.clone(), compact);
+        }
+    }
+    json!({
+        "reason": reason,
+        "submission_version": submission_version,
+        "submission_sha256": submission_sha256,
+        "output_refs": output_refs,
+    })
 }
 
 pub fn valid_sha256_hex(s: &str) -> bool {
@@ -291,5 +369,85 @@ mod tests {
             "branch": "bad branch"
         });
         assert!(!matches_kind(&bad_gref, "git_ref"));
+    }
+
+    #[test]
+    fn rework_summary_uses_references_and_bounds_large_projects() {
+        let sha = "b".repeat(64);
+        let sample_paths: Vec<Value> = (0..40)
+            .map(|i| json!(format!("scripts/file_{i:02}.gd")))
+            .collect();
+        let mut outputs = serde_json::Map::new();
+        outputs.insert("short_note".into(), json!("初稿"));
+        outputs.insert("answer".into(), json!(42));
+        outputs.insert(
+            "project_snapshot".into(),
+            json!({
+                "ref_type": "manifest",
+                "manifest_id": "mf_1234567890abcdef12345678",
+                "root_sha256": sha,
+                "file_count": 180,
+                "total_bytes": 24_000_000,
+                "binary_file_count": 15,
+                "sample_paths": sample_paths
+            }),
+        );
+        outputs.insert(
+            "feature_branch".into(),
+            json!({
+                "ref_type": "git_ref",
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "branch": "feat/combat"
+            }),
+        );
+        // Simulate 10 huge text outputs totaling 1 MiB.
+        for i in 0..10 {
+            outputs.insert(
+                format!("big_file_{i}.svg"),
+                json!("<svg>".to_owned() + &"x".repeat(100_000)),
+            );
+        }
+
+        let summary = summarize_rework_submission(
+            "修复碰撞体积并替换损坏贴图",
+            5,
+            &sha,
+            &Value::Object(outputs),
+        );
+        let serialized = summary.to_string();
+        assert!(
+            serialized.len() < 8192,
+            "rework summary must stay compact, got {} bytes",
+            serialized.len()
+        );
+        assert_eq!(summary["reason"], "修复碰撞体积并替换损坏贴图");
+        assert_eq!(summary["submission_version"], 5);
+        assert_eq!(summary["output_refs"]["short_note"], "初稿");
+        assert_eq!(summary["output_refs"]["answer"], 42);
+        assert_eq!(
+            summary["output_refs"]["project_snapshot"]["manifest_id"],
+            "mf_1234567890abcdef12345678"
+        );
+        assert_eq!(
+            summary["output_refs"]["project_snapshot"]["sample_paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            REWORK_MAX_SAMPLE_PATHS
+        );
+        assert_eq!(
+            summary["output_refs"]["feature_branch"]["branch"],
+            "feat/combat"
+        );
+        assert_eq!(
+            summary["output_refs"]["big_file_0.svg"]["ref_type"],
+            "submission_output"
+        );
+        assert!(
+            summary["output_refs"]["big_file_0.svg"]["omitted_bytes"]
+                .as_u64()
+                .unwrap()
+                > 99_000
+        );
     }
 }

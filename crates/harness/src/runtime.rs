@@ -3,7 +3,10 @@
 //! Designed so DSH Desktop, Antigravity (`agy`), Codex (`codex`), and offline
 //! mock backends share the exact same scheduling and capability-isolation
 //! interface without leaking vendor details into `apps/server`.
-use crate::{artifact_store::ManifestRef, Files};
+use crate::{
+    artifact_store::{ArtifactRef, ManifestRef},
+    Files,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,18 @@ pub enum CapabilityTier {
 pub struct SharedFile {
     pub name: String,
     pub content: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum InputMount {
+    Artifact {
+        input_name: String,
+        artifact: ArtifactRef,
+    },
+    Manifest {
+        input_name: String,
+        manifest: ManifestRef,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +126,7 @@ pub struct RuntimeRequest<'a> {
     pub followup_prompt: Option<&'a str>,
     pub workspace_dir: Option<&'a Path>,
     pub shared_files: &'a [SharedFile],
+    pub input_mounts: &'a [InputMount],
     pub images: &'a [RuntimeImage],
     pub json_schema: Option<&'a Value>,
     pub expect_json_object: bool,

@@ -295,23 +295,34 @@ impl RuntimeStore for Database {
                                 text.push_str(&format!("\n\n负责人对阻塞的答复：{answer}"));
                             } else {data["resolution"]=answer.into();}
                         }
-                        let previous: Option<serde_json::Value> = sqlx::query_scalar(
-                            "SELECT jsonb_build_object('reason',e.note,'outputs',s.outputs)
-                             FROM task_events e JOIN latest_submission s ON s.task_id=e.task_id
-                             WHERE e.task_id=$1 AND e.version=$2 AND e.action='return'",
-                        )
-                        .bind(id)
-                        .bind(version)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(db_error)?;
-                        if let Some(previous) = previous {
+                        let previous: Option<(String, i32, String, serde_json::Value)> =
+                            sqlx::query_as(
+                                "SELECT e.note,s.version,s.sha256,s.outputs
+                                 FROM task_events e JOIN latest_submission s ON s.task_id=e.task_id
+                                 WHERE e.task_id=$1 AND e.version=$2 AND e.action='return'",
+                            )
+                            .bind(id)
+                            .bind(version)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(db_error)?;
+                        if let Some((reason, sub_version, sha256, outputs)) = previous {
+                            let summary =
+                                ai_company_application::delivery::summarize_rework_submission(
+                                    &reason,
+                                    sub_version,
+                                    &sha256,
+                                    &outputs,
+                                );
                             if let Some(serde_json::Value::String(text)) =
                                 data.get_mut("work_prompt")
                             {
-                                text.push_str(&format!("\n\n退回意见与本人上次交付：{previous}"));
+                                text.push_str(&format!(
+                                    "\n\n退回意见与本人上次交付引用：{summary}"
+                                ));
+                                data["rework_ref"] = summary;
                             } else {
-                                data["revision"] = previous;
+                                data["revision"] = summary;
                             }
                         }
                     }
@@ -358,6 +369,7 @@ impl RuntimeStore for Database {
                     if values != serde_json::json!({}) {
                         if let Some(serde_json::Value::String(text)) = data.get_mut("work_prompt") {
                             text.push_str(&format!("\n\n已验收输入：{values}"));
+                            data["resolved_inputs"] = values;
                         } else {
                             data["inputs"] = values;
                         }
