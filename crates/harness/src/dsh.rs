@@ -1979,11 +1979,25 @@ pub fn render_svg_to_png_file(svg_source: &str, out_png: &Path) -> Result<()> {
 }
 
 pub fn read_png_as_runtime_image(path: &Path) -> Result<crate::runtime::RuntimeImage> {
+    read_image_as_runtime_image(path)
+}
+
+pub fn read_image_as_runtime_image(path: &Path) -> Result<crate::runtime::RuntimeImage> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let bytes = fs::read(path)?;
     ensure!(bytes.len() <= 8 * 1024 * 1024, "preview image too large");
+    let mime_type = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
     Ok(crate::runtime::RuntimeImage {
-        mime_type: "image/png".into(),
+        mime_type: mime_type.into(),
         base64_data: STANDARD.encode(bytes),
     })
 }

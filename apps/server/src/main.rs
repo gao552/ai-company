@@ -642,8 +642,98 @@ async fn main() -> Result<()> {
                     }))?
                 );
             }
+            Some("integrate") => {
+                let id = ai_company_harness::project_store::require_project_id(
+                    args.get(2).map(String::as_str),
+                )?;
+                let mut slot_id = format!(
+                    "int_{}",
+                    &ai_company_domain::EmploymentId::generate()
+                        .into_uuid()
+                        .simple()
+                        .to_string()[..8]
+                );
+                let mut branches: Vec<String> = Vec::new();
+                let mut target: Option<String> = None;
+                let mut publish_as: Option<String> = None;
+                let mut run_godot_verify = true;
+                let mut i = 3;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--branch" => {
+                            branches.push(
+                                args.get(i + 1)
+                                    .context("--branch requires a branch name or commit")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--slot" => {
+                            slot_id = args
+                                .get(i + 1)
+                                .context("--slot requires a value")?
+                                .clone();
+                            i += 2;
+                        }
+                        "--target" => {
+                            target = Some(
+                                args.get(i + 1)
+                                    .context("--target requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--publish-as" => {
+                            publish_as = Some(
+                                args.get(i + 1)
+                                    .context("--publish-as requires a value")?
+                                    .clone(),
+                            );
+                            i += 2;
+                        }
+                        "--no-verify-godot" => {
+                            run_godot_verify = false;
+                            i += 1;
+                        }
+                        other => anyhow::bail!("unknown repo integrate option: {other}"),
+                    }
+                }
+                anyhow::ensure!(
+                    !branches.is_empty(),
+                    "usage: repo integrate <project_id> --branch <b1> [--branch <b2>...] [--slot <id>] [--target main] [--publish-as <name>] [--no-verify-godot]"
+                );
+                let (layout, _) = pstore.load_metadata(&id)?;
+                let repo = ai_company_harness::git_repo::ProjectGitRepo::from_layout(&layout)?;
+                let art_store =
+                    ai_company_harness::artifact_store::ArtifactStore::new(layout.artifacts_dir)?;
+                let mut inputs = Vec::new();
+                for br in branches {
+                    let sha = repo.resolve_rev(&br)?;
+                    inputs.push(ai_company_harness::integration::IntegrationBranchInput {
+                        label: br.clone(),
+                        commit: sha,
+                        branch: Some(br),
+                    });
+                }
+                let mut cfg = ai_company_harness::integration::IntegrationWorkspaceConfig::new(
+                    slot_id,
+                    "integrator",
+                    inputs,
+                );
+                cfg.run_godot_verify = run_godot_verify;
+                cfg.publish_to_target = target;
+                cfg.publish_as = publish_as;
+                let report = ai_company_harness::integration::run_controlled_integration(
+                    &repo,
+                    Some(&art_store),
+                    &cfg,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                anyhow::ensure!(report.passed, "{}", report.summary);
+            }
             _ => anyhow::bail!(
-                "usage: repo <init-godot | status | worktree-create | commit | merge-check | merge | rollback | publish | reconstruct> ..."
+                "usage: repo <init-godot | status | worktree-create | commit | merge-check | merge | rollback | publish | reconstruct | integrate> ..."
             ),
         }
         return Ok(());

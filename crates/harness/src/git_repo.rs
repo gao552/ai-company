@@ -1885,6 +1885,173 @@ impl ProjectGitRepo {
         run_git(&self.repo_dir, &["show", "--stat", "--oneline", &sha])
     }
 
+    /// Return a bounded text-only unified diff patch for `commit_or_rev`
+    /// (binary files are summarized without dumping raw binary bytes).
+    pub fn commit_diff_patch(&self, commit_or_rev: &str, max_bytes: usize) -> Result<String> {
+        let sha = self.resolve_rev(commit_or_rev)?;
+        let raw = run_git(
+            &self.repo_dir,
+            &[
+                "show",
+                "--no-color",
+                "--stat",
+                "--patch",
+                "--diff-filter=ACDMRT",
+                &sha,
+            ],
+        )?;
+        Ok(truncate_utf8(&raw, max_bytes))
+    }
+
+    /// Return `git diff --stat` between two revisions (e.g. baseline..integrated).
+    pub fn diff_stat_between(&self, base_rev: &str, head_rev: &str) -> Result<String> {
+        let base = self.resolve_rev(base_rev)?;
+        let head = self.resolve_rev(head_rev)?;
+        run_git(
+            &self.repo_dir,
+            &["diff", "--no-color", "--stat", &format!("{base}..{head}")],
+        )
+    }
+
+    /// Merge `source_ref` (branch name or commit SHA) directly into an existing
+    /// controlled worktree (`slot_id`, e.g. an integration worktree checked out
+    /// on `integrate/<slot>`). Records a backup ref before merging and supports
+    /// conflict detection/reporting without corrupting `main`.
+    pub fn merge_into_worktree(
+        &self,
+        slot_id: &str,
+        source_ref: &str,
+        strategy: ConflictStrategy,
+        message: Option<&str>,
+    ) -> Result<MergeReport> {
+        let slot = validate_identifier(slot_id, "工作副本标识")?;
+        let mut reg = self.load_worktree_registry()?;
+        let record = reg
+            .records
+            .get(&slot)
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到集成工作副本记录：{slot}"))?;
+        ensure!(
+            record.worktree_dir.is_dir(),
+            "集成工作副本目录不存在：{}",
+            record.worktree_dir.display()
+        );
+
+        let wt = &record.worktree_dir;
+        let previous_commit = run_git(wt, &["rev-parse", "HEAD"])?.trim().to_owned();
+        let source_commit = self.resolve_rev(source_ref)?;
+        let changed_files = self.branch_changed_files(&previous_commit, &source_commit)?;
+        let backup_ref = self.create_backup_ref(&record.branch, &previous_commit)?;
+
+        let is_ancestor = run_git_raw(
+            &self.repo_dir,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &source_commit,
+                &previous_commit,
+            ],
+        )?
+        .status
+        .success();
+        if is_ancestor {
+            return Ok(MergeReport {
+                status: MergeStatus::AlreadyUpToDate,
+                source_branch: source_ref.to_owned(),
+                target_branch: record.branch,
+                previous_commit: previous_commit.clone(),
+                backup_ref,
+                merged_commit: Some(previous_commit),
+                conflicting_files: Vec::new(),
+                changed_files: Vec::new(),
+                integration_worktree: Some(wt.clone()),
+            });
+        }
+
+        let _ = run_git_raw(wt, &["merge", "--abort"]);
+        let msg = message
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("merge: integrate `{source_ref}` into `{}`", record.branch));
+        let mut args = vec!["merge", "--no-ff", "-m", &msg];
+        match strategy {
+            ConflictStrategy::Ours => {
+                args.push("-X");
+                args.push("ours");
+            }
+            ConflictStrategy::Theirs => {
+                args.push("-X");
+                args.push("theirs");
+            }
+            ConflictStrategy::AbortAndReport | ConflictStrategy::KeepForResolution => {}
+        }
+        args.push(&source_commit);
+
+        let merge_out = run_git_raw_with_author(wt, &args, "AI Company Integrator", None)?;
+        if merge_out.status.success() {
+            let merged_commit = run_git(wt, &["rev-parse", "HEAD"])?.trim().to_owned();
+            if let Some(entry) = reg.records.get_mut(&slot) {
+                entry.latest_commit = Some(merged_commit.clone());
+            }
+            self.save_worktree_registry(&reg)?;
+            return Ok(MergeReport {
+                status: MergeStatus::Merged,
+                source_branch: source_ref.to_owned(),
+                target_branch: record.branch,
+                previous_commit,
+                backup_ref,
+                merged_commit: Some(merged_commit),
+                conflicting_files: Vec::new(),
+                changed_files,
+                integration_worktree: Some(wt.clone()),
+            });
+        }
+
+        let conflict_out = run_git_raw(wt, &["diff", "--name-only", "--diff-filter=U"])?;
+        let conflicts: Vec<String> = String::from_utf8_lossy(&conflict_out.stdout)
+            .lines()
+            .map(normalize_rel_path)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if conflicts.is_empty() {
+            let stderr = String::from_utf8_lossy(&merge_out.stderr);
+            let stdout = String::from_utf8_lossy(&merge_out.stdout);
+            let _ = run_git_raw(wt, &["merge", "--abort"]);
+            bail!(
+                "集成工作副本合并失败（非冲突错误）：{} {}",
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+
+        match strategy {
+            ConflictStrategy::KeepForResolution => Ok(MergeReport {
+                status: MergeStatus::ConflictedPendingResolution,
+                source_branch: source_ref.to_owned(),
+                target_branch: record.branch,
+                previous_commit,
+                backup_ref,
+                merged_commit: None,
+                conflicting_files: conflicts,
+                changed_files,
+                integration_worktree: Some(wt.clone()),
+            }),
+            _ => {
+                let _ = run_git_raw(wt, &["merge", "--abort"]);
+                Ok(MergeReport {
+                    status: MergeStatus::ConflictedAborted,
+                    source_branch: source_ref.to_owned(),
+                    target_branch: record.branch,
+                    previous_commit,
+                    backup_ref,
+                    merged_commit: None,
+                    conflicting_files: conflicts,
+                    changed_files,
+                    integration_worktree: Some(wt.clone()),
+                })
+            }
+        }
+    }
+
     pub fn branch_changed_files(&self, base_sha: &str, head_sha: &str) -> Result<Vec<String>> {
         let out = run_git(
             &self.repo_dir,
@@ -2006,6 +2173,21 @@ pub fn validate_branch_name(branch: &str) -> Result<()> {
 fn contains_conflict_markers(text: &str) -> bool {
     text.lines()
         .any(|line| line.starts_with("<<<<<<<") || line == "=======" || line.starts_with(">>>>>>>"))
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n... [truncated {} bytes]",
+        &text[..end],
+        text.len().saturating_sub(end)
+    )
 }
 
 fn normalize_rel_path(raw: &str) -> String {

@@ -6,6 +6,7 @@ pub mod dsh;
 pub mod git_repo;
 pub mod godot;
 mod history;
+pub mod integration;
 pub mod process_guard;
 pub mod project_store;
 pub mod runtime;

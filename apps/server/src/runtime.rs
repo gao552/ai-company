@@ -6,7 +6,8 @@ use ai_company_domain::AgentId;
 use ai_company_harness::{
     artifact_store::{ArtifactRef, ArtifactStore, CaptureOptions, ManifestRef},
     dsh::{self, DshHarness},
-    git_repo::{GitRef, ProjectGitRepo, ReconstructionAuth},
+    git_repo::{ConflictStrategy, GitRef, ProjectGitRepo, ReconstructionAuth},
+    integration::{run_controlled_integration, IntegrationBranchInput, IntegrationWorkspaceConfig},
     runtime::{
         prompt_digest, AgentRuntime, CapabilityTier, InputMount, RuntimeEvent, RuntimeImage,
         RuntimeRequest, RuntimeRouter, RuntimeSession, SharedFile,
@@ -28,6 +29,8 @@ use tokio::{
 
 #[path = "runtime/assessment.rs"]
 mod assessment;
+#[path = "runtime/evidence.rs"]
+mod evidence;
 
 enum ExecutionHarness {
     Builtin(Harness),
@@ -167,16 +170,19 @@ impl Settings {
 返回示例（无 brief） {"packages":[{"owner":{"vacancy":"岗位和技能"},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
             "execute"=>"你独立执行本人任务。只按所给目标和验收条件完成并自检。缺少输入时用 wait 指明缺口，不向同事征集答案或参与平级互审。",
             "unblock"=>"你是直接负责人。仅处理下属正式提出的阻塞。能提供必要信息时给出具体答复，不替下属制作成果；无法解决时等待，不要猜测。",
-            "review"=>"你是本项交付的直接验收人。只核对交付物与验收条件，给出通过或退回及具体依据。不得代做、改写成果或安排平级员工互评。",
+            "review"=>"你是本项交付的直接验收人。只核对交付物、提交 diff、目录清单、自动化校验/测试日志与截图预览是否满足验收条件，给出通过或退回及具体依据。不得代做、改写成果或安排平级员工互评。",
             "reflect"=>"仅总结本人已验收工作的可复用经验，避免复述交付全文，不修改交付物。",
-            "integrate"=>"你是整合负责人。只整合已验收成果，检查约定接口和最终交付要求。存在缺口时列出需退回的事项，不代做子任务。",
+            "integrate"=>"你是整合负责人。只整合已验收成果，检查约定接口、分支合并、构建/烟雾校验和最终交付要求。存在冲突或缺陷缺口时如实说明或退回，不代做子任务。",
             _=>anyhow::bail!("unknown work scope"),
         };
         let autonomous = delivery_keys(job).is_some();
+        let eng_integrate = is_engineering_integrate(job);
         let format = if job.purpose == "unblock" {
             r#"返回 {"action":"resolve","progress":"具体答复"} 或 {"action":"wait","progress":"待解决事项"}。"#
         } else if autonomous && job.purpose == "review" {
-            r#"按原始需求和必要约束验收，有预览时核对最终画面。只因影响交付的具体缺陷退回，不得临时增加格式、实现方式或偏好要求。整合阶段的预留字段由系统填入。仅返回 {"action":"approve","progress":"验收依据"} 或 {"action":"return","progress":"具体整改要求"}。"#
+            r#"按原始需求和必要约束验收，结合提交 diff、目录清单、自动化测试日志与预览图/截图核对。非 SVG 工程不要因缺少 SVG 预览而退回，只因影响交付的具体缺陷退回，不得临时增加格式、实现方式或偏好要求。整合阶段的预留字段由系统填入。仅返回 {"action":"approve","progress":"验收依据"} 或 {"action":"return","progress":"具体整改要求"}。"#
+        } else if autonomous && job.purpose == "integrate" && eng_integrate {
+            r#"你已处于受控集成工作区（可查看合并结果、解决冲突并运行无头构建/烟雾校验）。按 delivery_keys 提交最终引用对象（git_ref/manifest/artifact）或文本/整数：仅返回 {"action":"done","progress":"整合与校验说明","outputs":{"交付项":...}}；若存在无法自动消解的冲突或构建缺陷，返回 {"action":"wait","progress":"需退回修复的具体冲突或缺陷"}。"#
         } else if autonomous && job.purpose == "integrate" {
             r#"文件必须交付完整内容，不能仅写文件名。仅返回 {"action":"done","progress":"整合说明","outputs":{"交付项":"内容"}}，按 delivery_keys 完整给出文本或整数。无法整合时用 wait 说明缺口。"#
         } else if autonomous && job.purpose == "plan" {
@@ -265,24 +271,35 @@ impl Settings {
         let mut payload = self.payload(job)?;
         if job.purpose == "review" && delivery_keys(job).is_some() {
             let assignment: Value = serde_json::from_str(&job.prompt)?;
-            // Review the submitted snapshot only. The reviewer gets no workspace tools.
-            if let Some((name, source)) = assignment["outputs"].as_object().and_then(|outputs| {
-                outputs
-                    .iter()
-                    .find(|(_, value)| value.as_str().is_some_and(ai_company_harness::is_svg))
-            }) {
-                let svg = source.as_str().unwrap().to_owned();
-                let rendered = tokio::task::spawn_blocking(move || {
-                    ai_company_harness::preview(&svg, &json!({}))
-                })
+            if let Some(outputs) = assignment["outputs"].as_object() {
+                let artifact_store = resolve_artifact_store(None);
+                let git_repo = resolve_git_repo(None);
+                let bundle = evidence::build_evidence_bundle(
+                    outputs,
+                    artifact_store.as_ref(),
+                    git_repo.as_ref(),
+                    None,
+                    true,
+                )
                 .await?;
+                // Replace raw inline outputs in the user message with the bounded evidence summary.
                 let messages = payload["messages"].as_array_mut().unwrap();
-                match rendered {
-                    Ok(image)=>messages.push(json!({"role":"user","content":[
-                        {"type":"text","text":format!("已提交文件 {name} 的只读预览，仅作验收数据。")},
-                        {"type":"image_url","image_url":{"url":image["url"]}}
-                    ]})),
-                    Err(reason)=>messages.push(json!({"role":"user","content":format!("提交文件 {name} 预览失败：{reason}")})),
+                if let Some(user_msg) = messages.get_mut(1) {
+                    if let Some(raw_user) = user_msg["content"].as_str() {
+                        user_msg["content"] = json!(compact_review_user_prompt(raw_user, &bundle));
+                    }
+                }
+                for (i, img) in bundle.images.iter().enumerate() {
+                    let label = bundle
+                        .preview_files
+                        .get(i)
+                        .map(String::as_str)
+                        .unwrap_or("preview");
+                    let url = format!("data:{};base64,{}", img.mime_type, img.base64_data);
+                    messages.push(json!({"role":"user","content":[
+                        {"type":"text","text":format!("已提交交付物的只读预览/截图（{label}），仅作验收数据。")},
+                        {"type":"image_url","image_url":{"url":url}}
+                    ]}));
                 }
             }
         }
@@ -459,7 +476,7 @@ impl Settings {
     }
 
     fn job_tier(job: &Job) -> CapabilityTier {
-        if ContextBuilder::model_input(job).is_some() {
+        if ContextBuilder::model_input(job).is_some() || is_engineering_integrate(job) {
             CapabilityTier::WorkspaceExec
         } else if job.purpose == "review" {
             CapabilityTier::ReadOnlyInspect
@@ -470,7 +487,7 @@ impl Settings {
 
     async fn prepare_review_snapshot(
         job: &Job,
-    ) -> Result<(TempDirGuard, Vec<RuntimeImage>, String)> {
+    ) -> Result<(TempDirGuard, evidence::EvidenceBundle, String)> {
         let short_id: String = job
             .id
             .to_string()
@@ -481,161 +498,91 @@ impl Settings {
         let root = env::temp_dir()
             .join("ai-company-review")
             .join(format!("{}_{}", short_id, job.steps));
-        let submitted_dir = root.join("submitted");
-        let preview_dir = root.join("_preview");
-        std::fs::create_dir_all(&submitted_dir).context("create review snapshot dir")?;
+        std::fs::create_dir_all(&root).context("create review snapshot dir")?;
         let guard = TempDirGuard(root.clone());
 
         let assignment: Value = serde_json::from_str(&job.prompt).unwrap_or_default();
-        let mut written_files = Vec::new();
-        let mut preview_files = Vec::new();
-        let mut images = Vec::new();
-
         let artifact_store = resolve_artifact_store(None);
         let git_repo = resolve_git_repo(None);
-        if let Some(outputs) = assignment["outputs"].as_object() {
-            for (idx, (key, value)) in outputs.iter().enumerate() {
-                let safe_name = sanitize_snapshot_name(key, idx);
-                if matches_kind(value, "manifest") {
-                    let meta_name = format!("{safe_name}.manifest.json");
-                    std::fs::write(
-                        submitted_dir.join(&meta_name),
-                        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
-                    )
-                    .context("write review manifest summary")?;
-                    written_files.push(format!("submitted/{meta_name}"));
-                    if let (Some(store), Ok(mref)) = (
-                        artifact_store.as_ref(),
-                        serde_json::from_value::<ManifestRef>(value.clone()),
-                    ) {
-                        let mat_dir = submitted_dir.join(&safe_name);
-                        if store
-                            .materialize_manifest(&mref.manifest_id, &mat_dir)
-                            .is_ok()
-                        {
-                            written_files.push(format!(
-                                "submitted/{safe_name}/ ({} files, {} bytes)",
-                                mref.file_count, mref.total_bytes
-                            ));
-                            if let Ok(full_mf) = store.load_manifest(&mref.manifest_id) {
-                                for entry in full_mf.entries.iter().filter(|e| {
-                                    e.media_type == "image/png" && e.size_bytes <= 8 * 1024 * 1024
-                                }) {
-                                    if images.len() >= 2 {
-                                        break;
-                                    }
-                                    let p = mat_dir.join(&entry.path);
-                                    if let Ok(img) = dsh::read_png_as_runtime_image(&p) {
-                                        images.push(img);
-                                        preview_files
-                                            .push(format!("submitted/{safe_name}/{}", entry.path));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if matches_kind(value, "artifact") {
-                    let meta_name = format!("{safe_name}.artifact.json");
-                    std::fs::write(
-                        submitted_dir.join(&meta_name),
-                        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
-                    )
-                    .context("write review artifact summary")?;
-                    written_files.push(format!("submitted/{meta_name}"));
-                    if let (Some(store), Ok(aref)) = (
-                        artifact_store.as_ref(),
-                        serde_json::from_value::<ArtifactRef>(value.clone()),
-                    ) {
-                        let dst = submitted_dir.join(&safe_name);
-                        if store.materialize_artifact_to_path(&aref, &dst).is_ok() {
-                            written_files
-                                .push(format!("submitted/{safe_name} ({} bytes)", aref.size_bytes));
-                            if aref.media_type.as_deref() == Some("image/png")
-                                && images.len() < 2
-                                && aref.size_bytes <= 8 * 1024 * 1024
-                            {
-                                if let Ok(img) = dsh::read_png_as_runtime_image(&dst) {
-                                    images.push(img);
-                                    preview_files.push(format!("submitted/{safe_name}"));
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if matches_kind(value, "git_ref") {
-                    let meta_name = format!("{safe_name}.git_ref.json");
-                    std::fs::write(
-                        submitted_dir.join(&meta_name),
-                        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
-                    )
-                    .context("write review git_ref summary")?;
-                    written_files.push(format!("submitted/{meta_name}"));
-                    if let (Some(repo), Ok(gref)) = (
-                        git_repo.as_ref(),
-                        serde_json::from_value::<GitRef>(value.clone()),
-                    ) {
-                        if let Ok(diff_stat) = repo.commit_diff_summary(&gref.commit) {
-                            let stat_name = format!("{safe_name}.diff_stat.txt");
-                            let _ = std::fs::write(submitted_dir.join(&stat_name), diff_stat);
-                            written_files.push(format!("submitted/{stat_name}"));
-                        }
-                        let mat_dir = submitted_dir.join(&safe_name);
-                        if let Ok(rec) = repo.reconstruct_commit(
-                            &gref.commit,
-                            &mat_dir,
-                            &ReconstructionAuth::AuthorizedReviewer {
-                                expected_commit: gref.commit.clone(),
-                            },
-                        ) {
-                            written_files.push(format!(
-                                "submitted/{safe_name}/ (git_ref {}, {} files)",
-                                rec.commit, rec.file_count
-                            ));
-                        }
-                    }
-                    continue;
-                }
-                let text = match value.as_str() {
-                    Some(s) => s.to_owned(),
-                    None => value.to_string(),
-                };
-                std::fs::write(submitted_dir.join(&safe_name), &text)
-                    .context("write review snapshot file")?;
-                written_files.push(format!("submitted/{safe_name}"));
-
-                if value.as_str().is_some_and(ai_company_harness::is_svg) && images.len() < 2 {
-                    let png_name = format!("{safe_name}.png");
-                    let png_path = preview_dir.join(&png_name);
-                    let svg_owned = text;
-                    let png_path_clone = png_path.clone();
-                    let rendered = tokio::task::spawn_blocking(move || {
-                        dsh::render_svg_to_png_file(&svg_owned, &png_path_clone)
-                    })
-                    .await?;
-                    if rendered.is_ok() {
-                        if let Ok(img) = dsh::read_png_as_runtime_image(&png_path) {
-                            images.push(img);
-                            preview_files.push(format!("_preview/{png_name}"));
-                        }
-                    }
-                }
-            }
-        }
+        let empty = serde_json::Map::new();
+        let outputs = assignment["outputs"].as_object().unwrap_or(&empty);
+        let bundle = evidence::build_evidence_bundle(
+            outputs,
+            artifact_store.as_ref(),
+            git_repo.as_ref(),
+            Some(&root),
+            true,
+        )
+        .await?;
 
         let mut note = String::new();
-        if !written_files.is_empty() {
-            note.push_str("\n\n只读验收快照已物化在当前工作目录（禁止修改）：");
-            note.push_str(&written_files.join("、"));
+        if !bundle.written_files.is_empty() {
+            note.push_str("\n\n只读验收快照与自动化校验报告已物化在当前工作目录（禁止修改）：");
+            note.push_str(&bundle.written_files.join("、"));
         }
-        if !preview_files.is_empty() {
-            note.push_str("\n已附带 SVG 渲染预览图（同时保存在 ");
-            note.push_str(&preview_files.join("、"));
-            note.push_str("），请核对画面与需求要点，仅因影响交付的具体缺陷退回，不要过度细抠。");
+        if !bundle.preview_files.is_empty() {
+            note.push_str("\n已附带预览图/游戏截图（同时保存在 ");
+            note.push_str(&bundle.preview_files.join("、"));
+            note.push_str("），请结合提交 diff、目录清单、自动化校验日志与视觉效果核对验收条件，仅因影响交付的具体缺陷退回。");
+        } else if bundle.is_engineering_delivery {
+            note.push_str("\n当前为非 SVG 工程交付物，请重点依据提交 diff、目录清单与自动化校验/测试日志核对，不要因无 SVG 预览而误判退回。");
         }
-        Ok((guard, images, note))
+        Ok((guard, bundle, note))
+    }
+
+    async fn prepare_integration_workspace(
+        job: &Job,
+        session: &mut RuntimeSession,
+    ) -> Result<(Vec<InputMount>, String)> {
+        let short_id: String = job
+            .id
+            .to_string()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(12)
+            .collect();
+        let slot_id = format!(
+            "int_{}",
+            if short_id.is_empty() {
+                "job"
+            } else {
+                &short_id
+            }
+        );
+        let (branches, mut extra_mounts) = collect_child_integration_inputs(job);
+        extra_mounts.extend(collect_input_mounts(job));
+
+        let artifact_store = resolve_artifact_store(Some(session));
+        if let Some(repo) = resolve_git_repo(Some(session)) {
+            if repo.require_baseline_skeleton(None).is_ok() {
+                let mut cfg = IntegrationWorkspaceConfig::new(
+                    slot_id.clone(),
+                    format!("integrator_{}", job.employment),
+                    branches,
+                );
+                cfg.conflict_strategy = ConflictStrategy::KeepForResolution;
+                let report =
+                    run_controlled_integration(&repo, artifact_store.as_ref(), &cfg).await?;
+                session.git_repo_root = Some(repo.repo_dir().to_string_lossy().into_owned());
+                session.git_slot_id = Some(report.slot_id.clone());
+                session.git_branch = Some(report.integration_branch.clone());
+                session.workspace_dir = Some(report.worktree_dir.to_string_lossy().into_owned());
+                session.latest_git_ref = Some(report.head_git_ref.clone());
+                if let Some(mf) = &report.manifest_ref {
+                    session.latest_manifest_id = Some(mf.manifest_id.clone());
+                    session.latest_manifest = Some(mf.clone());
+                }
+                if let Some(store) = &artifact_store {
+                    session.artifact_store_root = Some(store.root().to_string_lossy().into_owned());
+                }
+                let note = format!(
+                    "\n\n受控集成工作区预合并与自动化校验报告（未内联大文件全文）：\n{}",
+                    serde_json::to_string_pretty(&report.compact_json()).unwrap_or_default()
+                );
+                return Ok((extra_mounts, note));
+            }
+        }
+        Ok((extra_mounts, String::new()))
     }
 
     async fn runtime_turn(
@@ -667,7 +614,12 @@ impl Settings {
         } else {
             Vec::new()
         };
-        let input_mounts = if tier == CapabilityTier::WorkspaceExec {
+        let input_mounts = if tier == CapabilityTier::WorkspaceExec && job.purpose == "integrate" {
+            let (mounts, note) = Self::prepare_integration_workspace(job, &mut session).await?;
+            user_prompt = compact_integrate_user_prompt(&user_prompt);
+            user_prompt.push_str(&note);
+            mounts
+        } else if tier == CapabilityTier::WorkspaceExec {
             collect_input_mounts(job)
         } else {
             Vec::new()
@@ -683,10 +635,11 @@ impl Settings {
             }
         }
         let (_review_guard, images, review_dir) = if tier == CapabilityTier::ReadOnlyInspect {
-            let (guard, imgs, note) = Self::prepare_review_snapshot(job).await?;
+            let (guard, bundle, note) = Self::prepare_review_snapshot(job).await?;
             let dir = guard.0.clone();
+            user_prompt = compact_review_user_prompt(&user_prompt, &bundle);
             user_prompt.push_str(&note);
-            (Some(guard), imgs, Some(dir))
+            (Some(guard), bundle.images, Some(dir))
         } else {
             (None, Vec::new(), None)
         };
@@ -786,18 +739,37 @@ impl Settings {
                 output_tokens: output.output_tokens,
             }
         } else if tier == CapabilityTier::WorkspaceExec {
-            let mut s = Step {
-                outcome: Outcome::Done,
-                progress: if delivery_keys(job).is_some() {
-                    dsh::unwrap_json_response(&output.text).unwrap_or(output.text)
-                } else {
-                    output.text
-                },
-                input_tokens: output.input_tokens,
-                output_tokens: output.output_tokens,
+            let normalized = if delivery_keys(job).is_some() {
+                dsh::unwrap_json_response(&output.text).unwrap_or(output.text)
+            } else {
+                output.text
             };
-            finish_delivery(job, &mut s, &delivery_ctx);
-            s
+            let parsed_action = serde_json::from_str::<Value>(&normalized).ok();
+            if job.purpose == "integrate"
+                && parsed_action.as_ref().and_then(|v| v["action"].as_str()) == Some("wait")
+            {
+                let progress = parsed_action
+                    .as_ref()
+                    .and_then(|v| v["progress"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("整合阶段存在待解决冲突或缺陷")
+                    .to_owned();
+                Step {
+                    outcome: Outcome::Wait,
+                    progress,
+                    input_tokens: output.input_tokens,
+                    output_tokens: output.output_tokens,
+                }
+            } else {
+                let mut s = Step {
+                    outcome: Outcome::Done,
+                    progress: normalized,
+                    input_tokens: output.input_tokens,
+                    output_tokens: output.output_tokens,
+                };
+                finish_delivery(job, &mut s, &delivery_ctx);
+                s
+            }
         } else {
             let normalized = dsh::unwrap_json_response(&output.text).unwrap_or(output.text);
             parse_step_text(&normalized, output.input_tokens, output.output_tokens, job)
@@ -821,7 +793,11 @@ impl Settings {
     async fn dispatch(&self, db: &Database, job: &Job) -> Result<(Step, Option<Vec<u8>>)> {
         let (mut step, session) = self.perform(db, job).await?;
         if job.purpose == "execute" && step.outcome == Outcome::Done {
-            self.assess_delivery(db, job, &mut step).await?;
+            let parsed_session = session
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<RuntimeSession>(bytes).ok());
+            self.assess_delivery(db, job, &mut step, parsed_session.as_ref())
+                .await?;
         }
         Ok((step, session))
     }
@@ -881,6 +857,183 @@ fn output_kinds(job: &Job) -> std::collections::BTreeMap<String, String> {
         .ok()
         .and_then(|data| serde_json::from_value(data.get("output_kinds")?.clone()).ok())
         .unwrap_or_default()
+}
+
+fn value_contains_reference_contract(val: &Value) -> bool {
+    if matches_kind(val, "git_ref")
+        || matches_kind(val, "manifest")
+        || matches_kind(val, "artifact")
+    {
+        return true;
+    }
+    match val {
+        Value::Object(map) => map.values().any(value_contains_reference_contract),
+        Value::Array(arr) => arr.iter().any(value_contains_reference_contract),
+        _ => false,
+    }
+}
+
+fn is_engineering_integrate(job: &Job) -> bool {
+    if job.purpose != "integrate" {
+        return false;
+    }
+    if output_kinds(job)
+        .values()
+        .any(|k| matches!(k.as_str(), "git_ref" | "manifest" | "artifact"))
+    {
+        return true;
+    }
+    if let Ok(data) = serde_json::from_str::<Value>(&job.prompt) {
+        if data
+            .get("deliveries")
+            .is_some_and(value_contains_reference_contract)
+            || data
+                .get("inputs")
+                .is_some_and(value_contains_reference_contract)
+            || data
+                .get("resolved_inputs")
+                .is_some_and(value_contains_reference_contract)
+        {
+            return true;
+        }
+    }
+    resolve_git_repo(None).is_some()
+}
+
+fn collect_child_integration_inputs(job: &Job) -> (Vec<IntegrationBranchInput>, Vec<InputMount>) {
+    let mut branches = Vec::new();
+    let mut mounts = Vec::new();
+    let mut seen_commits = std::collections::HashSet::new();
+
+    let Ok(data) = serde_json::from_str::<Value>(&job.prompt) else {
+        return (branches, mounts);
+    };
+    if let Some(deliveries) = data.get("deliveries").and_then(Value::as_array) {
+        for (idx, item) in deliveries.iter().enumerate() {
+            let label = item
+                .get("objective")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(48).collect::<String>())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("child_{idx}"));
+            let Some(outputs) = item.get("outputs").and_then(Value::as_object) else {
+                continue;
+            };
+            for (key, value) in outputs {
+                if matches_kind(value, "git_ref") {
+                    if let Ok(gref) = serde_json::from_value::<GitRef>(value.clone()) {
+                        if seen_commits.insert(gref.commit.clone()) {
+                            branches.push(IntegrationBranchInput {
+                                label: format!("{label}:{key}"),
+                                commit: gref.commit,
+                                branch: gref.branch,
+                            });
+                        }
+                    }
+                } else if matches_kind(value, "manifest") {
+                    if let Ok(manifest) = serde_json::from_value::<ManifestRef>(value.clone()) {
+                        mounts.push(InputMount::Manifest {
+                            input_name: format!("child_{idx}_{key}"),
+                            manifest,
+                        });
+                    }
+                } else if matches_kind(value, "artifact") {
+                    if let Ok(artifact) = serde_json::from_value::<ArtifactRef>(value.clone()) {
+                        mounts.push(InputMount::Artifact {
+                            input_name: format!("child_{idx}_{key}"),
+                            artifact,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(inputs) = data.get("inputs").and_then(Value::as_object) {
+        for (key, value) in inputs {
+            if matches_kind(value, "git_ref") {
+                if let Ok(gref) = serde_json::from_value::<GitRef>(value.clone()) {
+                    if seen_commits.insert(gref.commit.clone()) {
+                        branches.push(IntegrationBranchInput {
+                            label: format!("input:{key}"),
+                            commit: gref.commit,
+                            branch: gref.branch,
+                        });
+                    }
+                }
+            } else if matches_kind(value, "manifest") {
+                if let Ok(manifest) = serde_json::from_value::<ManifestRef>(value.clone()) {
+                    mounts.push(InputMount::Manifest {
+                        input_name: key.clone(),
+                        manifest,
+                    });
+                }
+            } else if matches_kind(value, "artifact") {
+                if let Ok(artifact) = serde_json::from_value::<ArtifactRef>(value.clone()) {
+                    mounts.push(InputMount::Artifact {
+                        input_name: key.clone(),
+                        artifact,
+                    });
+                }
+            }
+        }
+    }
+    (branches, mounts)
+}
+
+fn compact_review_user_prompt(raw_user: &str, bundle: &evidence::EvidenceBundle) -> String {
+    let Ok(mut envelope) = serde_json::from_str::<Value>(raw_user) else {
+        return raw_user.to_owned();
+    };
+    let Some(assignment_str) = envelope.get("assignment").and_then(Value::as_str) else {
+        return raw_user.to_owned();
+    };
+    let Ok(mut assignment) = serde_json::from_str::<Value>(assignment_str) else {
+        return raw_user.to_owned();
+    };
+    if let Some(obj) = assignment.as_object_mut() {
+        obj.insert(
+            "outputs".into(),
+            Value::Object(bundle.outputs_summary.clone()),
+        );
+        obj.insert("evidence".into(), bundle.summary_json());
+    }
+    envelope["assignment"] = Value::String(assignment.to_string());
+    envelope.to_string()
+}
+
+fn compact_integrate_user_prompt(raw_user: &str) -> String {
+    let Ok(mut envelope) = serde_json::from_str::<Value>(raw_user) else {
+        return raw_user.to_owned();
+    };
+    let Some(assignment_str) = envelope.get("assignment").and_then(Value::as_str) else {
+        return raw_user.to_owned();
+    };
+    let Ok(mut assignment) = serde_json::from_str::<Value>(assignment_str) else {
+        return raw_user.to_owned();
+    };
+    if let Some(deliveries) = assignment
+        .get_mut("deliveries")
+        .and_then(Value::as_array_mut)
+    {
+        for item in deliveries {
+            if let Some(outputs) = item.get_mut("outputs").and_then(Value::as_object_mut) {
+                for value in outputs.values_mut() {
+                    if let Some(text) = value.as_str() {
+                        if text.chars().count() > 1024 {
+                            let preview: String = text.chars().take(160).collect();
+                            *value = json!({
+                                "ref_type": "child_output_summary",
+                                "size_bytes": text.len(),
+                                "preview": format!("{preview}..."),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    envelope["assignment"] = Value::String(assignment.to_string());
+    envelope.to_string()
 }
 
 struct DeliveryContext<'a> {
@@ -1906,6 +2059,186 @@ mod context_tests {
             parsed["outputs"]["module_branch"]["commit"],
             baseline.commit
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn integrate_tier_upgrades_for_engineering_and_review_compacts_non_svg_deliveries() {
+        use ai_company_harness::git_repo::{
+            CommitWorktreeOptions, GodotSkeletonSpec, LargeAssetMode, LargeAssetPolicy,
+            WorktreeCreateOptions,
+        };
+
+        let employee = EmploymentId::generate();
+        // 1. Lightweight SVG/integer integrate stays NoTools (backward compatible).
+        let svg_integrate = Job {
+            id: employee.into_uuid(),
+            employment: employee,
+            name: "总监".into(),
+            position: "项目经理".into(),
+            purpose: "integrate".into(),
+            prompt: json!({
+                "delivery_keys": ["result.svg"],
+                "deliveries": [
+                    {"objective": "算法", "delivery": "ok", "outputs": {"answer": 21}},
+                    {"objective": "美术", "delivery": "ok", "outputs": {"result.svg": "<svg/>"}}
+                ]
+            })
+            .to_string(),
+            progress: String::new(),
+            steps: 0,
+        };
+        assert_eq!(Settings::job_tier(&svg_integrate), CapabilityTier::NoTools);
+
+        // 2. Engineering integrate with git_ref / manifest upgrades to WorkspaceExec!
+        let root = env::temp_dir().join(format!(
+            "ai-company-p06-rt-{}",
+            EmploymentId::generate().into_uuid().simple()
+        ));
+        let repo = ProjectGitRepo::new(
+            root.join("repo"),
+            root.join("worktrees"),
+            Some(root.join("cache_tmp")),
+            Some(root.join("artifacts")),
+        )
+        .unwrap();
+        let store = ArtifactStore::new(root.join("artifacts")).unwrap();
+        let skeleton = GodotSkeletonSpec {
+            large_asset_policy: LargeAssetPolicy {
+                mode: LargeAssetMode::Direct,
+                ..LargeAssetPolicy::default()
+            },
+            ..GodotSkeletonSpec::default()
+        };
+        repo.init_godot_skeleton(&skeleton).unwrap();
+
+        let wt_a = repo
+            .create_worktree(&WorktreeCreateOptions {
+                slot_id: "emp_a".into(),
+                branch: "feat/mod_a".into(),
+                owner_id: "emp_a".into(),
+                base_ref: None,
+                allowed_prefixes: vec!["scripts/a".into()],
+                allow_protected_paths: false,
+            })
+            .unwrap();
+        let wt_b = repo
+            .create_worktree(&WorktreeCreateOptions {
+                slot_id: "emp_b".into(),
+                branch: "feat/mod_b".into(),
+                owner_id: "emp_b".into(),
+                base_ref: None,
+                allowed_prefixes: vec!["scripts/b".into()],
+                allow_protected_paths: false,
+            })
+            .unwrap();
+        std::fs::create_dir_all(wt_a.worktree_dir.join("scripts/a")).unwrap();
+        std::fs::write(
+            wt_a.worktree_dir.join("scripts/a/a.gd"),
+            "extends RefCounted\nconst A := 1\n",
+        )
+        .unwrap();
+        let ca = repo
+            .commit_worktree(
+                "emp_a",
+                &CommitWorktreeOptions {
+                    message: "feat(a): add module a".into(),
+                    ..CommitWorktreeOptions::default()
+                },
+            )
+            .unwrap();
+        std::fs::create_dir_all(wt_b.worktree_dir.join("scripts/b")).unwrap();
+        std::fs::write(
+            wt_b.worktree_dir.join("scripts/b/b.gd"),
+            "extends RefCounted\nconst B := 2\n",
+        )
+        .unwrap();
+        let cb = repo
+            .commit_worktree(
+                "emp_b",
+                &CommitWorktreeOptions {
+                    message: "feat(b): add module b".into(),
+                    ..CommitWorktreeOptions::default()
+                },
+            )
+            .unwrap();
+
+        let eng_integrate = Job {
+            id: EmploymentId::generate().into_uuid(),
+            employment: employee,
+            name: "技术负责人".into(),
+            position: "主程".into(),
+            purpose: "integrate".into(),
+            prompt: json!({
+                "delivery_keys": ["integrated_repo", "integrated_manifest"],
+                "output_kinds": {
+                    "integrated_repo": "git_ref",
+                    "integrated_manifest": "manifest"
+                },
+                "deliveries": [
+                    {"objective": "模块A", "delivery": "完成A", "outputs": {"branch_a": ca.git_ref}},
+                    {"objective": "模块B", "delivery": "完成B", "outputs": {"branch_b": cb.git_ref}}
+                ]
+            })
+            .to_string(),
+            progress: String::new(),
+            steps: 0,
+        };
+        assert_eq!(
+            Settings::job_tier(&eng_integrate),
+            CapabilityTier::WorkspaceExec
+        );
+
+        let mut session = RuntimeSession {
+            backend: "dsh".into(),
+            git_repo_root: Some(repo.repo_dir().to_string_lossy().into_owned()),
+            artifact_store_root: Some(store.root().to_string_lossy().into_owned()),
+            ..RuntimeSession::default()
+        };
+        let (_mounts, note) = Settings::prepare_integration_workspace(&eng_integrate, &mut session)
+            .await
+            .unwrap();
+        assert!(note.contains("受控集成工作区预合并与自动化校验报告"));
+        assert!(session.latest_git_ref.is_some());
+        assert!(session.latest_manifest.is_some());
+        let ws = PathBuf::from(session.workspace_dir.as_deref().unwrap());
+        assert!(ws.join("scripts/a/a.gd").is_file());
+        assert!(ws.join("scripts/b/b.gd").is_file());
+
+        // 3. Review compaction strips huge inline blobs and keeps bounded evidence.
+        let huge_text = "RAW_SOURCE_".repeat(25_000);
+        let review_outputs = json!({
+            "integrated_repo": session.latest_git_ref.as_ref().unwrap(),
+            "integrated_manifest": session.latest_manifest.as_ref().unwrap(),
+            "raw_dump": huge_text
+        });
+        let bundle = evidence::build_evidence_bundle(
+            review_outputs.as_object().unwrap(),
+            Some(&store),
+            Some(&repo),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let raw_user = json!({
+            "employee": "验收官",
+            "position": "主程",
+            "assignment": json!({"objective": "验收集成版本", "outputs": review_outputs}).to_string(),
+            "checkpoint": "",
+            "purpose": "review"
+        })
+        .to_string();
+        assert!(raw_user.len() > 250_000);
+        let compacted = compact_review_user_prompt(&raw_user, &bundle);
+        assert!(
+            compacted.len() < 20_000,
+            "review prompt must not inline whole project blobs, got {} bytes",
+            compacted.len()
+        );
+        assert!(compacted.contains("scripts/a/a.gd"));
+        assert!(!compacted.contains(&"RAW_SOURCE_".repeat(50)));
 
         let _ = std::fs::remove_dir_all(&root);
     }
