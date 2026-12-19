@@ -2,7 +2,7 @@
 //!
 //! On Windows, attaches the spawned child to an anonymous Job Object configured
 //! with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Closing the handle terminates the
-//! entire nested process tree (including DSH, PowerShell, and Godot children)
+//! entire nested process tree (including nested child processes)
 //! even if the parent server crashes or exits unexpectedly.
 use std::process::Stdio;
 

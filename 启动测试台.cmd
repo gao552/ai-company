@@ -16,7 +16,6 @@ if /i "%RUNTIME_DSH_EXE%"=="E:\software\dsh\DeepSeek Harness.exe" (
     set "RUNTIME_DSH_BIN_JS=E:\software\dsh\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js"
     set "LAB_DSH_DESKTOP=1"
 )
-if not defined RUNTIME_GODOT_EXE if exist "E:\software\godot\Godot_v4.8-stable_win64_console.exe" set "RUNTIME_GODOT_EXE=E:\software\godot\Godot_v4.8-stable_win64_console.exe"
 set "quiet="
 if /i "%~1"=="--quiet" set "quiet=--quiet"
 if exist "D:\software\anaconda\python.exe" set "PATH=D:\software\anaconda;D:\software\anaconda\Library\bin;%PATH%"

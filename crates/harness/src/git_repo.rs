@@ -1,5 +1,5 @@
 //! Authoritative Git repository, per-task branch/worktree isolation,
-//! merge/conflict/rollback orchestration, large-asset (Git LFS / ArtifactStore)
+//! merge/conflict/rollback orchestration,
 //! policy, ownership enforcement, and authorized clean reconstruction.
 use crate::{
     artifact_store::{ArtifactRef, ArtifactStore},
@@ -17,15 +17,8 @@ use std::{
 };
 
 const DEFAULT_MAIN_BRANCH: &str = "main";
-const DEFAULT_LARGE_ASSET_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 const OWNERSHIP_REL_PATH: &str = ".ai-company/ownership.json";
 const ASSET_POINTER_SUFFIX: &str = ".ai-asset.json";
-
-const STANDARD_LFS_PATTERNS: &[&str] = &[
-    "*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp", "*.tga", "*.exr", "*.hdr", "*.wav", "*.ogg",
-    "*.mp3", "*.flac", "*.glb", "*.gltf", "*.fbx", "*.obj", "*.blend", "*.ttf", "*.otf", "*.woff2",
-    "*.pck", "*.zip", "*.bin",
-];
 
 /// Typed Git commit reference matching `crates/application/src/delivery.rs`
 /// (`kind = "git_ref"`).
@@ -53,87 +46,33 @@ impl GitRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LargeAssetMode {
-    /// Use Git LFS for standard binary patterns when `git-lfs` is available;
-    /// otherwise offload oversized files to `ArtifactStore` pointer files if a
-    /// store is configured, or fail closed if neither is available.
-    GitLfsOrArtifact,
-    /// Require `git-lfs` to be installed and configured for binary patterns.
-    GitLfsRequired,
-    /// Always store files exceeding `threshold_bytes` in `ArtifactStore` and
-    /// commit lightweight `.ai-asset.json` pointers in Git.
-    ArtifactPointers,
-    /// Allow binary files to be committed directly into Git without LFS/pointer
-    /// enforcement (intended for small projects or tests).
-    Direct,
-}
-
-impl Default for LargeAssetMode {
-    fn default() -> Self {
-        Self::GitLfsOrArtifact
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LargeAssetPolicy {
-    pub mode: LargeAssetMode,
-    pub threshold_bytes: u64,
-    #[serde(default)]
-    pub lfs_patterns: Vec<String>,
-}
-
-impl Default for LargeAssetPolicy {
-    fn default() -> Self {
-        Self {
-            mode: LargeAssetMode::GitLfsOrArtifact,
-            threshold_bytes: DEFAULT_LARGE_ASSET_THRESHOLD_BYTES,
-            lfs_patterns: STANDARD_LFS_PATTERNS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-        }
-    }
-}
-
 /// Repository-level ownership rules committed in `.ai-company/ownership.json`.
-/// Enforces `project.godot` skeleton-first ownership so parallel module branches
-/// cannot silently overwrite shared engine/skeleton files.
+/// Project-specific path restrictions are opt-in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipPolicy {
     pub schema_version: u32,
     pub default_branch: String,
-    pub skeleton_owner: String,
-    pub require_skeleton_first: bool,
+    #[serde(alias = "skeleton_owner")]
+    pub policy_owner: String,
     pub protected_paths: Vec<String>,
     #[serde(default)]
     pub module_owners: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    pub large_asset_policy: LargeAssetPolicy,
 }
 
 impl Default for OwnershipPolicy {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             default_branch: DEFAULT_MAIN_BRANCH.to_owned(),
-            skeleton_owner: "skeleton_lead".to_owned(),
-            require_skeleton_first: true,
-            protected_paths: vec![
-                "project.godot".into(),
-                ".gitignore".into(),
-                ".gitattributes".into(),
-                OWNERSHIP_REL_PATH.into(),
-            ],
+            policy_owner: "platform".to_owned(),
+            protected_paths: vec![OWNERSHIP_REL_PATH.into()],
             module_owners: BTreeMap::new(),
-            large_asset_policy: LargeAssetPolicy::default(),
         }
     }
 }
 
 impl OwnershipPolicy {
-    /// Validate that `changed_files` do not violate protected skeleton paths
+    /// Validate that `changed_files` do not violate protected paths
     /// or another owner's claimed prefixes.
     pub fn check_violations(
         &self,
@@ -143,26 +82,26 @@ impl OwnershipPolicy {
         changed_files: &[String],
     ) -> Vec<String> {
         let mut violations = Vec::new();
-        let is_skeleton_owner = actor_owner == self.skeleton_owner || allow_protected_paths;
+        let is_policy_owner = actor_owner == self.policy_owner || allow_protected_paths;
 
         for raw in changed_files {
             let path = normalize_rel_path(raw);
             if path.is_empty() {
                 continue;
             }
-            if !is_skeleton_owner
+            if !is_policy_owner
                 && self
                     .protected_paths
                     .iter()
                     .any(|p| normalize_rel_path(p) == path)
             {
                 violations.push(format!(
-                    "受保护骨架文件 `{path}` 归 `{}` 所有，当前所有者 `{actor_owner}` 未获授权修改",
-                    self.skeleton_owner
+                    "受保护文件 `{path}` 归 `{}` 所有，当前所有者 `{actor_owner}` 未获授权修改",
+                    self.policy_owner
                 ));
                 continue;
             }
-            if !allowed_prefixes.is_empty() && !is_skeleton_owner {
+            if !allowed_prefixes.is_empty() && !is_policy_owner {
                 let in_scope = allowed_prefixes.iter().any(|prefix| {
                     let norm = normalize_prefix(prefix);
                     path == norm || path.starts_with(&format!("{norm}/"))
@@ -174,7 +113,7 @@ impl OwnershipPolicy {
                     ));
                 }
             }
-            if !is_skeleton_owner {
+            if !is_policy_owner {
                 for (other_owner, prefixes) in &self.module_owners {
                     if other_owner == actor_owner {
                         continue;
@@ -191,37 +130,6 @@ impl OwnershipPolicy {
             }
         }
         violations
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GodotSkeletonSpec {
-    pub project_name: String,
-    pub godot_version_lock: String,
-    pub skeleton_owner: String,
-    #[serde(default)]
-    pub large_asset_policy: LargeAssetPolicy,
-    #[serde(default)]
-    pub module_owners: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    pub extra_directories: Vec<String>,
-}
-
-impl Default for GodotSkeletonSpec {
-    fn default() -> Self {
-        Self {
-            project_name: "AI Company Godot Project".into(),
-            godot_version_lock: "4.8".into(),
-            skeleton_owner: "skeleton_lead".into(),
-            large_asset_policy: LargeAssetPolicy::default(),
-            module_owners: BTreeMap::new(),
-            extra_directories: vec![
-                "scenes".into(),
-                "scripts".into(),
-                "assets".into(),
-                "tests".into(),
-            ],
-        }
     }
 }
 
@@ -273,8 +181,6 @@ pub struct RepoStatus {
     pub initialized: bool,
     pub baseline_ready: bool,
     pub head_commit: Option<String>,
-    pub git_lfs_available: bool,
-    pub git_lfs_configured: bool,
     pub ownership: Option<OwnershipPolicy>,
     pub worktrees: Vec<WorktreeRecord>,
     pub published_refs: Vec<PublishedRefRecord>,
@@ -299,7 +205,6 @@ pub struct CommitWorktreeOptions {
     pub author_email: Option<String>,
     pub allow_empty: bool,
     pub enforce_ownership: bool,
-    pub enforce_godot_hygiene: bool,
 }
 
 impl Default for CommitWorktreeOptions {
@@ -310,7 +215,6 @@ impl Default for CommitWorktreeOptions {
             author_email: None,
             allow_empty: false,
             enforce_ownership: true,
-            enforce_godot_hygiene: true,
         }
     }
 }
@@ -319,7 +223,6 @@ impl Default for CommitWorktreeOptions {
 pub struct CommitResult {
     pub git_ref: GitRef,
     pub changed_files: Vec<String>,
-    pub offloaded_assets: Vec<String>,
     pub created_commit: bool,
 }
 
@@ -438,7 +341,6 @@ pub struct ReconstructReport {
     pub dest_dir: PathBuf,
     pub file_count: u64,
     pub hydrated_assets: Vec<String>,
-    pub lfs_smudged: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -450,7 +352,7 @@ struct AssetPointerFile {
 }
 
 /// Manages an authoritative project Git repository (`repo/`), isolated employee
-/// worktrees (`worktrees/`), large-asset LFS/ArtifactStore policies, and
+/// worktrees (`worktrees/`), and
 /// authorized published-commit reconstruction.
 #[derive(Clone, Debug)]
 pub struct ProjectGitRepo {
@@ -566,17 +468,9 @@ impl ProjectGitRepo {
             .join(if slug.is_empty() { "main" } else { &slug })
     }
 
-    /// Probe whether `git-lfs` is available on the host.
-    pub fn is_git_lfs_available() -> bool {
-        let mut cmd = Command::new("git");
-        cmd.args(["lfs", "version"]);
-        configure_git_cmd(&mut cmd);
-        cmd.output().is_ok_and(|o| o.status.success())
-    }
-
     /// Initialize the authoritative Git repository in `repo_dir` without
     /// creating any commits yet.
-    pub fn init_main_repo(&self, default_branch: Option<&str>, enable_lfs: bool) -> Result<()> {
+    pub fn init_main_repo(&self, default_branch: Option<&str>) -> Result<()> {
         let branch = default_branch
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -598,154 +492,16 @@ impl ProjectGitRepo {
 
         fs::create_dir_all(self.admin_dir()).context("创建仓库管理目录失败")?;
 
-        if enable_lfs {
-            ensure!(
-                Self::is_git_lfs_available(),
-                "已要求启用 Git LFS，但当前环境未安装 git-lfs"
-            );
-            run_git(&self.repo_dir, &["lfs", "install", "--local"])?;
-        } else if Self::is_git_lfs_available() {
-            let _ = run_git(&self.repo_dir, &["lfs", "install", "--local"]);
-        }
         Ok(())
     }
 
-    /// Initialize a baseline Godot 4 project skeleton on the default branch
-    /// (`main`) with `.gitignore` (ignoring `.godot/` while preserving
-    /// `.import`/`.uid`), `.gitattributes` (LFS/text rules), `project.godot`
-    /// with version lock, minimal main scene/script, and `.ai-company/ownership.json`.
-    /// Marks the baseline commit as published so parallel module worktrees can
-    /// branch from it.
-    pub fn init_godot_skeleton(&self, spec: &GodotSkeletonSpec) -> Result<GitRef> {
-        let enable_lfs_required = spec.large_asset_policy.mode == LargeAssetMode::GitLfsRequired;
-        self.init_main_repo(Some(DEFAULT_MAIN_BRANCH), enable_lfs_required)?;
-
-        ensure!(
-            self.head_commit()?.is_none(),
-            "主仓库已存在基线提交，不能重复初始化骨架"
-        );
-
-        let use_lfs = match spec.large_asset_policy.mode {
-            LargeAssetMode::GitLfsRequired => true,
-            LargeAssetMode::GitLfsOrArtifact => Self::is_git_lfs_available(),
-            LargeAssetMode::ArtifactPointers | LargeAssetMode::Direct => false,
-        };
-
-        let ownership = OwnershipPolicy {
-            schema_version: 1,
-            default_branch: DEFAULT_MAIN_BRANCH.to_owned(),
-            skeleton_owner: spec.skeleton_owner.clone(),
-            require_skeleton_first: true,
-            protected_paths: vec![
-                "project.godot".into(),
-                ".gitignore".into(),
-                ".gitattributes".into(),
-                OWNERSHIP_REL_PATH.into(),
-            ],
-            module_owners: spec.module_owners.clone(),
-            large_asset_policy: spec.large_asset_policy.clone(),
-        };
-
-        // Create standard skeleton directories.
-        for dir in &spec.extra_directories {
-            let norm = normalize_rel_path(dir);
-            if !norm.is_empty() {
-                let target = safe_join(&self.repo_dir, &norm)?;
-                fs::create_dir_all(&target)?;
-                let keep = target.join(".gitkeep");
-                if !keep.exists() {
-                    fs::write(&keep, b"")?;
-                }
-            }
-        }
-        fs::create_dir_all(self.repo_dir.join("scenes"))?;
-        fs::create_dir_all(self.repo_dir.join("scripts"))?;
-        fs::create_dir_all(self.repo_dir.join(".ai-company"))?;
-
-        // 1. Godot .gitignore: ignore `.godot/` and runtime scratch dirs; NEVER ignore `.import` or `.uid`.
-        fs::write(self.repo_dir.join(".gitignore"), godot_gitignore_content())?;
-
-        // 2. .gitattributes: consistent LF for text/Godot scenes/scripts + optional Git LFS rules.
-        fs::write(
-            self.repo_dir.join(".gitattributes"),
-            godot_gitattributes_content(&spec.large_asset_policy, use_lfs),
-        )?;
-
-        // 3. project.godot with engine lock and baseline main scene.
-        let project_godot = format!(
-            concat!(
-                "; Engine configuration file.\n",
-                "; Owned by baseline skeleton lead; parallel module branches must not overwrite directly.\n",
-                "config_version=5\n\n",
-                "[application]\n",
-                "config/name=\"{name}\"\n",
-                "run/main_scene=\"res://scenes/main.tscn\"\n",
-                "config/features=PackedStringArray(\"{ver}\", \"GL Compatibility\")\n\n",
-                "[ai_company]\n",
-                "godot_version=\"{ver}\"\n"
-            ),
-            name = spec.project_name.replace('"', "\\\""),
-            ver = spec.godot_version_lock.trim()
-        );
-        fs::write(self.repo_dir.join("project.godot"), project_godot)?;
-
-        // 4. Minimal runnable baseline main scene & script with pre-seeded Godot 4
-        // UID sidecar so parallel branches never regenerate conflicting `main.gd.uid`.
-        fs::write(
-            self.repo_dir.join("scripts/main.gd"),
-            "extends Node\n\nfunc _ready() -> void:\n\tpass\n",
-        )?;
-        fs::write(
-            self.repo_dir.join("scripts/main.gd.uid"),
-            "uid://bbcdrsvqjxmcn\n",
-        )?;
-        fs::write(
-            self.repo_dir.join("scenes/main.tscn"),
-            concat!(
-                "[gd_scene load_steps=2 format=3 uid=\"uid://bbcdrsvqjxmcp\"]\n\n",
-                "[ext_resource type=\"Script\" uid=\"uid://bbcdrsvqjxmcn\" path=\"res://scripts/main.gd\" id=\"1_main\"]\n\n",
-                "[node name=\"Main\" type=\"Node\"]\n",
-                "script = ExtResource(\"1_main\")\n"
-            ),
-        )?;
-
-        // 5. Ownership policy.
-        write_json_atomic(&self.repo_dir.join(OWNERSHIP_REL_PATH), &ownership)?;
-
-        run_git(&self.repo_dir, &["add", "-A"])?;
-        let msg = format!(
-            "chore(skeleton): initialize baseline Godot {} project skeleton",
-            spec.godot_version_lock.trim()
-        );
-        run_git_commit(&self.repo_dir, &msg, &spec.skeleton_owner, None)?;
-        let commit = self
-            .head_commit()?
-            .ok_or_else(|| anyhow!("基线骨架提交后未产生 HEAD 提交"))?;
-
-        self.publish_commit(
-            "baseline",
-            &commit,
-            Some(DEFAULT_MAIN_BRANCH.to_owned()),
-            &spec.skeleton_owner,
-            Some("Godot baseline skeleton".into()),
-        )?;
-
-        Ok(GitRef::new(
-            commit,
-            Some(DEFAULT_MAIN_BRANCH.to_owned()),
-            Some(msg),
-        ))
-    }
-
-    /// Commit an arbitrary initial baseline (for non-Godot repos or custom
-    /// pre-populated trees) and mark it as published.
+    /// Publish the initial repository state.
     pub fn commit_custom_baseline(
         &self,
         ownership: &OwnershipPolicy,
         message: &str,
     ) -> Result<GitRef> {
-        let require_lfs = ownership.large_asset_policy.mode == LargeAssetMode::GitLfsRequired;
-        self.init_main_repo(Some(&ownership.default_branch), require_lfs)?;
+        self.init_main_repo(Some(&ownership.default_branch))?;
         ensure!(
             self.head_commit()?.is_none(),
             "主仓库已存在基线提交，不能重复初始化"
@@ -753,10 +509,13 @@ impl ProjectGitRepo {
         fs::create_dir_all(self.repo_dir.join(".ai-company"))?;
         write_json_atomic(&self.repo_dir.join(OWNERSHIP_REL_PATH), ownership)?;
         if !self.repo_dir.join(".gitignore").exists() {
-            fs::write(self.repo_dir.join(".gitignore"), godot_gitignore_content())?;
+            fs::write(
+                self.repo_dir.join(".gitignore"),
+                "_shared/\n_inputs/\n_tmp/\n",
+            )?;
         }
         run_git(&self.repo_dir, &["add", "-A"])?;
-        run_git_commit(&self.repo_dir, message, &ownership.skeleton_owner, None)?;
+        run_git_commit(&self.repo_dir, message, &ownership.policy_owner, None)?;
         let commit = self
             .head_commit()?
             .ok_or_else(|| anyhow!("基线提交后未产生 HEAD 提交"))?;
@@ -764,7 +523,7 @@ impl ProjectGitRepo {
             "baseline",
             &commit,
             Some(ownership.default_branch.clone()),
-            &ownership.skeleton_owner,
+            &ownership.policy_owner,
             Some(message.to_owned()),
         )?;
         Ok(GitRef::new(
@@ -815,37 +574,16 @@ impl ProjectGitRepo {
         self.resolve_rev(commit).is_ok()
     }
 
-    /// Enforce that a baseline commit (and `project.godot` when
-    /// `require_skeleton_first` is enabled) exists before spawning parallel
-    /// employee branches.
-    pub fn require_baseline_skeleton(&self, base_ref: Option<&str>) -> Result<String> {
+    pub fn require_baseline(&self, base_ref: Option<&str>) -> Result<String> {
         ensure!(
             self.is_initialized(),
-            "项目 Git 主仓库尚未初始化，请先初始化基线骨架"
+            "项目 Git 主仓库尚未初始化，请先初始化基线提交"
         );
         let ownership = self.load_ownership()?.unwrap_or_default();
         let target_ref = base_ref.unwrap_or(&ownership.default_branch);
         let commit = self.resolve_rev(target_ref).with_context(|| {
-            format!("基线分支 `{target_ref}` 尚无提交，必须先合入基线骨架后才能创建并行工作副本")
+            format!("基线分支 `{target_ref}` 尚无提交，必须先合入基线提交后才能创建并行工作副本")
         })?;
-        if ownership.require_skeleton_first {
-            let tree_check = run_git_raw(
-                &self.repo_dir,
-                &["cat-file", "-e", &format!("{commit}:project.godot")],
-            )?;
-            if !tree_check.status.success() {
-                // Only require project.godot if ownership protects it.
-                if ownership
-                    .protected_paths
-                    .iter()
-                    .any(|p| normalize_rel_path(p) == "project.godot")
-                {
-                    bail!(
-                        "基线提交 `{commit}` 缺少 `project.godot` 骨架文件，请先合入基线骨架后再并行开发"
-                    );
-                }
-            }
-        }
         Ok(commit)
     }
 
@@ -861,12 +599,7 @@ impl ProjectGitRepo {
             .map(|o| o.default_branch.clone())
             .unwrap_or_else(|| DEFAULT_MAIN_BRANCH.to_owned());
         let head_commit = self.head_commit()?;
-        let baseline_ready = self.require_baseline_skeleton(None).is_ok();
-        let git_lfs_available = Self::is_git_lfs_available();
-        let git_lfs_configured = self.repo_dir.join(".gitattributes").is_file()
-            && fs::read_to_string(self.repo_dir.join(".gitattributes"))
-                .map(|s| s.contains("filter=lfs"))
-                .unwrap_or(false);
+        let baseline_ready = self.require_baseline(None).is_ok();
         let worktrees = self
             .load_worktree_registry()
             .map(|r| r.records.into_values().collect())
@@ -882,8 +615,6 @@ impl ProjectGitRepo {
             initialized,
             baseline_ready,
             head_commit,
-            git_lfs_available,
-            git_lfs_configured,
             ownership,
             worktrees,
             published_refs,
@@ -899,7 +630,7 @@ impl ProjectGitRepo {
         validate_branch_name(&opts.branch)?;
         ensure!(!opts.owner_id.trim().is_empty(), "必须指定工作副本所有者");
 
-        let base_commit = self.require_baseline_skeleton(opts.base_ref.as_deref())?;
+        let base_commit = self.require_baseline(opts.base_ref.as_deref())?;
         let wt_raw = self.worktrees_dir.join(&slot);
         ensure!(
             !wt_raw.exists(),
@@ -990,10 +721,8 @@ impl ProjectGitRepo {
 
     /// Stage and commit changes inside an employee's task worktree onto its
     /// private branch, enforcing:
-    /// 1. `.godot/` and runtime scratch dirs (`_shared/`, `_inputs/`, `_tmp/`)
+    /// Runtime scratch dirs (`_shared/`, `_inputs/`, `_tmp/`)
     ///    are NEVER tracked.
-    /// 2. Large-asset policy (Git LFS or `ArtifactStore` pointer offloading).
-    /// 3. Skeleton/module ownership policy (`project.godot` protection).
     pub fn commit_worktree(
         &self,
         slot_id: &str,
@@ -1014,13 +743,9 @@ impl ProjectGitRepo {
 
         let ownership = self.load_ownership()?.unwrap_or_default();
 
-        // 1. Enforce large-asset policy before staging.
-        let offloaded_assets =
-            self.enforce_large_asset_policy(&record.worktree_dir, &ownership.large_asset_policy)?;
-
         // 2. Stage all non-ignored files, explicitly excluding forbidden runtime/cache dirs.
         run_git(&record.worktree_dir, &["add", "-A"])?;
-        for forbidden in [".godot", "_shared", "_inputs", "_tmp"] {
+        for forbidden in ["_shared", "_inputs", "_tmp"] {
             let _ = run_git_raw(
                 &record.worktree_dir,
                 &["reset", "-q", "HEAD", "--", forbidden],
@@ -1035,20 +760,6 @@ impl ProjectGitRepo {
                     "--quiet",
                     forbidden,
                 ],
-            );
-        }
-
-        // Verify no `.godot/` path ended up in the index.
-        if opts.enforce_godot_hygiene {
-            let tracked = self.list_staged_or_tracked_files(&record.worktree_dir)?;
-            let godot_leaks: Vec<String> = tracked
-                .into_iter()
-                .filter(|p| p == ".godot" || p.starts_with(".godot/"))
-                .collect();
-            ensure!(
-                godot_leaks.is_empty(),
-                "禁止将 `.godot/` 引擎缓存纳入 Git 跟踪：{}",
-                godot_leaks.join("、")
             );
         }
 
@@ -1067,7 +778,6 @@ impl ProjectGitRepo {
             return Ok(CommitResult {
                 git_ref: GitRef::new(head, Some(record.branch.clone()), Some("no changes".into())),
                 changed_files: Vec::new(),
-                offloaded_assets,
                 created_commit: false,
             });
         }
@@ -1111,117 +821,8 @@ impl ProjectGitRepo {
         Ok(CommitResult {
             git_ref: GitRef::new(commit, Some(record.branch), Some(opts.message.clone())),
             changed_files,
-            offloaded_assets,
             created_commit: true,
         })
-    }
-
-    fn enforce_large_asset_policy(
-        &self,
-        worktree_dir: &Path,
-        policy: &LargeAssetPolicy,
-    ) -> Result<Vec<String>> {
-        if policy.mode == LargeAssetMode::Direct {
-            return Ok(Vec::new());
-        }
-        let lfs_active = self.repo_dir.join(".gitattributes").is_file()
-            && fs::read_to_string(self.repo_dir.join(".gitattributes"))
-                .map(|s| s.contains("filter=lfs"))
-                .unwrap_or(false)
-            && Self::is_git_lfs_available();
-
-        let mut offloaded = Vec::new();
-        let mut stack = vec![worktree_dir.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if ft.is_dir() {
-                    if matches!(
-                        name_str.as_ref(),
-                        ".git" | ".godot" | "_shared" | "_inputs" | "_tmp" | "node_modules"
-                    ) {
-                        continue;
-                    }
-                    stack.push(p);
-                    continue;
-                }
-                if !ft.is_file() || name_str.ends_with(ASSET_POINTER_SUFFIX) {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if meta.len() < policy.threshold_bytes {
-                    continue;
-                }
-                let rel = normalize_rel_path(
-                    &p.strip_prefix(worktree_dir).unwrap_or(&p).to_string_lossy(),
-                );
-                if matches!(rel.as_str(), ".gitignore" | ".gitattributes")
-                    || rel.starts_with(".ai-company/")
-                {
-                    continue;
-                }
-                let tracked_by_lfs = lfs_active && matches_any_glob(&rel, &policy.lfs_patterns);
-                match policy.mode {
-                    LargeAssetMode::GitLfsRequired => {
-                        ensure!(
-                            tracked_by_lfs,
-                            "大资源 `{rel}`（{} 字节）超过阈值且未匹配 Git LFS 规则",
-                            meta.len()
-                        );
-                    }
-                    LargeAssetMode::GitLfsOrArtifact if tracked_by_lfs => {
-                        // Handled cleanly by Git LFS filter.
-                    }
-                    LargeAssetMode::GitLfsOrArtifact | LargeAssetMode::ArtifactPointers => {
-                        let Some(artifacts_dir) = &self.artifacts_dir else {
-                            bail!(
-                                "大资源 `{rel}`（{} 字节）超过阈值，但既未启用 Git LFS 也未配置制品存储",
-                                meta.len()
-                            );
-                        };
-                        let store = ArtifactStore::new(artifacts_dir.clone())?;
-                        let art_ref = store.capture_file(worktree_dir, &rel)?;
-                        let pointer_rel = format!("{rel}{ASSET_POINTER_SUFFIX}");
-                        let pointer_abs = safe_join(worktree_dir, &pointer_rel)?;
-                        let pointer = AssetPointerFile {
-                            schema_version: 1,
-                            kind: "ai_company_artifact_pointer".into(),
-                            target_path: rel.clone(),
-                            artifact: art_ref,
-                        };
-                        write_json_atomic(&pointer_abs, &pointer)?;
-                        fs::remove_file(&p).with_context(|| {
-                            format!("替换大资源为制品指针时移除原文件失败：{rel}")
-                        })?;
-                        offloaded.push(rel);
-                    }
-                    LargeAssetMode::Direct => {}
-                }
-            }
-        }
-        Ok(offloaded)
-    }
-
-    fn list_staged_or_tracked_files(&self, dir: &Path) -> Result<Vec<String>> {
-        let out = run_git(dir, &["ls-files"])?;
-        Ok(out
-            .lines()
-            .map(normalize_rel_path)
-            .filter(|s| !s.is_empty())
-            .collect())
     }
 
     /// Non-destructive merge conflict and ownership pre-check using
@@ -1757,8 +1358,8 @@ impl ProjectGitRepo {
     /// downstream consumer:
     /// - Verifies authorization first (`PublishedOnly` blocks unaccepted drafts!).
     /// - Exports ONLY the committed files (NO `.git` folder, NO draft branches,
-    ///   NO `.godot/` cache).
-    /// - Smudges Git LFS objects if LFS is configured, and hydrates any
+    ///   only tracked files).
+    /// - Restores legacy file references for previously published revisions with
     ///   `.ai-asset.json` pointers from `ArtifactStore` with SHA-256 verification.
     pub fn reconstruct_commit(
         &self,
@@ -1773,7 +1374,7 @@ impl ProjectGitRepo {
 
         // Check out the single commit into a temporary detached worktree so Git
         // filters (including Git LFS smudge) run cleanly, then copy all tracked
-        // files (excluding `.git` and `.godot`) into `dest_dir`.
+        // files (excluding `.git`) into `dest_dir`.
         let temp_wt = self
             .admin_dir()
             .join("reconstruct_tmp")
@@ -1804,13 +1405,12 @@ impl ProjectGitRepo {
             &["worktree", "add", "--detach", &temp_wt_str, &sha],
         )?;
 
-        let lfs_smudged = temp_wt.join(".gitattributes").is_file()
-            && fs::read_to_string(temp_wt.join(".gitattributes"))
-                .map(|s| s.contains("filter=lfs"))
-                .unwrap_or(false)
-            && Self::is_git_lfs_available();
-
         let mut file_count = 0u64;
+        // Only v1 repositories wrote special pointers. Treat all new project files literally.
+        let legacy_pointers = fs::read(temp_wt.join(OWNERSHIP_REL_PATH))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<OwnershipPolicy>(&raw).ok())
+            .is_some_and(|policy| policy.schema_version == 1);
         let mut hydrated_assets = Vec::new();
         let artifact_store = match &self.artifacts_dir {
             Some(dir) => Some(ArtifactStore::new(dir.clone())?),
@@ -1828,7 +1428,7 @@ impl ProjectGitRepo {
                 }
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str == ".git" || name_str == ".godot" {
+                if name_str == ".git" {
                     continue;
                 }
                 let rel = normalize_rel_path(
@@ -1839,7 +1439,7 @@ impl ProjectGitRepo {
                     continue;
                 }
                 if ft.is_file() {
-                    if rel.ends_with(ASSET_POINTER_SUFFIX) {
+                    if legacy_pointers && rel.ends_with(ASSET_POINTER_SUFFIX) {
                         if let Ok(pointer) =
                             serde_json::from_slice::<AssetPointerFile>(&fs::read(&src)?)
                         {
@@ -1874,7 +1474,6 @@ impl ProjectGitRepo {
             dest_dir,
             file_count,
             hydrated_assets,
-            lfs_smudged,
         })
     }
 
@@ -2111,47 +1710,6 @@ impl ProjectGitRepo {
     }
 }
 
-pub fn godot_gitignore_content() -> String {
-    concat!(
-        "# Godot 4 engine caches (NEVER commit .godot/)\n",
-        ".godot/\n",
-        ".mono/\n",
-        "data_*/\n",
-        "*.translation\n\n",
-        "# Keep *.import and *.uid sidecars tracked so uid:// links stay consistent across branches!\n",
-        "!*.import\n",
-        "!*.uid\n\n",
-        "# AI Company runtime scratch & mounted reference directories\n",
-        "_shared/\n",
-        "_inputs/\n",
-        "_tmp/\n",
-        ".DS_Store\n",
-        "Thumbs.db\n"
-    )
-    .to_owned()
-}
-
-pub fn godot_gitattributes_content(policy: &LargeAssetPolicy, enable_lfs: bool) -> String {
-    let mut out = String::from(concat!(
-        "# Consistent line endings for Godot text scenes, resources, and scripts\n",
-        "* text=auto eol=lf\n",
-        "*.gd text eol=lf\n",
-        "*.tscn text eol=lf\n",
-        "*.tres text eol=lf\n",
-        "*.godot text eol=lf\n",
-        "*.import text eol=lf\n",
-        "*.uid text eol=lf\n",
-        "*.json text eol=lf\n"
-    ));
-    if enable_lfs && !policy.lfs_patterns.is_empty() {
-        out.push_str("\n# Binary / large assets managed by Git LFS\n");
-        for pat in &policy.lfs_patterns {
-            out.push_str(&format!("{pat} filter=lfs diff=lfs merge=lfs -text\n"));
-        }
-    }
-    out
-}
-
 pub fn validate_branch_name(branch: &str) -> Result<()> {
     ensure!(
         !branch.is_empty()
@@ -2201,18 +1759,6 @@ fn normalize_rel_path(raw: &str) -> String {
 
 fn normalize_prefix(raw: &str) -> String {
     normalize_rel_path(raw)
-}
-
-fn matches_any_glob(rel_path: &str, patterns: &[String]) -> bool {
-    let lower = rel_path.to_ascii_lowercase();
-    patterns.iter().any(|pat| {
-        let p = pat.trim().to_ascii_lowercase();
-        if let Some(ext) = p.strip_prefix("*.") {
-            lower.ends_with(&format!(".{ext}"))
-        } else {
-            lower == p
-        }
-    })
 }
 
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
@@ -2370,18 +1916,86 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         let store = ProjectStore::new(root.clone(), ProjectQuota::default()).unwrap();
-        let (layout, _, _) = store
-            .init_or_open("game_collab", Some("Collab Game"), Some("4.8"))
-            .unwrap();
+        let (layout, _, _) = store.init_or_open("team_collab", Some("Collab")).unwrap();
         let repo = ProjectGitRepo::from_layout(&layout).unwrap();
         (root, layout, repo)
     }
 
     #[test]
-    fn skeleton_first_parallel_modules_ownership_and_draft_isolation() {
+    fn only_legacy_commits_expand_stored_file_pointers() {
+        for version in [1, 2] {
+            let (root, layout, repo) = temp_project("compat");
+            let store = ArtifactStore::new(layout.artifacts_dir).unwrap();
+            fs::write(root.join("sample.bin"), [0, 1, 2]).unwrap();
+            let pointer = AssetPointerFile {
+                schema_version: 1,
+                kind: "ai_company_artifact_pointer".into(),
+                target_path: "sample.bin".into(),
+                artifact: store.capture_file(&root, "sample.bin").unwrap(),
+            };
+            let name = "sample.bin.ai-asset.json";
+            fs::write(
+                repo.repo_dir.join(name),
+                serde_json::to_vec(&pointer).unwrap(),
+            )
+            .unwrap();
+            let mut policy = OwnershipPolicy::default();
+            if version == 1 {
+                policy.schema_version = 1;
+            }
+            let baseline = repo.commit_custom_baseline(&policy, "initial").unwrap();
+            let dest = root.join("restored");
+            repo.reconstruct_commit(&baseline.commit, &dest, &ReconstructionAuth::PublishedOnly)
+                .unwrap();
+            assert_eq!(dest.join(name).exists(), version == 2);
+            assert_eq!(dest.join("sample.bin").exists(), version == 1);
+            if version == 1 {
+                assert_eq!(fs::read(dest.join("sample.bin")).unwrap(), [0, 1, 2]);
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn neutral_baseline_allows_team_defined_layout() {
+        let (root, _, repo) = temp_project("neutral");
+        let policy = OwnershipPolicy::default();
+        repo.commit_custom_baseline(&policy, "initial").unwrap();
+        assert!(!repo.repo_dir.join("team.txt").exists());
+        let wt = repo
+            .create_worktree(&WorktreeCreateOptions {
+                slot_id: "member".into(),
+                branch: "feature".into(),
+                owner_id: "member".into(),
+                base_ref: None,
+                allowed_prefixes: vec![],
+                allow_protected_paths: false,
+            })
+            .unwrap();
+        fs::write(wt.worktree_dir.join("team.txt"), "team choice").unwrap();
+        fs::create_dir_all(wt.worktree_dir.join("data_team")).unwrap();
+        fs::write(wt.worktree_dir.join("data_team/report.txt"), "ok").unwrap();
+        let result = repo
+            .commit_worktree(
+                "member",
+                &CommitWorktreeOptions {
+                    message: "choose layout".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(result.changed_files.contains(&"team.txt".to_owned()));
+        assert!(result
+            .changed_files
+            .contains(&"data_team/report.txt".to_owned()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parallel_modules_ownership_and_draft_isolation() {
         let (root, _layout, repo) = temp_project("parallel");
 
-        // Before baseline skeleton exists, parallel worktree creation MUST fail.
+        // Before baseline exists, parallel worktree creation MUST fail.
         let err = repo.create_worktree(&WorktreeCreateOptions {
             slot_id: "emp_a".into(),
             branch: "feat/player".into(),
@@ -2390,9 +2004,9 @@ mod tests {
             allowed_prefixes: vec!["scripts/player".into()],
             allow_protected_paths: false,
         });
-        assert!(err.is_err(), "must enforce baseline skeleton first");
+        assert!(err.is_err(), "must enforce baseline first");
 
-        // Initialize baseline skeleton on main.
+        // Initialize baseline on main.
         let mut module_owners = BTreeMap::new();
         module_owners.insert(
             "emp_a".into(),
@@ -2402,18 +2016,13 @@ mod tests {
             "emp_b".into(),
             vec!["scripts/hud".into(), "scenes/hud".into()],
         );
-        let skeleton = GodotSkeletonSpec {
-            project_name: "Collab RPG".into(),
-            godot_version_lock: "4.8".into(),
-            skeleton_owner: "tech_lead".into(),
-            large_asset_policy: LargeAssetPolicy {
-                mode: LargeAssetMode::Direct,
-                ..LargeAssetPolicy::default()
-            },
+        fs::write(repo.repo_dir.join("team.txt"), "initial").unwrap();
+        let policy = OwnershipPolicy {
+            protected_paths: vec!["team.txt".into(), OWNERSHIP_REL_PATH.into()],
             module_owners,
-            ..GodotSkeletonSpec::default()
+            ..Default::default()
         };
-        let baseline = repo.init_godot_skeleton(&skeleton).unwrap();
+        let baseline = repo.commit_custom_baseline(&policy, "initial").unwrap();
         assert_eq!(baseline.branch.as_deref(), Some("main"));
 
         // Spawn two parallel employee worktrees.
@@ -2438,32 +2047,29 @@ mod tests {
             })
             .unwrap();
 
-        // Ownership guard: emp_a cannot mutate protected `project.godot`.
+        // Ownership guard: emp_a cannot mutate protected `team.txt`.
         fs::write(
-            wt_a.worktree_dir.join("project.godot"),
+            wt_a.worktree_dir.join("team.txt"),
             "config_version=5\n; hacked\n",
         )
         .unwrap();
         let bad_commit = repo.commit_worktree(
             "emp_a_player",
             &CommitWorktreeOptions {
-                message: "try edit project.godot".into(),
+                message: "try edit team.txt".into(),
                 ..CommitWorktreeOptions::default()
             },
         );
-        assert!(
-            bad_commit.is_err(),
-            "protected project.godot edit must fail"
-        );
-        // Restore project.godot in emp_a's worktree.
-        run_git(&wt_a.worktree_dir, &["checkout", "--", "project.godot"]).unwrap();
+        assert!(bad_commit.is_err(), "protected team.txt edit must fail");
+        // Restore team.txt in emp_a's worktree.
+        run_git(&wt_a.worktree_dir, &["checkout", "--", "team.txt"]).unwrap();
 
-        // Both employees develop their own modules in parallel, plus `.godot/` cache
+        // Both employees develop their own modules in parallel, plus `_tmp/` cache
         // files that MUST never be tracked in Git.
         fs::create_dir_all(wt_a.worktree_dir.join("scripts/player")).unwrap();
-        fs::create_dir_all(wt_a.worktree_dir.join(".godot")).unwrap();
+        fs::create_dir_all(wt_a.worktree_dir.join("_tmp")).unwrap();
         fs::write(
-            wt_a.worktree_dir.join(".godot/uid_cache.bin"),
+            wt_a.worktree_dir.join("_tmp/scratch.bin"),
             b"local-cache-never-track",
         )
         .unwrap();
@@ -2482,10 +2088,7 @@ mod tests {
             )
             .unwrap();
         assert!(commit_a.created_commit);
-        assert!(!commit_a
-            .changed_files
-            .iter()
-            .any(|p| p.starts_with(".godot")));
+        assert!(!commit_a.changed_files.iter().any(|p| p.starts_with("_tmp")));
 
         fs::create_dir_all(wt_b.worktree_dir.join("scripts/hud")).unwrap();
         fs::write(
@@ -2546,17 +2149,17 @@ mod tests {
         assert_eq!(m2.status, MergeStatus::Merged);
         let merged_sha = m2.merged_commit.clone().unwrap();
 
-        // Tester reconstructs the published commit cleanly (no .git, no .godot).
+        // Tester reconstructs the published commit cleanly (no .git, no _tmp).
         let tester_dir = root.join("tester_clean");
         let rec = repo
             .reconstruct_commit(&merged_sha, &tester_dir, &ReconstructionAuth::PublishedOnly)
             .unwrap();
-        assert!(tester_dir.join("project.godot").is_file());
+        assert!(tester_dir.join("team.txt").is_file());
         assert!(tester_dir.join("scripts/player/hero.gd").is_file());
         assert!(tester_dir.join("scripts/hud/panel.gd").is_file());
         assert!(!tester_dir.join(".git").exists());
-        assert!(!tester_dir.join(".godot").exists());
-        assert!(rec.file_count >= 6);
+        assert!(!tester_dir.join("_tmp").exists());
+        assert!(rec.file_count >= 5);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2564,14 +2167,11 @@ mod tests {
     #[test]
     fn conflict_detection_resolution_and_rollback_modes() {
         let (root, _layout, repo) = temp_project("conflict");
-        let skeleton = GodotSkeletonSpec {
-            large_asset_policy: LargeAssetPolicy {
-                mode: LargeAssetMode::Direct,
-                ..LargeAssetPolicy::default()
-            },
-            ..GodotSkeletonSpec::default()
-        };
-        let baseline = repo.init_godot_skeleton(&skeleton).unwrap();
+        fs::create_dir_all(repo.repo_dir.join("scripts")).unwrap();
+        fs::write(repo.repo_dir.join("scripts/main.gd"), "initial").unwrap();
+        let baseline = repo
+            .commit_custom_baseline(&Default::default(), "initial")
+            .unwrap();
 
         let wt1 = repo
             .create_worktree(&WorktreeCreateOptions {
@@ -2701,149 +2301,6 @@ mod tests {
             .unwrap();
         assert_eq!(rst.resulting_commit, baseline.commit);
         assert_eq!(repo.resolve_rev("main").unwrap(), baseline.commit);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn large_asset_artifact_pointer_offload_and_hydration_roundtrip() {
-        let (root, _layout, repo) = temp_project("large_asset");
-        let skeleton = GodotSkeletonSpec {
-            large_asset_policy: LargeAssetPolicy {
-                mode: LargeAssetMode::ArtifactPointers,
-                threshold_bytes: 1024, // Low threshold for fast test
-                lfs_patterns: Vec::new(),
-            },
-            ..GodotSkeletonSpec::default()
-        };
-        repo.init_godot_skeleton(&skeleton).unwrap();
-
-        let wt = repo
-            .create_worktree(&WorktreeCreateOptions {
-                slot_id: "art_emp".into(),
-                branch: "feat/big_tex".into(),
-                owner_id: "art_emp".into(),
-                base_ref: None,
-                allowed_prefixes: vec!["assets".into()],
-                allow_protected_paths: false,
-            })
-            .unwrap();
-
-        fs::create_dir_all(wt.worktree_dir.join("assets/textures")).unwrap();
-        let mut big_png = b"\x89PNG\r\n\x1a\n".to_vec();
-        big_png.resize(8192, 0x5A);
-        fs::write(wt.worktree_dir.join("assets/textures/boss.png"), &big_png).unwrap();
-
-        let committed = repo
-            .commit_worktree(
-                "art_emp",
-                &CommitWorktreeOptions {
-                    message: "feat(art): add boss texture".into(),
-                    ..CommitWorktreeOptions::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(committed.offloaded_assets, vec!["assets/textures/boss.png"]);
-        assert!(committed
-            .changed_files
-            .contains(&"assets/textures/boss.png.ai-asset.json".to_owned()));
-
-        let mut mopts = MergeOptions::into_main("feat/big_tex");
-        mopts.publish_as = Some("art_v1".into());
-        let merged = repo.merge_branch(&mopts).unwrap();
-        assert_eq!(merged.status, MergeStatus::Merged);
-
-        let dest = root.join("hydrated_test");
-        let rec = repo
-            .reconstruct_commit(
-                merged.merged_commit.as_deref().unwrap(),
-                &dest,
-                &ReconstructionAuth::PublishedOnly,
-            )
-            .unwrap();
-        assert_eq!(rec.hydrated_assets, vec!["assets/textures/boss.png"]);
-        assert_eq!(
-            fs::read(dest.join("assets/textures/boss.png")).unwrap(),
-            big_png
-        );
-        assert!(!dest.join("assets/textures/boss.png.ai-asset.json").exists());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn git_lfs_tracks_large_binary_and_reconstructs_exact_bytes_when_installed() {
-        if !ProjectGitRepo::is_git_lfs_available() {
-            return;
-        }
-        let (root, _layout, repo) = temp_project("lfs");
-        let skeleton = GodotSkeletonSpec {
-            large_asset_policy: LargeAssetPolicy {
-                mode: LargeAssetMode::GitLfsRequired,
-                threshold_bytes: 1024,
-                ..LargeAssetPolicy::default()
-            },
-            ..GodotSkeletonSpec::default()
-        };
-        repo.init_godot_skeleton(&skeleton).unwrap();
-        let st = repo.status().unwrap();
-        assert!(st.git_lfs_configured);
-
-        let wt = repo
-            .create_worktree(&WorktreeCreateOptions {
-                slot_id: "lfs_art".into(),
-                branch: "feat/lfs-tex".into(),
-                owner_id: "lfs_art".into(),
-                base_ref: None,
-                allowed_prefixes: vec!["assets".into()],
-                allow_protected_paths: false,
-            })
-            .unwrap();
-        fs::create_dir_all(wt.worktree_dir.join("assets")).unwrap();
-        let mut payload = b"\x89PNG\r\n\x1a\n".to_vec();
-        payload.resize(4096, 0xAB);
-        fs::write(wt.worktree_dir.join("assets/lfs_hero.png"), &payload).unwrap();
-
-        let committed = repo
-            .commit_worktree(
-                "lfs_art",
-                &CommitWorktreeOptions {
-                    message: "feat(art): add LFS-tracked texture".into(),
-                    ..CommitWorktreeOptions::default()
-                },
-            )
-            .unwrap();
-        assert!(committed.offloaded_assets.is_empty());
-
-        // Verify Git stored an LFS pointer inside the object database, not raw blob.
-        let raw_blob = run_git(
-            repo.repo_dir(),
-            &[
-                "show",
-                &format!("{}:assets/lfs_hero.png", committed.git_ref.commit),
-            ],
-        )
-        .unwrap();
-        assert!(
-            raw_blob.contains("git-lfs.github.com/spec/v1"),
-            "expected LFS pointer in git object db, got: {raw_blob}"
-        );
-
-        let mut mopts = MergeOptions::into_main("feat/lfs-tex");
-        mopts.publish_as = Some("lfs_v1".into());
-        let merged = repo.merge_branch(&mopts).unwrap();
-        assert_eq!(merged.status, MergeStatus::Merged);
-
-        let dest = root.join("lfs_reconstruct");
-        let rec = repo
-            .reconstruct_commit(
-                merged.merged_commit.as_deref().unwrap(),
-                &dest,
-                &ReconstructionAuth::PublishedOnly,
-            )
-            .unwrap();
-        assert!(rec.lfs_smudged);
-        assert_eq!(fs::read(dest.join("assets/lfs_hero.png")).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&root);
     }

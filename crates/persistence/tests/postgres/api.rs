@@ -401,6 +401,39 @@ async fn employee_harness_round_trip() {
         let lead = &clients[0];
         let a = &clients[1];
         let b = &clients[2];
+        let plans = "/employee/v1/plans";
+        let draft = json!({"request_id":uuid::Uuid::new_v4(),"title":"提醒本人","due_at":"2020-01-01T00:00:00Z"});
+        let personal = lead.post(plans, "", draft.clone()).await;
+        assert_eq!(lead.post(plans, "", draft.clone()).await, personal);
+        let mut changed = draft;
+        changed["title"] = json!("不同内容");
+        lead.request("POST", plans, "", None, changed, 409).await;
+        db.advance_plans().await.unwrap();
+        assert_eq!(lead.get(plans).await[0]["state"], "due");
+        assert_eq!(a.get(plans).await, json!([]));
+        let id = personal["id"].as_str().unwrap();
+        a.request(
+            "POST",
+            &format!("{plans}/{id}/cancel"),
+            "",
+            None,
+            json!({}),
+            404,
+        )
+        .await;
+        lead.post(
+            &format!("{plans}/{id}/complete"),
+            "",
+            json!({"note":"已记录"}),
+        )
+        .await;
+        assert_eq!(lead.get(plans).await[0]["note"], "已记录");
+        assert!(
+            ai_company_application::runtime::RuntimeStore::ready_agents(db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let calendar = "/employee/v1/meetings";
         let invite = lead
             .post(
@@ -659,6 +692,188 @@ async fn immutable_requirement_versions_and_manual_brief_scope() {
         member
             .request("GET", &format!("{path}/brief"), "", None, Value::Null, 404)
             .await;
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn duties_and_initiative_use_different_scopes() {
+    async fn check(db: &Database) {
+        let store = Arc::new(db.clone());
+        let app = management(store.clone())
+            .merge(ai_company_api::employee_tools(store.clone()))
+            .merge(ai_company_api::owner_tasks(store));
+        let owner = Client {
+            app: app.clone(),
+            token: db.init_owner("owner").await.unwrap(),
+        };
+        let org = owner
+            .post("company", "init", json!({"name":"Office","root_name":"HQ"}))
+            .await;
+        let role = owner
+            .post(
+                "positions",
+                "role",
+                json!({"title":"analyst","responsibilities":["organize facts"]}),
+            )
+            .await;
+        let other = owner
+            .post("positions", "other", json!({"title":"operator"}))
+            .await;
+        let mut staff = vec![];
+        let mut lead = None;
+        for (name, position) in [("head", &role), ("one", &role), ("two", &other)] {
+            let hire=owner.post("agents",name,json!({"name":name,"personality":format!("private-{name}"),"assignment":{
+            "department_id":org["root_department"]["id"],"position_id":position["id"],"manager_employment_id":lead}})).await;
+            let id = hire["current"]["id"].as_str().unwrap().to_owned();
+            if lead.is_none() {
+                lead = Some(id.clone());
+            }
+            let token = owner
+                .post(
+                    &format!("employments/{id}/tokens"),
+                    &format!("token-{name}"),
+                    json!({}),
+                )
+                .await;
+            staff.push(Client {
+                app: app.clone(),
+                token: token["token"].as_str().unwrap().into(),
+            });
+        }
+        let lead = lead.unwrap();
+        let path = format!("/owner/v1/employments/{lead}/work-profile");
+        let profile = staff[0].get("/employee/v1/me").await;
+        assert_eq!(profile["direct_reports"], 2);
+        assert_eq!(profile["responsibilities"][0], "organize facts");
+        let input = json!({"position_id":role["id"],
+        "duty":{"version":0,"cadence":"daily","local_time":"00:00","automatic":true,"description":"prepare summary"},
+        "initiative":{"version":0,"cadence":"daily","local_time":"00:00","automatic":true,"description":"likes to explore"}});
+        let profile = owner
+            .request("PUT", &path, "", None, input.clone(), 200)
+            .await;
+        assert_eq!(profile["initiative"]["version"], 1);
+        owner
+            .request("PUT", &path, "", None, input.clone(), 409)
+            .await;
+        let peer = staff[1].get("/employee/v1/me").await;
+        assert_eq!(peer["duty"]["description"], "prepare summary");
+        assert_eq!(peer["initiative"]["cadence"], "off");
+        assert!(!peer.to_string().contains("private-head"));
+        assert_eq!(
+            staff[2].get("/employee/v1/me").await["duty"]["cadence"],
+            "off"
+        );
+        let (a, b) = tokio::join!(db.advance_plans(), db.advance_plans());
+        a.unwrap();
+        b.unwrap();
+        let work = "/employee/v1/work";
+        assert_eq!(staff[2].get(work).await, Value::Null);
+        for member in &staff[..2] {
+            let job = member.get(work).await;
+            assert_eq!(job["assignment"]["source"], "duty");
+            assert_eq!(job["assignment"]["title"], "prepare summary");
+            let plan_id = job["assignment"]["plan_id"].as_str().unwrap();
+            for action in ["cancel", "idle"] {
+                member
+                    .request(
+                        "POST",
+                        &format!("/employee/v1/plans/{plan_id}/{action}"),
+                        "",
+                        None,
+                        json!({}),
+                        403,
+                    )
+                    .await;
+            }
+            assert!(!job["actions"].as_array().unwrap().contains(&json!("idle")));
+            let reply = format!("{work}/{}", job["id"].as_str().unwrap());
+            member
+                .request(
+                    "POST",
+                    &reply,
+                    "",
+                    None,
+                    json!({"step":0,"decision":{"action":"idle"}}),
+                    422,
+                )
+                .await;
+            member
+                .post(
+                    &reply,
+                    "",
+                    json!({"step":0,"decision":{"action":"done","progress":"written"}}),
+                )
+                .await;
+        }
+        db.advance_plans().await.unwrap();
+        let opt = staff[0].get(work).await;
+        assert_eq!(opt["assignment"]["source"], "initiative");
+        assert_eq!(
+            opt["coordination"]["my_profile"]["initiative"]["description"],
+            "likes to explore"
+        );
+        assert_eq!(opt["assignment"]["previous_note"], Value::Null);
+        assert_eq!(staff[1].get(work).await, Value::Null);
+        // An unused slot expires overnight. It doesn't become work owed today.
+        sqlx::query("UPDATE employee_plans SET plan_day=plan_day-1 WHERE closed_at IS NULL")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.advance_plans().await.unwrap();
+        let today = staff[0].get(work).await;
+        assert_ne!(today["id"], opt["id"]);
+        assert_eq!(today["assignment"]["source"], "initiative");
+        // Work that arrives after the optional slot was queued takes precedence.
+        let alarm = staff[0]
+            .post(
+                "/employee/v1/plans",
+                "",
+                json!({
+                    "request_id":uuid::Uuid::new_v4(),"title":"Check handoff",
+                    "due_at":"2001-01-01T00:00:00Z","automatic":true
+                }),
+            )
+            .await;
+        db.advance_plans().await.unwrap();
+        assert_eq!(
+            staff[0].get(work).await["assignment"]["plan_id"],
+            alarm["id"]
+        );
+        staff[0]
+            .post(
+                &format!(
+                    "/employee/v1/plans/{}/complete",
+                    alarm["id"].as_str().unwrap()
+                ),
+                "",
+                json!({}),
+            )
+            .await;
+        assert_eq!(staff[0].get(work).await["id"], today["id"]);
+        let reply = format!("{work}/{}", today["id"].as_str().unwrap());
+        let idle = json!({"step":0,"decision":{"action":"idle"}});
+        staff[1]
+            .request("POST", &reply, "", None, idle.clone(), 409)
+            .await;
+        staff[0].post(&reply, "", idle.clone()).await;
+        staff[0].request("POST", &reply, "", None, idle, 409).await;
+        db.advance_plans().await.unwrap();
+        assert_eq!(staff[0].get(work).await, Value::Null);
+        let plans = staff[0].get("/employee/v1/plans").await;
+        let plans = plans.as_array().unwrap();
+        assert_eq!(plans.len(), 4);
+        assert_eq!(plans.iter().filter(|p| p["state"] == "obsolete").count(), 1);
+        assert_eq!(plans.iter().filter(|p| p["state"] == "idle").count(), 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_records WHERE action='work_profile.update'"
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            1
+        );
     }
     with_db(check).await;
 }

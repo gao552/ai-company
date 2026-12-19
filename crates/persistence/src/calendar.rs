@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{postgres::PgRow, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-fn decode(row: PgRow) -> WorkPolicy {
+pub(super) fn decode(row: PgRow) -> WorkPolicy {
     WorkPolicy {
         version: row.get("version"),
         weekdays: row.get("weekdays"),

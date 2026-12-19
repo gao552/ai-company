@@ -1,13 +1,10 @@
-"""Role-only onboarding. Only public subject names reach the reference service."""
+"""Role-only onboarding. Employees choose topics without a mandatory external service."""
 import json
 import os
-import re
 import secrets
 import subprocess
 import tempfile
 import threading
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
 from uuid import UUID
 
 
@@ -16,37 +13,18 @@ class TrainingError(Exception):
 
 
 def subjects(role, ask):
-    answer = ask('提取五个相关专业概念的英文维基百科词条名。只用公开学科术语，不含姓名、项目名或内部信息。返回 {"topics":["..."]}', {"role": role})
+    answer = ask('根据岗位自行选择需要掌握的主题。返回 {"topics":["..."]}', {"role": role})
     topics = answer.get("topics", [])
     if not isinstance(topics, list):
         raise TrainingError("学习主题格式错误，请重试")
-    names = [v.strip() for v in topics if isinstance(v, str) and re.fullmatch(r"[A-Za-z][A-Za-z ()-]{2,55}", v)]
+    names = [v.strip() for v in topics if isinstance(v, str) and 1 <= len(v.strip()) <= 80 and "\0" not in v]
     return list(dict.fromkeys(names))[:6]
 
 
-def references(topics):
+def learning_topics(topics):
     if len(topics) < 2:
-        raise TrainingError("可用的公开学习主题不足，请重试")
-    query = urlencode(dict(action="query", format="json", prop="extracts", explaintext=1,
-                           exintro=1, exlimit=10, redirects=1, titles="|".join(topics)))
-    request = Request("https://en.wikipedia.org/w/api.php?" + query,
-                      headers={"User-Agent": "CompanyRoleLab/1.0 (local educational research)"})
-    try:
-        with urlopen(request, timeout=15) as response:
-            pages = json.loads(response.read(600000))["query"]["pages"]
-    except (OSError, KeyError, ValueError, TypeError) as exc:
-        raise TrainingError("在线学习资料读取失败，请检查网络后重试") from exc
-    docs = []
-    for page in pages.values():
-        text = " ".join(page.get("extract", "").split())
-        if len(text) < 150 or "may refer to:" in text:
-            continue
-        title = page["title"]
-        docs.append(dict(id=len(docs)+1, title=title, text=text[:2300],
-                         url="https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"), safe="()")))
-    if len(docs) < 2:
-        raise TrainingError("未能读取至少两篇有效资料，暂不上岗，请重试")
-    return docs
+        raise TrainingError("请选取至少两个不同的岗位学习主题")
+    return [dict(id=i, title=name) for i, name in enumerate(topics, 1)]
 
 
 def model_turn(exe, env, stop, instruction, material):
@@ -86,11 +64,10 @@ def field(obj, key, limit=400):
 
 
 def study(role, ask, update):
-    update(stage="查阅岗位资料")
-    docs = references(subjects(role, ask))
-    sources = [{k: d[k] for k in ("title", "url", "id")} for d in docs]
-    update(stage="学习概念与正反案例", sources=sources)
-    result = ask("""基于资料归纳岗位知识和三个可验证的质量标准。同一场景对比正反例，用中文概述并标注来源编号，覆盖至少两篇。
+    update(stage="选择岗位学习主题")
+    docs = learning_topics(subjects(role, ask))
+    update(stage="学习概念与正反案例", sources=docs)
+    result = ask("""围绕自选主题归纳岗位知识和三个可验证的质量标准。同一场景对比正反例，标注对应的主题编号 source，覆盖至少两个主题。不要虚构引用。
 返回 {"purpose":"岗位定位","concepts":"核心概念与联系","standards":[{"name":"维度","good":"好例与原因","bad":"差例与原因","check":"检查方法","source":1}]}。""",
                  {"role": role, "readings": docs})
     standards = []
@@ -98,10 +75,10 @@ def study(role, ask, update):
         entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
         source = item.get("source")
         if type(source) is not int or not 1 <= source <= len(docs) or entry["good"] == entry["bad"]:
-            raise TrainingError("案例或来源编号无效，请重新学习")
+            raise TrainingError("案例或主题编号无效，请重新学习")
         standards.append(dict(entry, source=source))
     if not 3 <= len(standards) <= 5 or len({x["name"] for x in standards}) != len(standards) or len({x["source"] for x in standards}) < 2:
-        raise TrainingError("需要至少三个不同维度，且能对应两篇以上资料")
+        raise TrainingError("需要至少三个不同维度，且能对应至少两个主题")
     book = dict(purpose=field(result, "purpose", 600), concepts=field(result, "concepts", 900), standards=standards)
     update(stage="生成独立考题", handbook=book)
     questions = ask("""按手册顺序，针对每个标准各出一道新情境辨别题。每题写同一需求的两份具体方案，一份合格，一份有隐蔽缺陷。不得复用手册例子，不出现评价词、标签或答案暗示。各字段限120字。返回 {"cases":[{"good":"方案","bad":"方案","reason":"缺陷及如何修正"}]}。""",

@@ -28,13 +28,38 @@ class LabPersistenceTest(unittest.TestCase):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 ctx = json.loads(body["messages"][1]["content"])
                 purpose = ctx.get("purpose", "meeting")
-                if purpose == "plan":
+                if purpose == "agenda":
+                    assignment = json.loads(ctx["assignment"])
+                    profile = ctx["coordination"]["my_profile"]
+                    assert profile["initiative"]["description"] == "独立安排工作"
+                    if assignment["source"] == "initiative":
+                        assert "idle" in body["messages"][0]["content"]
+                        result = json.dumps({"action": "idle"})
+                    else:
+                        assert assignment["title"] == "整理公开资料"
+                        result = json.dumps({"action": "done", "progress": "私有例行笔记"})
+                elif ctx.get("dialogue") == "invite":
+                    result = json.dumps({"action": "accept", "progress": "可以答复"})
+                elif ctx.get("dialogue") == "speak":
+                    result = json.dumps({"action": "resolved", "progress": "交接范围已明确"})
+                elif purpose == "plan" and not ctx["checkpoint"]:
+                    result = json.dumps({
+                        "action": "schedule", "plan": {"title": "仅本人可读的计划内容", "after_minutes": 30},
+                        "progress": "已安排跟进",
+                    })
+                elif purpose == "plan" and not ctx["coordination"]["decisions"]:
+                    result = json.dumps({
+                        "action": "meet", "topic": "核对交接范围",
+                        "invitees": [ctx["coordination"]["colleagues"][0]["id"]],
+                        "progress": "待确认范围",
+                    })
+                elif purpose == "plan":
                     result = json.dumps({
                         "packages": [{
-                            "owner": {"vacancy": "Godot 主程"},
-                            "objective": "搭建最小可运行 Godot 工程骨架",
+                            "owner": {"vacancy": "项目负责人"},
+                            "objective": "编写项目说明",
                             "criteria": "主场景无头启动通过",
-                            "brief": {"refs": ["part0"], "outputs": ["project.godot"], "checks": []},
+                            "brief": {"refs": ["part0"], "outputs": ["notes.txt"], "checks": []},
                         }]
                     })
                 else:
@@ -61,7 +86,7 @@ class LabPersistenceTest(unittest.TestCase):
                 time.sleep(0.2)
             self.fail("timed out waiting for lab condition")
 
-        pid = "godot_persist_demo"
+        pid = "team_persist_demo"
         with patch.dict(os.environ, {"AI_COMPANY_PROJECTS_ROOT": str(projects_tmp)}), \
                 patch.object(room, "GATEWAY", f"http://127.0.0.1:{gateway.server_port}/"), \
                 patch.object(room, "load_hhh_key", return_value=""):
@@ -70,7 +95,7 @@ class LabPersistenceTest(unittest.TestCase):
 
             # 1. Start persistent project & run opening meeting
             lab1.speak({
-                "text": "开发一款 2D Godot 动作原型",
+                "text": "完成协作演示",
                 "departments": "程序部，美术部",
                 "harness": "off",
                 "project_id": pid,
@@ -79,23 +104,49 @@ class LabPersistenceTest(unittest.TestCase):
 
             # 2. Release root task -> persists requirement, task tree & triggers plan/hiring request
             lab1.release({
-                "goal": "搭建 Godot 4.8 动作原型",
-                "requirement": "搭建 Godot 4.8 主场景与最小逻辑脚本",
-                "outputs": "project.godot",
+                "goal": "编写说明",
+                "requirement": "撰写协作说明",
+                "outputs": "notes.txt",
                 "criteria": "无头导入与主场景运行通过",
             })
-            wait_for(lambda: len(lab1.snapshot()["tasks"]) >= 1)
+            # Once the only guest resolves the question, planning resumes without
+            # a chair call. A closed calendar and the conclusion survive restart.
+            wait_for(lambda: bool(lab1.snapshot()["requests"]))
             snap_before = lab1.snapshot()
+            self.assertEqual(len(snap_before["plans"]), 1)
+            self.assertIsNone(snap_before["plans"][0]["ready"])
+            self.assertNotIn("仅本人可读的计划内容", json.dumps(snap_before, ensure_ascii=False))
+            self.assertEqual(len(snap_before["dialogues"]), 1)
+            dialogue = snap_before["dialogues"][0]
+            self.assertIn("交接范围已明确", dialogue["conclusion"])
+            self.assertTrue(dialogue["closed"])
+            self.assertEqual(snap_before["meetings"], [])
+            turns = [j["dialogue_round"] for j in snap_before["jobs"] if j["meeting_id"] == dialogue["id"]]
+            self.assertEqual(turns, [0, 1])
+            # Daily duty and optional initiative are separate. Only the latter can idle.
+            actor = next(e for e in lab1.people if e != lab1.director)
+            current = lab1.command("/work-profile", {"employee": actor})
+            schedule = dict(version=0, cadence="daily", local_time="00:00", automatic=True)
+            lab1.command("/work-profile", {"employee": actor, "profile": {
+                "position_id": current["position_id"],
+                "duty": dict(schedule, description="整理公开资料"),
+                "initiative": dict(schedule, description="独立安排工作"),
+            }})
+            wait_for(lambda: any(p["outcome"] == "idle" for p in lab1.snapshot()["plans"]))
+            snap_before = lab1.snapshot()
+            self.assertEqual({p["source"]:p["outcome"] for p in snap_before["plans"] if p["actor"] == actor},
+                             {"duty":"done", "initiative":"idle"})
+            self.assertNotIn("私有例行笔记", json.dumps(snap_before, ensure_ascii=False))
             root_task_id = snap_before["tasks"][0]["id"]
             people_before = dict(snap_before["people"])
             project_root = Path(snap_before["project_root"])
 
             # 3. Populate durable layers + rebuildable cache layers
-            (project_root / "repo" / "project.godot").write_text("config_version=5\n", encoding="utf-8")
+            (project_root / "repo" / "notes.txt").write_text("config_version=5\n", encoding="utf-8")
             wt_dev = project_root / "worktrees" / "dev1"
-            (wt_dev / ".godot").mkdir(parents=True, exist_ok=True)
+            (wt_dev / ".local").mkdir(parents=True, exist_ok=True)
             (wt_dev / "player.gd").write_text("extends Node2D\n", encoding="utf-8")
-            (wt_dev / ".godot" / "cache.bin").write_bytes(b"\x01" * 2048)
+            (wt_dev / ".local" / "cache.bin").write_bytes(b"\x01" * 2048)
             (project_root / "artifacts" / "hero.png").write_bytes(b"\x89PNG" + b"\x00" * 512)
             (project_root / "releases" / "demo.pck").write_bytes(b"GDPC" + b"\x00" * 512)
             (project_root / "cache" / "tmp" / "scratch.tmp").write_bytes(b"X" * 4096)
@@ -105,17 +156,14 @@ class LabPersistenceTest(unittest.TestCase):
 
             # Verify rebuildable cache/tmp was cleaned while all durable layers survived
             self.assertFalse((project_root / "cache" / "tmp" / "scratch.tmp").exists())
-            self.assertEqual((project_root / "repo" / "project.godot").read_text(encoding="utf-8"), "config_version=5\n")
+            self.assertEqual((project_root / "repo" / "notes.txt").read_text(encoding="utf-8"), "config_version=5\n")
             self.assertEqual((wt_dev / "player.gd").read_text(encoding="utf-8"), "extends Node2D\n")
             self.assertEqual(len((project_root / "artifacts" / "hero.png").read_bytes()), 516)
             self.assertEqual(len((project_root / "releases" / "demo.pck").read_bytes()), 516)
             self.assertTrue((project_root / "state" / "pgdata" / "PG_VERSION").is_file())
             self.assertTrue((project_root / "state" / "lab_session.json").is_file())
 
-            # 5. Also verify optional deep engine cache cleanup (.godot/) preserves source
-            clean_report = lab1.clean_cache(pid, include_engine_caches=True)
-            self.assertEqual(clean_report["pruned_engine_caches"], 1)
-            self.assertFalse((wt_dev / ".godot").exists())
+            self.assertTrue((wt_dev / ".local" / "cache.bin").is_file())
             self.assertTrue((wt_dev / "player.gd").is_file())
 
             # 6. Restart with a brand-new Lab instance and reconnect to the same project!
@@ -132,10 +180,13 @@ class LabPersistenceTest(unittest.TestCase):
             self.assertEqual(snap_after["people"], people_before)
             self.assertEqual(snap_after["tasks"][0]["id"], root_task_id)
             self.assertEqual(len(snap_after["rounds"]), 1)
-            self.assertIn("2D Godot", snap_after["requirement"] + snap_after["rounds"][0]["text"])
+            self.assertEqual(snap_after["plans"], snap_before["plans"])
+            self.assertEqual(snap_after["dialogues"], [dialogue])
+            self.assertEqual(snap_after["meetings"], [])
+            self.assertIn("协作演示", snap_after["requirement"] + snap_after["rounds"][0]["text"])
 
             # Durable source/assets remain readable after reconnect
-            self.assertEqual((project_root / "repo" / "project.godot").read_text(encoding="utf-8"), "config_version=5\n")
+            self.assertEqual((project_root / "repo" / "notes.txt").read_text(encoding="utf-8"), "config_version=5\n")
             self.assertEqual((project_root / "artifacts" / "hero.png").read_bytes()[:4], b"\x89PNG")
 
 

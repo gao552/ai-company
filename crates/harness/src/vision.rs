@@ -1,7 +1,9 @@
+use anyhow::{anyhow, ensure};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{imageops, ImageReader, RgbaImage};
 use resvg::{tiny_skia, usvg};
 use serde_json::{json, Value};
+use std::{fs, path::Path};
 use std::{
     io::Cursor,
     sync::{Arc, LazyLock},
@@ -109,4 +111,41 @@ pub fn preview(source: &str, args: &Value) -> Result<Value, &'static str> {
         json!({"width":width,"height":height,"preview_width":ow,"preview_height":oh,
         "url":format!("data:image/png;base64,{}",STANDARD.encode(png))}),
     )
+}
+
+pub fn render_svg_to_png_file(svg_source: &str, out_png: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = out_png.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let rendered = preview(svg_source, &serde_json::json!({}))
+        .map_err(|e| anyhow!("SVG preview failed: {e}"))?;
+    let url = rendered["url"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing preview data url"))?;
+    let b64 = url
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(|| anyhow!("invalid preview data url"))?;
+
+    let bytes = STANDARD.decode(b64)?;
+    fs::write(out_png, bytes)?;
+    Ok(())
+}
+
+pub fn read_image_as_runtime_image(path: &Path) -> anyhow::Result<crate::runtime::RuntimeImage> {
+    let bytes = fs::read(path)?;
+    ensure!(bytes.len() <= 8 * 1024 * 1024, "preview image too large");
+    let mime_type = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    Ok(crate::runtime::RuntimeImage {
+        mime_type: mime_type.into(),
+        base64_data: STANDARD.encode(bytes),
+    })
 }

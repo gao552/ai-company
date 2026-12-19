@@ -1,10 +1,12 @@
 //! SQLx/PostgreSQL 持久化实现。
 
+mod agenda;
 mod approval;
 mod autonomous;
 mod calendar;
 mod credentials;
 mod delivery;
+mod dialogue;
 mod document;
 mod employee;
 mod meeting;
@@ -13,6 +15,7 @@ mod message;
 mod repository;
 mod runtime;
 mod task;
+mod work_profile;
 
 pub use repository::PgOrganization;
 

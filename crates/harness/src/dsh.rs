@@ -15,13 +15,11 @@ use crate::{
     acp::{AcpLaunchSpec, AcpPool},
     artifact_store::{ArtifactStore, CaptureOptions},
     git_repo::{CommitWorktreeOptions, ProjectGitRepo, ReconstructionAuth, WorktreeCreateOptions},
-    godot,
     process_guard::ProcessTreeGuard,
     runtime::{
         AgentRuntime, CapabilityTier, EventCallback, InputMount, RuntimeEvent, RuntimeOutcome,
         RuntimeRequest, RuntimeSession, RuntimeStepUsage,
     },
-    toolchain::ToolchainRegistry,
     win_acl, Files,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -74,7 +72,6 @@ pub struct DshHarness {
     config: DshConfig,
     no_tools_acp: OnceCell<AcpTierPool>,
     read_only_acp: OnceCell<AcpTierPool>,
-    toolchain: OnceCell<ToolchainRegistry>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -404,7 +401,6 @@ impl DshHarness {
             config,
             no_tools_acp: OnceCell::new(),
             read_only_acp: OnceCell::new(),
-            toolchain: OnceCell::new(),
         })
     }
 
@@ -458,30 +454,6 @@ impl DshHarness {
             }
         }
         ProjectGitRepo::discover_initialized_for_worktrees(&self.config.workspace_root)
-    }
-
-    /// Lazily discover and cache verified local tools (e.g. Godot) for employee
-    /// execution. Fails closed if the operator explicitly set `RUNTIME_GODOT_EXE`
-    /// or `RUNTIME_GODOT_VERSION` and no matching binary is available.
-    pub async fn resolve_toolchain(&self) -> Result<&ToolchainRegistry> {
-        self.toolchain
-            .get_or_try_init(|| async {
-                let mut reg = ToolchainRegistry::default();
-                let explicit_godot = env::var("RUNTIME_GODOT_EXE")
-                    .ok()
-                    .or_else(|| env::var("RUNTIME_TOOL_GODOT_PATH").ok())
-                    .is_some_and(|v| !v.trim().is_empty());
-                let explicit_ver = env::var("RUNTIME_GODOT_VERSION")
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty());
-                match godot::discover_godot(None, &[], None).await {
-                    Ok(inst) => reg.register(inst.to_tool_spec()),
-                    Err(err) if explicit_godot || explicit_ver => return Err(err),
-                    Err(_) => {}
-                }
-                Ok(reg)
-            })
-            .await
     }
 
     fn build_provider_patch_section(&self, include_acp: bool) -> Result<String> {
@@ -875,12 +847,12 @@ impl DshHarness {
         req: RuntimeRequest<'_>,
         on_event: EventCallback<'_>,
     ) -> Result<RuntimeOutcome> {
-        // If an initialized Git project repository with a baseline skeleton is
+        // If an initialized Git project repository with a baseline commit is
         // present and this job does not yet have a worktree, allocate an
         // isolated per-job branch & `git worktree` instead of a bare directory.
         if req.workspace_dir.is_none() && session.workspace_dir.is_none() {
             if let Some(repo) = self.git_repo(Some(session)) {
-                if repo.require_baseline_skeleton(None).is_ok() {
+                if repo.require_baseline(None).is_ok() {
                     let short_id: String = req
                         .job_id
                         .chars()
@@ -913,7 +885,6 @@ impl DshHarness {
         }
 
         let (base_dir, ws_dir, tmp_dir, dsh_home_dir) = self.prepare_exec_dirs(session, &req)?;
-        let toolchain = self.resolve_toolchain().await?;
         session.backend = "dsh".into();
         session.workspace_dir = Some(ws_dir.to_string_lossy().into_owned());
         session.home_dir = Some(dsh_home_dir.to_string_lossy().into_owned());
@@ -1071,15 +1042,10 @@ impl DshHarness {
                 full.push_str("\n\n当前任务已授权物化的上游制品/目录输入位于工作目录（只读参考，不会被当作本任务交付物自动提交）：");
                 full.push_str(&mounted_inputs.join("；"));
             }
-            if let Some(tools_note) = toolchain.prompt_summary() {
-                full.push_str("\n\n");
-                full.push_str(&tools_note);
-            }
             full.push_str(
                 "\n\n运行约定：\n\
-                 1. 在当前工作目录内完成项目文件产出与自检；临时文件、渲染中间产物及浏览器临时目录请写入环境变量 `$env:TEMP` / `TEMP` 指定的独立临时目录，不要写其他员工目录或系统目录。\n\
-                 2. 需要查看渲染图或视觉自检时，请在同一轮并行调用 `read_image` 一次查看整图与各关键局部，或先将多张局部裁图拼为一张网格对比图后单次查看；先汇总本轮发现的全部问题再集中修改，避免逐张串行看图或每改一处就重复渲染看图。\n\
-                 3. 最终回复请严格按上述要求返回纯 JSON（不要使用 Markdown 代码块包裹）。",
+                 1. 在当前工作目录内完成项目文件产出与自检；临时文件请写入环境变量 `$env:TEMP` / `TEMP` 指定的独立临时目录，不要写其他员工目录或系统目录。\n\
+                 2. 最终回复请严格按上述要求返回纯 JSON（不要使用 Markdown 代码块包裹）。",
             );
             full
         };
@@ -1130,9 +1096,6 @@ impl DshHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for (k, v) in toolchain.employee_env() {
-            cmd.env(k, v);
-        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1292,8 +1255,7 @@ impl DshHarness {
         session.latest_manifest_id = Some(manifest.manifest_id.clone());
         session.latest_manifest = Some(manifest.to_ref());
         // If this job runs in a managed Git worktree, checkpoint its changes
-        // onto the job's private draft branch (enforcing `.godot/` hygiene &
-        // `project.godot` skeleton ownership).
+        // onto the job's private draft branch under the repository policy.
         if let Some(slot_id) = session.git_slot_id.as_deref() {
             if let Some(repo) = self.git_repo(Some(session)) {
                 let commit_res = repo
@@ -1305,7 +1267,6 @@ impl DshHarness {
                             author_email: None,
                             allow_empty: false,
                             enforce_ownership: true,
-                            enforce_godot_hygiene: true,
                         },
                     )
                     .context("提交工作副本分支检查点失败")?;
@@ -1695,12 +1656,7 @@ impl AgentRuntime for DshHarness {
 
     async fn preflight(&self) -> Result<Value> {
         let report = self.preflight_report().await?;
-        let toolchain = self.resolve_toolchain().await?;
-        let mut value = serde_json::to_value(report)?;
-        if !toolchain.is_empty() {
-            value["tools"] = serde_json::to_value(&toolchain.tools)?;
-        }
-        Ok(value)
+        Ok(serde_json::to_value(report)?)
     }
 
     async fn run(
@@ -1955,105 +1911,6 @@ pub fn unwrap_json_response(raw: &str) -> Option<String> {
         rest = &body_rest[end + 3..];
     }
     best
-}
-
-pub fn render_svg_to_png_file(svg_source: &str, out_png: &Path) -> Result<()> {
-    if let Some(parent) = out_png.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if render_svg_with_browser(svg_source, out_png).is_ok() && out_png.is_file() {
-        return Ok(());
-    }
-    let rendered = crate::vision::preview(svg_source, &serde_json::json!({}))
-        .map_err(|e| anyhow!("SVG preview fallback failed: {e}"))?;
-    let url = rendered["url"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing preview data url"))?;
-    let b64 = url
-        .strip_prefix("data:image/png;base64,")
-        .ok_or_else(|| anyhow!("invalid preview data url"))?;
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let bytes = STANDARD.decode(b64)?;
-    fs::write(out_png, bytes)?;
-    Ok(())
-}
-
-pub fn read_png_as_runtime_image(path: &Path) -> Result<crate::runtime::RuntimeImage> {
-    read_image_as_runtime_image(path)
-}
-
-pub fn read_image_as_runtime_image(path: &Path) -> Result<crate::runtime::RuntimeImage> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let bytes = fs::read(path)?;
-    ensure!(bytes.len() <= 8 * 1024 * 1024, "preview image too large");
-    let mime_type = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        _ => "image/png",
-    };
-    Ok(crate::runtime::RuntimeImage {
-        mime_type: mime_type.into(),
-        base64_data: STANDARD.encode(bytes),
-    })
-}
-
-fn find_headless_browser() -> Option<PathBuf> {
-    let candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    ];
-    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
-}
-
-fn render_svg_with_browser(svg_source: &str, out_png: &Path) -> Result<()> {
-    let browser = find_headless_browser().ok_or_else(|| anyhow!("no local browser"))?;
-    let dir = out_png
-        .parent()
-        .ok_or_else(|| anyhow!("invalid preview path"))?;
-    let svg_tmp = dir.join("_preview_src.svg");
-    let html_tmp = dir.join("_preview_src.html");
-    let user_data = dir.join("_chrome_profile");
-    fs::write(&svg_tmp, svg_source)?;
-    let html = concat!(
-        "<!doctype html><html><body style=\"margin:0;padding:0;overflow:hidden;background:#fff\">",
-        "<img src=\"_preview_src.svg\" style=\"width:1280px;height:800px;display:block;object-fit:contain\">",
-        "</body></html>"
-    );
-    fs::write(&html_tmp, html)?;
-
-    let mut cmd = std::process::Command::new(browser);
-    cmd.args([
-        "--headless=new",
-        "--disable-gpu",
-        "--hide-scrollbars",
-        &format!("--user-data-dir={}", user_data.display()),
-        &format!("--screenshot={}", out_png.display()),
-        "--window-size=1280,800",
-        &path_to_file_url(&html_tmp),
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let status = cmd.status()?;
-    let _ = fs::remove_file(&svg_tmp);
-    let _ = fs::remove_file(&html_tmp);
-    let _ = fs::remove_dir_all(&user_data);
-    ensure!(
-        status.success() && out_png.is_file(),
-        "browser screenshot failed"
-    );
-    Ok(())
 }
 
 #[cfg(test)]

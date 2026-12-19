@@ -20,7 +20,10 @@ fn digest(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-async fn require_owner(tx: &mut Transaction<'_, Postgres>, owner: HumanId) -> Result<()> {
+pub(super) async fn require_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: HumanId,
+) -> Result<()> {
     sqlx::query(
         "SELECT h.id FROM companies c JOIN human_principals h ON h.id=c.owner_id
         WHERE h.id=$1 AND h.status='active' AND c.status='active' FOR SHARE",

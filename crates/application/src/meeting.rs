@@ -46,6 +46,7 @@ pub enum Response {
     Accept,
     Decline,
     Cancel,
+    End,
 }
 
 #[derive(Debug, Error)]
@@ -66,4 +67,64 @@ pub trait MeetingStore: Send + Sync {
     async fn book(&self, host: EmploymentId, booking: Booking) -> Result<Uuid>;
     async fn meetings(&self, actor: EmploymentId) -> Result<Value>;
     async fn respond(&self, actor: EmploymentId, id: Uuid, response: Response) -> Result<()>;
+}
+
+pub use crate::action::Coordination;
+
+/// A chair must supply an actual open question to request another round.
+/// Additional model fields cannot alter the reservation or schedule a new one.
+pub fn dialogue_reply(phase: &str, raw: &str) -> Option<Value> {
+    let result: Value = serde_json::from_str(raw).ok()?;
+    let valid = |s: &&str| !s.trim().is_empty() && !s.contains('\0');
+    let progress = result["progress"].as_str().filter(valid)?;
+    let mut action = result["action"].as_str()?;
+    match (phase, action) {
+        ("invite", "accept" | "decline")
+        | ("speak", "done" | "resolved")
+        | ("chair", "done" | "end") => {}
+        ("chair", "continue") => {
+            if let Some(question) = result["question"].as_str().filter(valid) {
+                return Some(
+                    serde_json::json!({"action":action,"progress":progress,"question":question}),
+                );
+            }
+            action = "done";
+        }
+        _ => return None,
+    }
+    Some(serde_json::json!({"action":action,"progress":progress}))
+}
+
+pub fn new_question(question: &str, prior: &[String]) -> bool {
+    let normalize = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let key = normalize(question);
+    !key.is_empty() && !prior.iter().any(|other| normalize(other) == key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_new_question_can_open_another_round() {
+        let reply =
+            dialogue_reply("chair", r#"{"action":"continue","progress":"结论已明确"}"#).unwrap();
+        assert_eq!(reply["action"], "done");
+        assert!(!new_question("统计 口径？", &["统计口径?".to_owned()]));
+        assert!(!new_question(" ？！", &[]));
+        assert!(new_question("截止日期？", &["统计口径".to_owned()]));
+        let reply = dialogue_reply(
+            "chair",
+            r#"{"action":"done","progress":"已经解决","follow_up_minutes":5}"#,
+        )
+        .unwrap();
+        assert!(reply.get("follow_up_minutes").is_none());
+        assert!(
+            dialogue_reply("speak", r#"{"action":"continue","progress":"要求续会"}"#).is_none()
+        );
+    }
 }

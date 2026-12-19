@@ -5,6 +5,7 @@ use crate::{
     request::{Context, Version},
 };
 use ai_company_application::{
+    agenda::{AgendaStore, NewPlan, PlanAction},
     context::{Requirement, Source, TaskBrief},
     delivery::{Binding, DeliveryStore, FileDraft, Outputs},
     document::{DocumentService, DocumentStore, Reader},
@@ -19,6 +20,7 @@ use ai_company_application::{
     ports::{CredentialStore, OrganizationStore, OrganizationTransaction, Page, Principal},
     runtime::RuntimeStore,
     task::{Proposal, TaskService, TaskStore},
+    work_profile::{ProfileStore, ProfileUpdate},
 };
 use ai_company_domain::{
     calendar::Kickoff,
@@ -183,11 +185,32 @@ fn parse_layer(value: &str) -> Result<Layer, ApiError> {
     }
 }
 
-async fn me(Extension(p): Extension<EmployeePrincipal>) -> Reply {
-    Ok(Json(json!({
-        "agent_id": p.agent.to_string(),
-        "employment_id": p.employment.to_string(),
-    })))
+async fn me<S: ProfileStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    Ok(Json(store.work_profile(p.employment).await?))
+}
+
+async fn owner_profile<S: ProfileStore>(
+    State(store): State<Arc<S>>,
+    Extension(_): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Reply {
+    Ok(Json(store.work_profile(EmploymentId::from_uuid(id)).await?))
+}
+
+async fn update_profile<S: ProfileStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ProfileUpdate>,
+) -> Reply {
+    Ok(Json(
+        store
+            .update_work_profile(p.human, EmploymentId::from_uuid(id), input)
+            .await?,
+    ))
 }
 
 async fn roster<S: RosterStore>(
@@ -564,6 +587,97 @@ struct MessageQuery {
     offset: Option<u32>,
 }
 
+async fn current_work<S: RuntimeStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    let Some(job) = store
+        .next_job(p.agent)
+        .await
+        .map_err(EmployeeToolError::from)?
+        .filter(|j| j.employment == p.employment)
+    else {
+        return Ok(Json(Value::Null));
+    };
+    let context = serde_json::from_str::<Value>(&job.prompt).unwrap_or(Value::Null);
+    Ok(Json(
+        json!({"id":job.id,"step":job.steps,"purpose":job.purpose,"actions":ai_company_application::action::available(&job),
+        "assignment":context,"coordination":job.coordination,"progress":job.progress}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkReply {
+    step: i64,
+    decision: Value,
+}
+
+async fn work_reply<S: RuntimeStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<WorkReply>,
+) -> Reply {
+    let job = store
+        .next_job(p.agent)
+        .await
+        .map_err(EmployeeToolError::from)?
+        .filter(|j| j.employment == p.employment && j.id == id && j.steps == input.step)
+        .ok_or(EmployeeToolError::Conflict)?;
+    let (outcome, progress) =
+        ai_company_application::action::decision(&job, &input.decision.to_string())
+            .ok_or(EmployeeToolError::Invalid)?;
+    store
+        .checkpoint(
+            &job,
+            &ai_company_application::runtime::Step {
+                outcome,
+                progress,
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+        )
+        .await
+        .map_err(EmployeeToolError::from)?;
+    Ok(Json(json!({"id":id,"step":job.steps+1})))
+}
+
+async fn agenda<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+) -> Reply {
+    Ok(Json(store.agenda(p.employment).await?))
+}
+
+async fn create_plan<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(body): Json<NewPlan>,
+) -> Reply {
+    Ok(Json(
+        json!({"id":store.create_plan(p.employment,body).await?}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanNote {
+    note: Option<String>,
+}
+
+async fn act_on_plan<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path((id, action)): Path<(Uuid, PlanAction)>,
+    body: Option<Json<PlanNote>>,
+) -> Reply {
+    store
+        .act_on_plan(p.employment, id, action, body.and_then(|v| v.0.note))
+        .await?;
+    Ok(Json(json!({"id":id})))
+}
+
 async fn book_meeting<S: MeetingStore>(
     State(store): State<Arc<S>>,
     Extension(p): Extension<EmployeePrincipal>,
@@ -933,6 +1047,8 @@ where
         + RosterStore
         + HiringRequestStore
         + TaskStore
+        + AgendaStore
+        + ProfileStore
         + MeetingStore
         + MessageStore
         + DocumentStore
@@ -940,7 +1056,11 @@ where
         + 'static,
 {
     let routes = Router::new()
-        .route("/me", get(me))
+        .route("/me", get(me::<S>))
+        .route("/work", get(current_work::<S>))
+        .route("/work/{id}", post(work_reply::<S>))
+        .route("/plans", get(agenda::<S>).post(create_plan::<S>))
+        .route("/plans/{id}/{action}", post(act_on_plan::<S>))
         .route("/meetings", get(meetings::<S>).post(book_meeting::<S>))
         .route("/meetings/{id}/{action}", post(respond_meeting::<S>))
         .route("/tasks/{id}/execute", post(execute_task::<S>))
@@ -1277,9 +1397,13 @@ async fn opening_turn<S: RuntimeStore>(
 
 pub fn owner_tasks<S>(store: Arc<S>) -> Router
 where
-    S: CredentialStore + DeliveryStore + TaskStore + RuntimeStore + 'static,
+    S: CredentialStore + DeliveryStore + TaskStore + RuntimeStore + ProfileStore + 'static,
 {
     let routes = Router::new()
+        .route(
+            "/employments/{id}/work-profile",
+            get(owner_profile::<S>).put(update_profile::<S>),
+        )
         .route("/meetings/turn", post(opening_turn::<S>))
         .route(
             "/requirements/{id}/versions/{version}",

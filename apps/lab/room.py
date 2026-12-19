@@ -1,4 +1,4 @@
-"""Loopback-only experiment console. Only user gestures can schedule or approve work."""
+"""Loopback-only experiment console. The owner opens the project. Employees schedule their own discussions."""
 import json, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, uuid, webbrowser
 from datetime import datetime
 from http.client import HTTPConnection, HTTPException
@@ -25,11 +25,13 @@ SESSION = secrets.token_urlsafe(32)
 SNAPSHOT = """
 SELECT json_build_object(
  'jobs',(SELECT coalesce(json_agg(j ORDER BY j.queue_position),'[]') FROM
- (SELECT r.id,r.employment_id,r.task_id,r.purpose,
+ (SELECT r.id,r.employment_id,r.task_id,r.purpose,r.meeting_id,r.dialogue_round,
  CASE WHEN r.state='ready' AND r.purpose IN ('meeting','kickoff')
       AND NOT EXISTS (SELECT 1 FROM ready_runtime_jobs q WHERE q.id=r.id)
       THEN 'queued' ELSE r.state END AS state,r.steps,r.updated_at,r.queue_position,
- r.input_tokens,r.output_tokens, CASE WHEN r.purpose='meeting' THEN r.progress
+ r.input_tokens,r.output_tokens, CASE WHEN r.purpose='agenda' THEN ''
+ WHEN r.purpose='meeting' THEN r.progress
+ WHEN r.purpose='plan' AND r.progress IS JSON OBJECT THEN (r.progress::jsonb-'follow_up')::text
  WHEN r.purpose IN ('execute','integrate') AND r.state='done' THEN ''
  ELSE left(r.progress,4000) END AS progress,
  CASE WHEN r.purpose='execute' AND r.state='done' AND r.progress IS JSON OBJECT
@@ -44,7 +46,17 @@ SELECT json_build_object(
  'title',role_title,'reason',reason,'version',version,'skills',skills_required)),'[]') FROM hiring_requests WHERE status='pending'),
  'files',(SELECT coalesce(json_agg(json_build_object('task',s.task_id,'version',s.version,'keys',jsonb_object_keys_list.keys)),'[]')
  FROM task_submissions s CROSS JOIN LATERAL (SELECT json_agg(k) AS keys FROM jsonb_object_keys(s.outputs) k) jsonb_object_keys_list),
- 'meetings',(SELECT coalesce(json_agg(json_build_object('topic',topic,'start',starts_at,'end',ends_at)),'[]') FROM current_kickoffs)
+ 'plans',(SELECT coalesce(json_agg(json_build_object('actor',employment_id,'task',task_id,'created',created_at,
+ 'source',coalesce((SELECT CASE WHEN w.agent_id IS NULL THEN 'duty' ELSE 'initiative' END FROM work_patterns w WHERE w.id=employee_plans.pattern_id),'personal'),
+ 'due',due_at,'wake_on',wake_on,'ready',ready_at,'reason',reason,'closed',closed_at,'outcome',outcome)
+ ORDER BY created_at),'[]') FROM employee_plans),
+ 'dialogues',(SELECT coalesce(json_agg(json_build_object('id',m.id,'host',m.host,'topic',m.topic,
+ 'start',m.starts_at,'closed',d.closed_at,'conclusion',d.conclusion)
+ ORDER BY m.starts_at),'[]') FROM meetings m JOIN project_dialogues d ON d.id=m.id),
+ 'meetings',(SELECT coalesce(json_agg(json_build_object('topic',topic,'start',starts_at,'end',ends_at)),'[]')
+ FROM (SELECT topic,starts_at,ends_at FROM current_kickoffs
+ UNION ALL SELECT m.topic,m.starts_at,m.ends_at FROM meetings m JOIN project_dialogues d ON m.id=d.id
+ WHERE d.closed_at IS NULL AND NOT m.cancelled) calendar)
 )
 """
 
@@ -427,14 +439,12 @@ class Lab:
         self.refresh_people_from_db()
         self.save_session_state()
 
-    def clean_cache(self, project_id=None, include_engine_caches=False):
+    def clean_cache(self, project_id=None):
         pid = (project_id or self.project_id or "").strip()
         if not pid:
             raise ValueError("请指定要清理缓存的项目 ID")
         raw_exe = build_server()
         cmd = [raw_exe, "project", "clean-cache", pid]
-        if include_engine_caches:
-            cmd.append("--include-engine-caches")
         out = subprocess.check_output(
             cmd, cwd=ROOT, env=self._project_env(), creationflags=HIDDEN, text=True, encoding="utf-8"
         )
@@ -526,7 +536,7 @@ class Lab:
             self.check_dsh_gateway()
         state = self.snapshot()
         jobs = {j["id"]: j for j in state["jobs"]}
-        if any(j["state"] == "ready" for j in jobs.values()):
+        if any(j["state"] == "ready" and j["purpose"] == "meeting" and not j.get("meeting_id") for j in jobs.values()):
             raise ValueError("请等待本轮发言结束")
         history = []
         for turn in self.rounds:
@@ -587,6 +597,14 @@ class Lab:
         self.save_session_state()
 
     def command(self, path, body):
+        if path == "/work-profile":
+            employee = str(uuid.UUID(body["employee"]))
+            if self.phase == "idle" or employee not in self.people:
+                raise ValueError("请选择当前团队的员工")
+            target = f"/owner/v1/employments/{employee}/work-profile"
+            if "profile" in body:
+                return self.api(target, body["profile"], method="PUT")
+            return self.api(target, method="GET")
         if path == "/sample":
             return {"text": (HERE / "sample.txt").read_text(encoding="utf-8").strip()}
         if path == "/files":
@@ -602,7 +620,7 @@ class Lab:
                 self.close()
                 raise
         elif path == "/clean-cache":
-            return self.clean_cache(body.get("project_id"), bool(body.get("include_engine_caches")))
+            return self.clean_cache(body.get("project_id"))
         elif path == "/release":
             self.release(body)
         elif path == "/hire":
@@ -652,7 +670,7 @@ class Lab:
         # Only prune rebuildable cache directories (cache/tmp, cache/dsh_home, cache/bin).
         if pid:
             try:
-                self.clean_cache(pid, include_engine_caches=False)
+                self.clean_cache(pid)
             except Exception:
                 pass
         if self.tmp:

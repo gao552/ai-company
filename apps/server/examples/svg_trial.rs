@@ -1,3 +1,5 @@
+#[path = "../src/company.rs"]
+mod company;
 #[path = "../src/runtime.rs"]
 mod runtime;
 use ai_company_application::{
@@ -102,6 +104,7 @@ async fn main() -> Result<()> {
     let d = db.as_ref();
     let settings =
         runtime::Settings::load()?.ok_or_else(|| anyhow::anyhow!("configure trial gateway"))?;
+    tokio::spawn(company::run(db.clone()));
     tokio::spawn(runtime::run(db.clone(), settings));
     let vp = staff[0];
     let owner = TaskService::new(d, Human(human));

@@ -84,9 +84,288 @@ async fn meeting_reservations() {
                 .await
                 .unwrap();
         assert_eq!(count, 2);
-        sqlx::query("UPDATE meetings SET starts_at=now()-interval '11 minutes',ends_at=now()-interval '1 minute' WHERE id=$1")
-            .bind(id).execute(db.pool()).await.unwrap();
+        db.checkpoint(
+            &guest,
+            &Step {
+                outcome: Outcome::Done,
+                progress: "事项确认".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let released: bool = sqlx::query_scalar("SELECT ends_at<=now() FROM meetings WHERE id=$1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(released);
+        // A tick after early release must not schedule another round.
+        db.advance_deliveries().await.unwrap();
         assert!(db.ready_agents().await.unwrap().is_empty());
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
+async fn autonomous_discussion_resumes_work_and_reopens_only_own_delivery() {
+    use serde_json::json;
+    use sqlx::Executor;
+    use uuid::Uuid;
+    async fn check(db: &Database) {
+        let (org, root, lead) = setup(db).await;
+        let (person, worker) = org
+            .hire(
+                profile("执行人"),
+                Assignment {
+                    manager_id: Some(lead),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let external = org
+            .create_department(root.department_id, "咨询", "")
+            .await
+            .unwrap();
+        let (peer, guest) = org
+            .hire(
+                profile("顾问"),
+                Assignment {
+                    manager_id: Some(lead),
+                    department_id: external.id,
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let boss = ai_company_domain::AgentId::from_uuid(
+            sqlx::query_scalar("SELECT agent_id FROM employments WHERE id=$1")
+                .bind(lead.into_uuid())
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+        );
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let brief = json!({"source":{"id":Uuid::new_v4(),"version":1},"inputs":[{"key":"a","text":"报告"}],"outputs":["text"],"checks":[]});
+        sqlx::query("INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,assignee,state,version,brief,autonomous)
+            VALUES($1,NULL,(SELECT owner_id FROM companies),'整合报告','准确',$2,'working',1,$3,true),
+            ($4,$1,NULL,'撰写报告','准确',$5,'working',1,$3,true)")
+            .bind(parent).bind(lead.into_uuid()).bind(brief).bind(child).bind(worker.snapshot().id.into_uuid())
+            .execute(db.pool()).await.unwrap();
+        let tick = || async { db.advance_deliveries().await.unwrap() };
+        let step = |outcome, value: serde_json::Value| Step {
+            outcome,
+            progress: value.to_string(),
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        tick().await;
+        let work = db.next_job(person.id).await.unwrap().unwrap();
+        let invite = guest.snapshot().id.into_uuid();
+        assert!(work
+            .coordination
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains(&invite.to_string()));
+        let meet = step(
+            Outcome::Coordinate,
+            json!({"action":"meet","topic":"统计口径","invitees":[invite,lead.into_uuid()],"progress":"私有草稿"}),
+        );
+        db.checkpoint_session(&work, &meet, Some(b"saved"))
+            .await
+            .unwrap();
+        assert!(db.checkpoint(&work, &meet).await.is_err());
+        for (agent, action, text, prior) in [
+            (peer.id, "accept", "可参加", "统计口径"),
+            (boss, "accept", "参加", "统计口径"),
+            (peer.id, "done", "建议按月", "统计口径"),
+            (boss, "done", "同意按月", "建议按月"),
+            (person.id, "continue", "跨月如何计算", "建议按月"),
+            (peer.id, "done", "按发生日", "跨月如何计算"),
+            (boss, "done", "从发生日计算", "按发生日"),
+            (person.id, "done", "按发生日归月", "从发生日计算"),
+        ] {
+            tick().await;
+            tick().await;
+            assert_eq!(db.ready_agents().await.unwrap(), vec![agent]);
+            let turn = db.next_job(agent).await.unwrap().unwrap();
+            assert_eq!(turn.purpose, "meeting");
+            assert!(turn.prompt.contains(prior) && !turn.prompt.contains("私有草稿"));
+            db.checkpoint(&turn,&step(Outcome::Done,json!({"action":action,"progress":text,"question":if action=="continue"{text}else{""}}))).await.unwrap();
+        }
+        // The last response commits the minutes and releases the caller immediately.
+        let resumed = db.next_job(person.id).await.unwrap().unwrap();
+        assert_eq!(work.id, resumed.id);
+        assert!(resumed.progress.contains("按发生日归月") && resumed.progress.contains("私有草稿"));
+        assert_eq!(db.tool_session(&resumed).await.unwrap().unwrap(), b"saved");
+        // A later booking can be declined without resubmitting the work.
+        let retry = step(
+            Outcome::Coordinate,
+            json!({"action":"meet","topic":"补充","invitees":[invite],"progress":"草稿"}),
+        );
+        db.checkpoint(&resumed, &retry).await.unwrap();
+        sqlx::query("UPDATE meetings SET starts_at=now()-interval '1 minute',ends_at=now()+interval '1 minute' WHERE id IN(SELECT id FROM project_dialogues WHERE closed_at IS NULL)").execute(db.pool()).await.unwrap();
+        tick().await;
+        let invitation = db.next_job(peer.id).await.unwrap().unwrap();
+        db.checkpoint(
+            &invitation,
+            &step(
+                Outcome::Done,
+                json!({"action":"decline","progress":"无补充"}),
+            ),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        let work = db.next_job(person.id).await.unwrap().unwrap();
+        assert!(work.progress.contains("未形成决议"));
+        // A resolved answer must not require a model call for a redundant summary.
+        db.checkpoint(&work, &retry).await.unwrap();
+        sqlx::query("UPDATE meetings SET starts_at=now()-interval '1 minute',ends_at=now()+interval '14 minutes'
+             WHERE id IN(SELECT id FROM project_dialogues WHERE closed_at IS NULL)").execute(db.pool()).await.unwrap();
+        tick().await;
+        for (action, text) in [("accept", "有信息"), ("resolved", "问题已解决")] {
+            let turn = db.next_job(peer.id).await.unwrap().unwrap();
+            db.checkpoint(
+                &turn,
+                &step(Outcome::Done, json!({"action":action,"progress":text})),
+            )
+            .await
+            .unwrap();
+        }
+        let work = db.next_job(person.id).await.unwrap().unwrap();
+        assert_eq!(work.purpose, "execute");
+        assert!(work.progress.contains("问题已解决"));
+        let closed: bool = sqlx::query_scalar(
+            "SELECT bool_and(d.closed_at IS NOT NULL AND m.ends_at<=now())
+            FROM project_dialogues d JOIN meetings m USING(id)",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(closed);
+        // End a live meeting while an invitee has an in-flight turn.
+        db.checkpoint(&work, &retry).await.unwrap();
+        assert!(db.resume_execution(work.employment, work.id).await.is_err());
+        let id:Uuid=sqlx::query_scalar("UPDATE meetings SET starts_at=now()-interval '1 minute',ends_at=now()+interval '14 minutes'
+             WHERE id IN(SELECT id FROM project_dialogues WHERE closed_at IS NULL) RETURNING id").fetch_one(db.pool()).await.unwrap();
+        tick().await;
+        let pending = db.next_job(peer.id).await.unwrap().unwrap();
+        assert!(matches!(
+            db.respond(guest.snapshot().id, id, Response::End).await,
+            Err(MeetingError::Forbidden)
+        ));
+        db.respond(work.employment, id, Response::End)
+            .await
+            .unwrap();
+        let late = step(Outcome::Done, json!({"action":"accept","progress":"参加"}));
+        assert!(db.checkpoint(&pending, &late).await.is_err());
+        assert!(db.next_job(peer.id).await.unwrap().is_none());
+        let work = db.next_job(person.id).await.unwrap().unwrap();
+        assert!(work.progress.contains("提前结束"));
+        // No new answers means no third round, even if there is time to spare.
+        db.checkpoint(&work, &retry).await.unwrap();
+        db.pool().execute("UPDATE meetings SET starts_at=now()-interval '1 minute',ends_at=now()+interval '14 minutes'
+            WHERE id IN(SELECT id FROM project_dialogues WHERE closed_at IS NULL)").await.unwrap();
+        tick().await;
+        for (speaker, reply) in [
+            (peer.id, json!({"action":"accept","progress":"参加"})),
+            (peer.id, json!({"action":"done","progress":"还缺数据"})),
+            (
+                person.id,
+                json!({"action":"continue","progress":"等待数据","question":"最晚什么时候能提供？"}),
+            ),
+            (peer.id, json!({"action":"done","progress":"还缺数据"})),
+        ] {
+            let turn = db.next_job(speaker).await.unwrap().unwrap();
+            db.checkpoint(&turn, &step(Outcome::Done, reply))
+                .await
+                .unwrap();
+        }
+        let work = db.next_job(person.id).await.unwrap().unwrap();
+        assert_eq!(work.purpose, "execute");
+        assert!(work.progress.contains("均与上轮相同"));
+        // An expired reservation releases the original session even after a missed turn.
+        db.checkpoint(&work, &retry).await.unwrap();
+        db.pool().execute("UPDATE meetings SET starts_at=now()-interval '20 minutes',ends_at=now()-interval '5 minutes'
+            WHERE id IN (SELECT id FROM project_dialogues WHERE closed_at IS NULL)").await.unwrap();
+        tick().await;
+        assert!(db
+            .next_job(person.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .progress
+            .contains("过期"));
+        for n in 1..=2 {
+            let work = db.next_job(person.id).await.unwrap().unwrap();
+            if n == 2 {
+                assert!(work.prompt.contains("补充依据"));
+            }
+            db.checkpoint(
+                &work,
+                &step(
+                    Outcome::Done,
+                    json!({"progress":"完成","outputs":{"text":format!("报告{n}")}}),
+                ),
+            )
+            .await
+            .unwrap();
+            tick().await;
+            tick().await;
+            let review = db.next_job(boss).await.unwrap().unwrap();
+            assert_eq!(review.purpose, "review");
+            let notes = &review.coordination.as_ref().unwrap()["decisions"];
+            assert_eq!(notes.as_array().unwrap().len(), 1);
+            assert_eq!(notes[0]["conclusion"], "按发生日归月");
+            assert!(!notes.to_string().contains("私有草稿"));
+            db.checkpoint(
+                &review,
+                &step(Outcome::Done, json!({"action":"approve","progress":"通过"})),
+            )
+            .await
+            .unwrap();
+            tick().await;
+            tick().await;
+            let merge = db.next_job(boss).await.unwrap().unwrap();
+            assert_eq!(merge.purpose, "integrate");
+            if n == 1 {
+                let iterate = |id| {
+                    step(
+                        Outcome::Coordinate,
+                        json!({"action":"iterate","task_id":id,"progress":"补充依据"}),
+                    )
+                };
+                db.checkpoint(&merge, &iterate(parent)).await.unwrap();
+                let retry = db.next_job(boss).await.unwrap().unwrap();
+                assert!(retry.progress.contains("无法重开"));
+                db.checkpoint(&retry, &iterate(child)).await.unwrap();
+                tick().await;
+            } else {
+                assert!(merge.prompt.contains("报告2"));
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM task_submissions WHERE task_id=$1"
+                    )
+                    .bind(child)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap(),
+                    2
+                );
+                // Even a participant must not receive these minutes in an unrelated project.
+                sqlx::query("INSERT INTO tasks(id,human_reviewer,objective,criteria,assignee,state,version,brief,autonomous)
+                   SELECT gen_random_uuid(),human_reviewer,'另一个项目',criteria,$2,'working',1,brief,true FROM tasks WHERE id=$1")
+                    .bind(parent).bind(invite).execute(db.pool()).await.unwrap();
+                tick().await;
+                let unrelated = db.next_job(peer.id).await.unwrap().unwrap();
+                assert_eq!(unrelated.coordination.unwrap()["decisions"], json!([]));
+            }
+        }
     }
     with_db(check).await;
 }

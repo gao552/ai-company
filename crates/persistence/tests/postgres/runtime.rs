@@ -690,10 +690,35 @@ async fn staffing_and_delivery_events() {
             plan.prompt.find("建议先画插画").unwrap() < plan.prompt.find("总结：先画插画").unwrap()
         );
         assert!(plan.prompt.contains(&emp.to_string()));
-        db.checkpoint(&plan,&done(json!({"packages":[{"owner":{"report":emp.into_uuid()},"objective":"禁止改构图","criteria":"固定图元数量"}]}))).await.unwrap();
+        db.checkpoint(&plan,&done(json!({"follow_up":{"title":"跟进工作","wake_on":"progress"},"packages":[{"owner":{"report":emp.into_uuid()},"objective":"禁止改构图","criteria":"固定图元数量"}]}))).await.unwrap();
         tick().await;
         tick().await;
         let job = db.next_job(worker.id).await.unwrap().unwrap();
+        let (first, second) = tokio::join!(db.advance_plans(), db.advance_plans());
+        first.unwrap();
+        second.unwrap();
+        let checkin = db.next_job(lead.id).await.unwrap().unwrap();
+        assert_eq!(checkin.purpose, "agenda");
+        assert!(checkin.prompt.contains("跟进工作") && checkin.prompt.contains("working"));
+        assert!(!checkin.prompt.contains("数学私有题面"));
+        let mut follow = done(
+            json!({"action":"schedule","plan":{"title":"下次检查","after_minutes":30},"progress":"已查看状态"}),
+        );
+        follow.outcome = Outcome::Coordinate;
+        db.checkpoint(&checkin, &follow).await.unwrap();
+        assert!(db.checkpoint(&checkin, &follow).await.is_err());
+        db.advance_plans().await.unwrap();
+        assert!(db.next_job(lead.id).await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM employee_plans WHERE employment_id=$1 AND closed_at IS NULL"
+            )
+            .bind(manager.into_uuid())
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            1
+        );
         assert!(job.prompt.contains("的结果数值") && job.prompt.contains("{{number}}"));
         assert!(
             !job.prompt.contains("禁止改构图")
@@ -831,7 +856,7 @@ async fn reference_contracts_tiered_brief_and_bounded_rework_context() {
         ];
         for i in 0..45 {
             root_outputs.push(format!(
-                "assets/levels/level_{i:02}_tileset_and_prefabs.tscn"
+                "reports/sections/section_{i:02}_collaboration_records.txt"
             ));
         }
         let checks: Vec<Criterion> = (0..15)
@@ -999,7 +1024,7 @@ async fn reference_contracts_tiered_brief_and_bounded_rework_context() {
             "file_count": 150,
             "total_bytes": 22_000_000,
             "binary_file_count": 12,
-            "sample_paths": ["project.godot", "assets/hero.png", "assets/boss.glb"]
+            "sample_paths": ["team.txt", "assets/hero.png", "assets/boss.glb"]
         });
         let art_val = json!({
             "ref_type": "artifact",

@@ -400,7 +400,7 @@ mod tests {
         let original = vec![
             Fragment {
                 key: "game".into(),
-                text: "实现 Godot 2D 动作游戏原型".into(),
+                text: "实现多人协作原型".into(),
             },
             Fragment {
                 key: "secret".into(),
@@ -408,12 +408,12 @@ mod tests {
             },
         ];
         let outputs: Vec<String> = (0..60)
-            .map(|i| format!("assets/levels/level_{i:02}_tilemap_and_collision_data.tscn"))
+            .map(|i| format!("reports/sections/section_{i:02}_collaboration_records.txt"))
             .collect();
         let checks: Vec<Criterion> = (0..20)
             .map(|i| Criterion {
                 text: format!(
-                    "技术验收项 {i:02}：无头导入零报错、GDScript 静态加载通过、场景资源路径 res:// 校验完整"
+                    "技术验收项 {i:02}：交接记录完整、提交可追溯、接收人能够重建指定版本并核对内容"
                 ),
                 origin: Origin::Technical,
                 level: Level::Required,

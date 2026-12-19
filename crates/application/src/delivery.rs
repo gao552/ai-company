@@ -348,7 +348,7 @@ mod tests {
             "file_count": 150,
             "total_bytes": 20971520,
             "binary_file_count": 8,
-            "sample_paths": ["project.godot", "assets/hero.png"]
+            "sample_paths": ["team.txt", "assets/hero.png"]
         });
         assert!(matches_kind(&mf, "manifest"));
         assert!(is_valid_output_value(&mf));

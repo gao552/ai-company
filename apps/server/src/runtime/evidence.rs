@@ -4,13 +4,10 @@
 //! Replaces raw inline file dumping with structured, strictly bounded evidence:
 //! - Git commit diffs (`git show --stat` + bounded text patch excerpt)
 //! - Directory manifest summaries (file counts, extension breakdown, sample paths)
-//! - Automated verification & test logs (Godot headless import/UID/GDScript/scene checks + log files)
-//! - Multi-format visual previews (SVG renders + PNG/JPEG game screenshots & image artifacts)
+//! - Submitted logs and test output
+//! - Multi-format visual previews (SVG renders + PNG/JPEG previews & image artifacts)
 use super::*;
-use ai_company_harness::godot::{
-    audit_godot_project_references, discover_godot, parse_project_godot_meta, verify_godot_project,
-    GodotExecutionMode, GodotVerifyOptions,
-};
+use ai_company_harness::vision;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -23,7 +20,6 @@ const MAX_SAMPLE_PATHS: usize = 32;
 
 pub(super) struct EvidenceBundle {
     pub outputs_summary: serde_json::Map<String, Value>,
-    pub automated_checks: Vec<Value>,
     pub test_logs: Vec<Value>,
     pub images: Vec<RuntimeImage>,
     pub written_files: Vec<String>,
@@ -36,7 +32,6 @@ impl EvidenceBundle {
         json!({
             "is_engineering_delivery": self.is_engineering_delivery,
             "outputs_summary": self.outputs_summary,
-            "automated_checks": self.automated_checks,
             "test_logs": self.test_logs,
             "preview_count": self.images.len(),
             "preview_files": self.preview_files,
@@ -49,7 +44,6 @@ pub(super) async fn build_evidence_bundle(
     artifact_store: Option<&ArtifactStore>,
     git_repo: Option<&ProjectGitRepo>,
     snapshot_root: Option<&Path>,
-    run_godot_headless: bool,
 ) -> Result<EvidenceBundle> {
     let ephemeral_guard = if snapshot_root.is_none() {
         let dir = env::temp_dir().join(format!(
@@ -68,18 +62,15 @@ pub(super) async fn build_evidence_bundle(
         .unwrap_or_else(|| ephemeral_guard.as_ref().unwrap().0.clone());
     let submitted_dir = work_root.join("submitted");
     let preview_dir = work_root.join("_preview");
-    let checks_dir = work_root.join("_checks");
     std::fs::create_dir_all(&submitted_dir).context("create submitted evidence dir")?;
 
     let mut outputs_summary = serde_json::Map::new();
-    let mut automated_checks = Vec::new();
     let mut test_logs = Vec::new();
     let mut images = Vec::new();
     let mut written_files = Vec::new();
     let mut preview_files = Vec::new();
     let mut inline_chars = 0usize;
     let mut is_engineering_delivery = false;
-    let mut godot_checked = false;
 
     for (idx, (key, value)) in outputs.iter().enumerate() {
         let safe_name = sanitize_snapshot_name(key, idx);
@@ -101,11 +92,7 @@ pub(super) async fn build_evidence_bundle(
             ) {
                 if let Ok(full_mf) = store.load_manifest(&mref.manifest_id) {
                     let mut ext_counts: BTreeMap<String, u64> = BTreeMap::new();
-                    let mut has_project_godot = false;
                     for entry in &full_mf.entries {
-                        if entry.path == "project.godot" {
-                            has_project_godot = true;
-                        }
                         let ext = Path::new(&entry.path)
                             .extension()
                             .and_then(|e| e.to_str())
@@ -126,7 +113,6 @@ pub(super) async fn build_evidence_bundle(
                         "file_count": full_mf.file_count,
                         "total_bytes": full_mf.total_bytes,
                         "binary_file_count": full_mf.binary_file_count,
-                        "has_project_godot": has_project_godot,
                         "extension_counts": ext_counts,
                         "sample_paths": sample_paths,
                     });
@@ -148,20 +134,6 @@ pub(super) async fn build_evidence_bundle(
                         &mut preview_files,
                     );
                     collect_log_files_from_dir(&mat_dir, &mut test_logs);
-                    if !godot_checked && mat_dir.join("project.godot").is_file() {
-                        godot_checked = true;
-                        if let Some(check_val) = run_godot_evidence_check(
-                            &mat_dir,
-                            &checks_dir,
-                            &safe_name,
-                            run_godot_headless,
-                            &mut written_files,
-                        )
-                        .await
-                        {
-                            automated_checks.push(check_val);
-                        }
-                    }
                 }
             }
             outputs_summary.insert(key.clone(), summary);
@@ -222,20 +194,6 @@ pub(super) async fn build_evidence_bundle(
                         &mut preview_files,
                     );
                     collect_log_files_from_dir(&mat_dir, &mut test_logs);
-                    if !godot_checked && mat_dir.join("project.godot").is_file() {
-                        godot_checked = true;
-                        if let Some(check_val) = run_godot_evidence_check(
-                            &mat_dir,
-                            &checks_dir,
-                            &safe_name,
-                            run_godot_headless,
-                            &mut written_files,
-                        )
-                        .await
-                        {
-                            automated_checks.push(check_val);
-                        }
-                    }
                 }
                 summary = json!({
                     "ref_type": "git_ref",
@@ -277,7 +235,7 @@ pub(super) async fn build_evidence_bundle(
                         && images.len() < MAX_EVIDENCE_IMAGES
                         && aref.size_bytes <= 8 * 1024 * 1024
                     {
-                        if let Ok(img) = dsh::read_image_as_runtime_image(&dst) {
+                        if let Ok(img) = vision::read_image_as_runtime_image(&dst) {
                             if !images
                                 .iter()
                                 .any(|existing| existing.base64_data == img.base64_data)
@@ -309,11 +267,11 @@ pub(super) async fn build_evidence_bundle(
             let svg_owned = text.clone();
             let png_path_clone = png_path.clone();
             let rendered = tokio::task::spawn_blocking(move || {
-                dsh::render_svg_to_png_file(&svg_owned, &png_path_clone)
+                vision::render_svg_to_png_file(&svg_owned, &png_path_clone)
             })
             .await?;
             if rendered.is_ok() {
-                if let Ok(img) = dsh::read_image_as_runtime_image(&png_path) {
+                if let Ok(img) = vision::read_image_as_runtime_image(&png_path) {
                     images.push(img);
                     preview_files.push(format!("_preview/{png_name}"));
                 }
@@ -366,7 +324,6 @@ pub(super) async fn build_evidence_bundle(
 
     Ok(EvidenceBundle {
         outputs_summary,
-        automated_checks,
         test_logs,
         images,
         written_files,
@@ -423,10 +380,7 @@ fn collect_screenshots_from_dir(
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if ft.is_dir() {
-                if matches!(
-                    name_str.as_ref(),
-                    ".git" | ".godot" | "_shared" | "_inputs" | "_tmp"
-                ) {
+                if matches!(name_str.as_ref(), ".git" | "_shared" | "_inputs" | "_tmp") {
                     continue;
                 }
                 stack.push(p);
@@ -450,7 +404,7 @@ fn collect_screenshots_from_dir(
         if images.len() >= MAX_EVIDENCE_IMAGES {
             break;
         }
-        if let Ok(img) = dsh::read_image_as_runtime_image(&path) {
+        if let Ok(img) = vision::read_image_as_runtime_image(&path) {
             if !images
                 .iter()
                 .any(|existing| existing.base64_data == img.base64_data)
@@ -482,10 +436,7 @@ fn collect_log_files_from_dir(dir: &Path, test_logs: &mut Vec<Value>) {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if ft.is_dir() {
-                if matches!(
-                    name_str.as_ref(),
-                    ".git" | ".godot" | "_shared" | "_inputs" | "_tmp"
-                ) {
+                if matches!(name_str.as_ref(), ".git" | "_shared" | "_inputs" | "_tmp") {
                     continue;
                 }
                 stack.push(p);
@@ -520,87 +471,6 @@ fn collect_log_files_from_dir(dir: &Path, test_logs: &mut Vec<Value>) {
             }
         }
     }
-}
-
-async fn run_godot_evidence_check(
-    project_dir: &Path,
-    checks_dir: &Path,
-    label: &str,
-    run_headless: bool,
-    written_files: &mut Vec<String>,
-) -> Option<Value> {
-    let _ = std::fs::create_dir_all(checks_dir);
-    let meta_lock = parse_project_godot_meta(project_dir)
-        .ok()
-        .and_then(|m| m.version_lock);
-
-    if run_headless {
-        if let Ok(godot) = discover_godot(None, &[], meta_lock.as_deref()).await {
-            if let Ok(report) = verify_godot_project(
-                &godot,
-                project_dir,
-                &GodotExecutionMode::Direct,
-                &GodotVerifyOptions {
-                    version_lock: meta_lock,
-                    check_uid_integrity: true,
-                    check_all_gd_scripts: true,
-                    logic_scripts: Vec::new(),
-                    run_main_scene: true,
-                    main_scene_quit_after: 5,
-                    step_timeout: Duration::from_secs(45),
-                },
-            )
-            .await
-            {
-                let check_file = format!("{label}_godot_verify.json");
-                let _ = std::fs::write(
-                    checks_dir.join(&check_file),
-                    serde_json::to_string_pretty(&report).unwrap_or_default(),
-                );
-                written_files.push(format!("_checks/{check_file}"));
-                let failed: Vec<Value> = report
-                    .steps
-                    .iter()
-                    .filter(|s| !s.passed)
-                    .map(|s| {
-                        json!({
-                            "step": s.step,
-                            "exit_code": s.exit_code,
-                            "fatal_errors": s.fatal_errors,
-                            "stderr_tail": tail_chars(&s.stderr_tail, 600),
-                        })
-                    })
-                    .collect();
-                return Some(json!({
-                    "kind": "godot_headless_verify",
-                    "target": label,
-                    "godot_version": report.godot_version,
-                    "passed": report.passed,
-                    "summary": report.summary,
-                    "step_count": report.steps.len(),
-                    "failed_steps": failed,
-                }));
-            }
-        }
-    }
-
-    // Fallback: always run fast static `.import` / `uid://` / `res://` audit.
-    if let Ok(audit) = audit_godot_project_references(project_dir, None) {
-        let check_file = format!("{label}_godot_uid_audit.json");
-        let _ = std::fs::write(
-            checks_dir.join(&check_file),
-            serde_json::to_string_pretty(&audit).unwrap_or_default(),
-        );
-        written_files.push(format!("_checks/{check_file}"));
-        return Some(json!({
-            "kind": "godot_static_uid_audit",
-            "target": label,
-            "passed": audit.passed,
-            "uid_count": audit.uid_count,
-            "errors": audit.errors,
-        }));
-    }
-    None
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {

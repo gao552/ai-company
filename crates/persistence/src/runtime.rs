@@ -117,6 +117,9 @@ async fn delegate(
     if pending {
         return Ok("waiting");
     }
+    if plan.follow_up.is_some() && !context["delivery_keys"].is_array() {
+        return Ok("failed");
+    }
     let mut created = Vec::new();
     for (package, brief) in plan.packages.into_iter().zip(briefs) {
         let Target::Report(id) = package.owner else {
@@ -159,6 +162,14 @@ async fn delegate(
             .await?;
         }
         created.push(child);
+    }
+    if let Some(follow_up) = plan.follow_up {
+        let plan = follow_up
+            .into_plan(Some(parent))
+            .ok_or(StoreError::StaleVersion)?;
+        crate::agenda::insert(tx, job.employment, &plan)
+            .await?
+            .ok_or(StoreError::StaleVersion)?;
     }
     Ok("done")
 }
@@ -299,7 +310,7 @@ impl RuntimeStore for Database {
                             sqlx::query_as(
                                 "SELECT e.note,s.version,s.sha256,s.outputs
                                  FROM task_events e JOIN latest_submission s ON s.task_id=e.task_id
-                                 WHERE e.task_id=$1 AND e.version=$2 AND e.action='return'",
+                                 WHERE e.task_id=$1 AND e.version=$2 AND e.action IN ('return','iterate')",
                             )
                             .bind(id)
                             .bind(version)
@@ -356,7 +367,7 @@ impl RuntimeStore for Database {
                     .map_err(db_error)?
                     .ok_or(StoreError::StaleVersion)?,
                     Work::Integrate(_) => {
-                        data["deliveries"]=sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('objective',objective,'delivery',delivery,'outputs',(SELECT outputs FROM latest_submission s WHERE s.task_id=tasks.id)) ORDER BY id),'[]')
+                        data["deliveries"]=sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('task_id',id,'objective',objective,'delivery',delivery,'outputs',(SELECT outputs FROM latest_submission s WHERE s.task_id=tasks.id)) ORDER BY id),'[]')
                             FROM tasks WHERE parent_id=$1 AND state='completed'")
                             .bind(id).fetch_one(&mut *tx).await.map_err(db_error)?;
                     }
@@ -420,7 +431,9 @@ impl RuntimeStore for Database {
             prompt=CASE WHEN j.purpose='plan' THEN jsonb_set(j.prompt::jsonb,'{direct_reports}',$3)::text ELSE j.prompt END,
             updated_at=now(),queue_position=DEFAULT FROM scoped_runtime_jobs s
             WHERE j.id=$1 AND j.employment_id=$2 AND s.id=j.id
-            AND j.state IN ('waiting','failed') RETURNING j.id",
+            AND j.state IN ('waiting','failed') AND NOT EXISTS(
+                SELECT FROM project_dialogues d WHERE d.origin=j.id AND d.blocking AND d.closed_at IS NULL)
+            RETURNING j.id",
         )
         .bind(id)
         .bind(actor.into_uuid())
@@ -462,16 +475,68 @@ impl RuntimeStore for Database {
     }
 
     async fn next_job(&self, agent: AgentId) -> StoreResult<Option<Job>> {
-        let row=sqlx::query("SELECT j.*,a.name,p.title FROM ready_runtime_jobs j JOIN employments e ON e.id=j.employment_id
+        let row=sqlx::query("SELECT j.*,a.name,p.title,
+            CASE WHEN j.purpose IN ('meeting','kickoff') AND j.assignment IS JSON OBJECT THEN
+                (j.assignment::jsonb || jsonb_build_object('my_profile',wp.profile))::text
+            WHEN j.purpose='agenda' THEN (
+                SELECT (j.assignment::jsonb || jsonb_build_object('now',now(),'task_id',ap.task_id,
+                  'team_work',CASE WHEN ap.task_id IS NULL THEN
+                      (SELECT coalesce(jsonb_agg(jsonb_build_object('parent',t.parent_id,'objective',t.objective,
+                        'state',t.state,'assignee',t.assignee) ORDER BY t.id),'[]') FROM tasks t
+                        JOIN tasks parent ON t.parent_id=parent.id
+                        WHERE parent.assignee=j.employment_id AND parent.state IN ('working','blocked'))
+                     ELSE '[]'::jsonb END,
+                  'source',CASE WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END,
+                  'previous_note',(SELECT left(prev.note,2000) FROM employee_plans prev
+                     WHERE prev.employment_id=ap.employment_id AND prev.task_id IS NOT DISTINCT FROM ap.task_id AND prev.pattern_id IS NOT DISTINCT FROM ap.pattern_id
+                     AND prev.outcome='done' AND prev.closed_at<=ap.ready_at AND prev.note IS NOT NULL
+                     ORDER BY prev.closed_at DESC LIMIT 1),
+                  'trigger_message',(SELECT jsonb_build_object('from',m.sender_id,'body',m.body) FROM employee_messages m
+                    WHERE m.id=ap.message_id AND m.recipient_id=j.employment_id),
+                  'work',coalesce((SELECT jsonb_agg(jsonb_build_object('task_id',t.id,'objective',t.objective,
+                        'state',t.state,'version',t.version,'assignee',t.assignee) ORDER BY t.id)
+                    FROM tasks t WHERE (ap.task_id IS NULL AND t.assignee=j.employment_id AND t.state IN ('working','blocked'))
+                       OR (ap.task_id IS NOT NULL AND (t.id=ap.task_id OR t.parent_id=ap.task_id))),'[]')
+                ))::text FROM employee_plans ap LEFT JOIN work_patterns w ON w.id=ap.pattern_id WHERE ap.job_id=j.id AND ap.employment_id=j.employment_id
+            ) ELSE j.assignment END AS work_context,
+            CASE WHEN j.purpose='agenda' OR (j.purpose IN ('plan','execute','review','integrate','unblock')
+                AND EXISTS(SELECT FROM tasks WHERE id=j.task_id AND autonomous))
+            THEN jsonb_build_object(
+              'my_profile',wp.profile,
+              'colleagues',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',person.name,
+                    'position',role.title,'department',dept.name) ORDER BY c.id)
+                FROM employments c JOIN agents person ON person.id=c.agent_id JOIN positions role ON role.id=c.position_id
+                JOIN departments dept ON dept.id=c.department_id WHERE c.status='active' AND c.id<>j.employment_id),'[]'),
+              'pending_plans',coalesce((SELECT jsonb_agg(jsonb_build_object('id',pending.id,
+                  'title',pending.title,'due_at',pending.due_at,'wake_on',pending.wake_on) ORDER BY pending.created_at)
+                FROM employee_plans pending WHERE pending.employment_id=j.employment_id
+                  AND pending.closed_at IS NULL AND pending.ready_at IS NULL AND pending.automatic AND pending.pattern_id IS NULL
+                  AND pending.task_id IS NOT DISTINCT FROM CASE WHEN j.purpose IN ('review','unblock')
+                      THEN (SELECT parent_id FROM tasks WHERE id=j.task_id) ELSE j.task_id END),'[]'),
+              'decisions',coalesce((SELECT jsonb_agg(note ORDER BY closed_at) FROM (
+                SELECT d.closed_at,jsonb_build_object('meeting_id',m.id,'topic',m.topic,'conclusion',d.conclusion) note
+                FROM project_tasks current_task JOIN project_tasks related USING(root_id)
+                JOIN project_dialogues d ON d.scope_task=related.task_id JOIN meetings m ON m.id=d.id
+                WHERE current_task.task_id=j.task_id AND d.closed_at IS NOT NULL AND NOT m.cancelled
+                    AND j.employment_id=ANY(m.accepted) AND d.has_minutes
+                ORDER BY d.closed_at DESC LIMIT 8) recent),'[]')
+            ) END AS coordination
+            FROM ready_runtime_jobs j JOIN employments e ON e.id=j.employment_id
+            JOIN employee_work_profiles wp ON wp.employment_id=e.id
             JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
-            WHERE e.agent_id=$1 AND e.status='active' ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,j.queue_position LIMIT 1")
+            WHERE e.agent_id=$1 AND e.status='active'
+            ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled
+                WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,
+                EXISTS(SELECT FROM employee_plans a JOIN work_patterns w ON w.id=a.pattern_id
+                    WHERE a.job_id=j.id AND w.agent_id IS NOT NULL),j.queue_position LIMIT 1")
             .bind(agent.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?;
         Ok(row.map(|r| Job {
             id: r.get("id"),
             employment: EmploymentId::from_uuid(r.get("employment_id")),
             name: r.get("name"),
             position: r.get("title"),
-            prompt: r.get("assignment"),
+            prompt: r.get("work_context"),
+            coordination: r.get("coordination"),
             progress: r.get("progress"),
             purpose: r.get("purpose"),
             steps: r.get("steps"),
@@ -495,7 +560,9 @@ impl RuntimeStore for Database {
     async fn resume_execution(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()> {
         sqlx::query("UPDATE runtime_jobs j SET state='ready',updated_at=now(),queue_position=DEFAULT
             FROM scoped_runtime_jobs s WHERE j.id=s.id AND j.id=$1 AND j.employment_id=$2 AND j.purpose='execute'
-            AND j.state IN ('waiting','failed') RETURNING j.id")
+            AND j.state IN ('waiting','failed') AND NOT EXISTS(
+                SELECT FROM project_dialogues d WHERE d.origin=j.id AND d.blocking AND d.closed_at IS NULL)
+            RETURNING j.id")
             .bind(id).bind(actor.into_uuid()).fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
         Ok(())
     }
@@ -536,7 +603,12 @@ impl RuntimeStore for Database {
         session: Option<&[u8]>,
     ) -> StoreResult<()> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
+        if job.purpose == "agenda" {
+            sqlx::query("SELECT id FROM employee_plans WHERE job_id=$1 AND employment_id=$2 AND closed_at IS NULL FOR UPDATE")
+                .bind(job.id).bind(job.employment.into_uuid()).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+        }
         let state = match step.outcome {
+            Outcome::Coordinate => "waiting",
             Outcome::Done | Outcome::Wait if job.purpose == "plan" => {
                 delegate(&mut tx, job, step).await?
             }
@@ -582,6 +654,15 @@ impl RuntimeStore for Database {
         .await
         .map_err(db_error)?
         .ok_or(StoreError::StaleVersion)?;
+        if step.outcome == Outcome::Coordinate {
+            crate::dialogue::coordinate(&mut tx, job, &step.progress).await?;
+        } else if job.purpose == "agenda" && step.outcome == Outcome::Done {
+            crate::agenda::finish(&mut tx, job.id, &step.progress).await?;
+        } else if job.purpose == "meeting" {
+            crate::meeting::finish_turn(&mut tx, job.id).await?;
+        } else if job.purpose == "kickoff" && step.outcome == Outcome::Done {
+            crate::meeting::finish_kickoff(&mut tx, job.id).await?;
+        }
         tx.commit().await.map_err(db_error)?;
         Ok(())
     }

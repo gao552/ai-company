@@ -12,8 +12,100 @@ use uuid::Uuid;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
+/// Finalization shares the last speaker's transaction. A slow scheduler, restart
+/// or a full worker pool must not keep a completed meeting on the calendar.
+pub(super) async fn finish_turn(tx: &mut Tx<'_>, job: Uuid) -> StoreResult<()> {
+    let Some((id, open, dialogue)) = sqlx::query_as::<_, (Uuid, bool, bool)>(
+        "SELECT m.id,NOT m.cancelled AND m.ends_at>clock_timestamp(),j.dialogue_round IS NOT NULL
+        FROM meetings m JOIN runtime_jobs j
+        ON j.meeting_id=m.id WHERE j.id=$1 FOR UPDATE OF m",
+    )
+    .bind(job)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    else {
+        // Owner-led opening turns have no calendar reservation.
+        return Ok(());
+    };
+    if !open {
+        return Err(ai_company_application::ports::StoreError::StaleVersion);
+    }
+    if dialogue {
+        return crate::dialogue::advance(tx, Some(id)).await;
+    }
+    sqlx::query(
+        "UPDATE meetings m SET ends_at=least(ends_at,clock_timestamp())
+        WHERE id=$1 AND starts_at<clock_timestamp() AND NOT EXISTS(
+          SELECT FROM runtime_jobs j JOIN employments e ON e.id=j.employment_id
+          WHERE j.meeting_id=m.id AND e.status='active' AND j.state<>'done')",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
+pub(super) async fn finish_kickoff(tx: &mut Tx<'_>, job: Uuid) -> StoreResult<()> {
+    use ai_company_application::ports::StoreError;
+    use ai_company_domain::{
+        identity::TaskId,
+        task::{Action, Participant},
+    };
+    let row = sqlx::query(
+        "SELECT t.id,t.assignee,t.version FROM runtime_jobs j JOIN tasks t
+        ON t.id=j.task_id AND t.version=j.task_version AND t.assignee=j.employment_id
+        WHERE j.id=$1 AND t.pending_kickoff IS NOT NULL FOR UPDATE OF t",
+    )
+    .bind(job)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let Some(row) = row else { return Ok(()) };
+    let id = TaskId::from_uuid(row.get("id"));
+    let version: i32 = row.get("version");
+    let actor = Participant::Employee(EmploymentId::from_uuid(row.get("assignee")));
+    let minutes: Option<String> = sqlx::query_scalar(
+        "SELECT string_agg(name || ' ' || progress,E'\n' ORDER BY ordinal)
+        FROM kickoff_speakers WHERE id=$1 AND version=$2
+        HAVING count(*)>0 AND count(*)=count(*) FILTER (WHERE state='done')",
+    )
+    .bind(id.into_uuid())
+    .bind(version)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let Some(minutes) = minutes else {
+        return Ok(());
+    };
+    let mut task = crate::task::visible(tx, actor, id)
+        .await
+        .map_err(|_| StoreError::StaleVersion)?;
+    let (event, note) = task
+        .apply(actor, Action::RecordKickoff(minutes), false)
+        .map_err(|_| StoreError::StaleVersion)?;
+    sqlx::query("UPDATE tasks SET pending_kickoff=NULL,version=$2 WHERE id=$1")
+        .bind(id.into_uuid())
+        .bind(task.version)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    crate::task::record(tx, actor, id, event, &note).await?;
+    sqlx::query(
+        "UPDATE meetings SET ends_at=least(ends_at,clock_timestamp())
+        WHERE task_id=$1 AND task_version=$2 AND NOT cancelled AND starts_at<clock_timestamp()",
+    )
+    .bind(id.into_uuid())
+    .bind(version)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
 // Lock all calendars in the same order before checking and reserving a slot.
-async fn free_slot(
+pub(super) async fn free_slot(
     tx: &mut Tx<'_>,
     people: &[Uuid],
     mut start: DateTime<Utc>,
@@ -36,9 +128,9 @@ async fn free_slot(
     Ok(Some(start))
 }
 
-async fn notify(tx: &mut Tx<'_>, id: Uuid) -> StoreResult<()> {
-    sqlx::query("INSERT INTO employee_messages(sender_id,recipient_id,request_id,body)
-        SELECT host,p,gen_random_uuid(),jsonb_build_object('meeting_id',id,'kind',kind,'topic',topic,
+pub(super) async fn notify(tx: &mut Tx<'_>, id: Uuid) -> StoreResult<()> {
+    sqlx::query("INSERT INTO employee_messages(sender_id,recipient_id,request_id,system_notice,body)
+        SELECT host,p,gen_random_uuid(),true,jsonb_build_object('meeting_id',id,'kind',kind,'topic',topic,
             'starts_at',starts_at,'ends_at',ends_at,'cancelled',cancelled,'mandatory',task_id IS NOT NULL)::text
         FROM meetings CROSS JOIN LATERAL unnest(participants) p WHERE id=$1 AND p<>host")
         .bind(id).execute(&mut **tx).await.map_err(db_error)?;
@@ -96,6 +188,41 @@ impl MeetingStore for Database {
         .await
         .map_err(db_error)?
         .ok_or(MeetingError::Forbidden)?;
+        if matches!(response, Response::End) {
+            if host != actor {
+                return Err(MeetingError::Forbidden);
+            }
+            let active:bool=sqlx::query_scalar("SELECT NOT cancelled AND starts_at<now() AND ends_at>now() FROM meetings WHERE id=$1")
+                .bind(id).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if !active {
+                return Err(MeetingError::Conflict);
+            }
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM project_dialogues WHERE id=$1 AND closed_at IS NULL)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?
+            {
+                crate::dialogue::close(
+                    &mut tx,
+                    id,
+                    "召集人已提前结束会议，未登记新的决定。",
+                    false,
+                )
+                .await?;
+            } else {
+                sqlx::query("UPDATE meetings SET ends_at=now() WHERE id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                notify(&mut tx, id).await?;
+            }
+            tx.commit().await.map_err(db_error)?;
+            return Ok(());
+        }
         let sql=match response {
             Response::Cancel if host==actor=>"UPDATE meetings SET cancelled=true WHERE id=$1 AND host=$2",
             Response::Accept if host!=actor=>"UPDATE meetings SET accepted=array_append(accepted,$2) WHERE id=$1 AND NOT ($2=ANY(accepted))",
@@ -115,6 +242,7 @@ impl MeetingStore for Database {
         }
         if matches!(response, Response::Cancel) {
             notify(&mut tx, id).await?;
+            crate::dialogue::advance(&mut tx, Some(id)).await?;
         }
         tx.commit().await.map_err(db_error)?;
         Ok(())
@@ -126,6 +254,7 @@ impl Database {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         // A previously staffed team may have requested extra help after its first kickoff.
         let staffed=sqlx::query("SELECT t.id,t.assignee FROM tasks t JOIN staffed_plans p ON p.id=t.id AND p.version=t.version
+            WHERE NOT EXISTS (SELECT FROM project_dialogues d JOIN runtime_jobs j ON j.id=d.origin WHERE j.task_id=t.id AND d.blocking AND d.closed_at IS NULL)
             ORDER BY t.id FOR UPDATE OF t SKIP LOCKED").fetch_all(&mut *tx).await.map_err(db_error)?;
         for row in staffed {
             let id: Uuid = row.get("id");
@@ -184,11 +313,12 @@ impl Database {
             SELECT e.id,jsonb_build_object('topic',m.topic,'kind',m.kind,'host',m.host,'meeting_id',m.id)::text,true,'meeting',m.id
             FROM meetings m JOIN employments e ON e.id=ANY(m.accepted) AND e.status='active'
             JOIN employments h ON h.id=m.host AND h.status='active'
-            WHERE m.task_id IS NULL AND NOT m.cancelled AND m.starts_at<=now() AND now()<m.ends_at
+            WHERE m.task_id IS NULL AND NOT EXISTS (SELECT FROM project_dialogues d WHERE d.id=m.id) AND NOT m.cancelled AND m.starts_at<=now() AND now()<m.ends_at
             AND EXISTS (SELECT 1 FROM employments guest WHERE guest.id=ANY(m.accepted)
                         AND guest.id<>m.host AND guest.status='active')
             AND NOT EXISTS (SELECT 1 FROM runtime_jobs j WHERE j.meeting_id=m.id AND j.employment_id=e.id)
             ON CONFLICT DO NOTHING").execute(&mut *tx).await.map_err(db_error)?;
+        crate::dialogue::advance(&mut tx, None).await?;
         tx.commit().await.map_err(db_error)
     }
 }

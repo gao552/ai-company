@@ -92,7 +92,7 @@ impl Database {
             JOIN tasks c ON c.id=w.id AND c.state='completed'
             JOIN latest_submission s ON s.task_id=c.id
             JOIN task_events event ON event.task_id=w.parent_id AND event.version=$2
-            WHERE w.parent_id=$1 AND event.action<>'return'
+            WHERE w.parent_id=$1 AND event.action NOT IN ('return','iterate','iteration_requested')
             AND NOT EXISTS(SELECT 1 FROM task_bindings b WHERE b.target=$1
                 AND (b.kind<>'integer' OR (b.required_at='integrate' AND NOT EXISTS(
                     SELECT 1 FROM jsonb_each_text(s.outputs) o

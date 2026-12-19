@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[derive(serde::Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Delegation {
+    pub follow_up: Option<crate::agenda::FollowUp>,
     pub packages: Vec<Package>,
 }
 
@@ -86,6 +87,9 @@ impl Delegation {
     ) -> Result<Self, &'static str> {
         let plan: Self = serde_json::from_value(value)
             .map_err(|_| "请只返回约定的 packages 对象，每项明确指定一个 report 或 vacancy。")?;
+        if plan.follow_up.as_ref().is_some_and(|f| !f.valid(true)) {
+            return Err("个人计划须提供标题和有效的延时或事件。");
+        }
         if plan.packages.is_empty() {
             return Err("必须提出至少一个可独立交付的工作包。");
         }
@@ -207,6 +211,8 @@ impl Work<'_> {
 }
 
 pub struct Job {
+    /// Public directory and project-scoped decisions. Never a source of file permissions.
+    pub coordination: Option<serde_json::Value>,
     pub id: Uuid,
     pub employment: EmploymentId,
     pub name: String,
@@ -219,6 +225,7 @@ pub struct Job {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
+    Coordinate,
     Continue,
     Wait,
     Done,

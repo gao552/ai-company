@@ -15,7 +15,6 @@ import training
 
 class TrainingTest(unittest.TestCase):
     def test_failed_blind_exam_cannot_issue_handbook(self):
-        materials = [dict(id=i, title=f"source {i}", url="https://example.org", text="材料") for i in (1, 2)]
         record = {}
 
         def ask(_, data):
@@ -28,13 +27,13 @@ class TrainingTest(unittest.TestCase):
                 return {"answers": [dict(choice="B", reason="判断依据", fix="改进方法")] * 3}
             if "handbook" in data:
                 return {"cases": [dict(good="方案甲", bad="方案乙", reason="原因")] * 3}
-            return {"topics":["Concept art","Illustration"]}
+            return {"topics":["结构分析","表达"]}
 
-        with patch.object(training, "references", return_value=materials), \
-                patch.object(training.secrets, "choice", return_value=True):
+        with patch.object(training.secrets, "choice", return_value=True):
             with self.assertRaises(training.TrainingError):
                 training.study("原画师", ask, record.update)
         self.assertEqual(record["score"], "0/3")
+        self.assertEqual(record["sources"], [{"id":1, "title":"结构分析"}, {"id":2, "title":"表达"}])
 
     def test_wait_exam_retry_and_review(self):
         lab = room.Lab()
@@ -83,12 +82,14 @@ class TrainingTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
 
+        select_topics = training.learning_topics
+
         def readings(topics):
             if not started.is_set():
                 started.set()
                 proceed.wait(15)
                 raise training.TrainingError("资料暂不可用")
-            return [dict(id=i+1, title=t, url="https://example.org", text="示例资料") for i,t in enumerate(topics)]
+            return select_topics(topics)
 
         def wait_for(predicate):
             until = time.monotonic() + 50
@@ -107,7 +108,7 @@ class TrainingTest(unittest.TestCase):
         self.addCleanup(lab.close)
         self.addCleanup(proceed.set)
         with patch.object(room, "GATEWAY", f"http://127.0.0.1:{gateway.server_port}/"), \
-                patch.object(room, "load_hhh_key", return_value=""), patch.object(training,"references",readings):
+                patch.object(room, "load_hhh_key", return_value=""), patch.object(training,"learning_topics",readings):
             lab.speak({"text":"设计", "departments":"美术部", "harness":"off"})
             wait_for(lambda s: s["can_release"])
             lab.release(dict(goal="设计", requirement="给出方案", outputs="answer", criteria="明确"))
@@ -137,7 +138,7 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(len(lab.people),3)
             self.assertEqual(calls[4],("概念设计师","kickoff"))
             self.assertIn("核心知识",executions[0])
-            self.assertEqual(reviews[0]["outputs"],{"answer":"示例结果"})
+            self.assertEqual(reviews[0]["evidence"]["outputs_summary"],{"answer":"示例结果"})
             self.assertEqual(len(reviews), 2)
             self.assertIn("岗位自评未通过", executions[1])
             self.assertEqual(len(executions), 2)

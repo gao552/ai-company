@@ -10,6 +10,87 @@ import e2e
 
 
 class RuntimeTest(e2e.OrganizationTests):
+    def test_company_clock_demo(self):
+        # Real process, persisted agenda and a deliberately saturated local worker.
+        self.env.update(RUNTIME_MODEL_URL="", RUNTIME_HARNESS="off",
+                        RUNTIME_MODEL="test", RUNTIME_CONCURRENCY="1",
+                        RUNTIME_MODEL_KEY="", RUNTIME_TIMEOUT_SECONDS="30")
+        self.cli("seed-demo")
+
+        def sql(query):
+            return subprocess.check_output(
+                ["psql", "-X", "-qAt", "-w", "-v", "ON_ERROR_STOP=1", "-d", self.db, "-c", query],
+                env=self.pg_env, text=True).strip()
+
+        def wait_for(query, expected):
+            for _ in range(60):
+                if sql(query) == expected:
+                    return
+                time.sleep(0.15)
+            self.fail(f"Expected {expected} for {query}, got {sql(query)}")
+
+        sql("""INSERT INTO employee_plans(employment_id,request_id,title,due_at,automatic)
+               SELECT id,gen_random_uuid(),'offline',now(),true FROM employments LIMIT 1;
+               INSERT INTO meetings(host,kind,topic,starts_at,ends_at,participants,accepted)
+               SELECT ids[1],'coordination','offline',now(),now()+interval '5 minutes',ids,ids
+               FROM (SELECT (array_agg(id ORDER BY id))[1:2] ids FROM employments) people""")
+        self.start()
+        wait_for("SELECT count(*) FROM runtime_jobs WHERE purpose='agenda' AND state='ready'", "1")
+        wait_for("SELECT count(*) FROM runtime_jobs WHERE purpose='meeting'", "2")
+        self.stop()
+        sql("UPDATE meetings SET cancelled=true")
+        # A broken model configuration must also leave company operations online.
+        self.env["RUNTIME_MODEL_URL"] = "invalid"
+        self.start()
+        sql("""INSERT INTO employee_plans(employment_id,request_id,title,due_at,automatic)
+               SELECT id,gen_random_uuid(),'human',now(),false FROM employments LIMIT 1""")
+        wait_for("SELECT reason FROM employee_plans WHERE title='human'", "time")
+        self.stop()
+        started, release = threading.Event(), threading.Event()
+        seen = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                ctx = json.loads(payload["messages"][1]["content"])
+                assert ctx["purpose"] == "agenda"
+                title = json.loads(ctx["assignment"])["title"]
+                seen.append(title)
+                if title == "offline":
+                    started.set()
+                    release.wait(20)
+                    answer = {"action": "schedule", "plan": {"title": "later", "after_minutes": 30},
+                              "progress": "checked"}
+                else:
+                    answer = {"action": "done", "progress": "finished"}
+                content = json.dumps({"choices": [{"finish_reason": "stop",
+                                      "message": {"content": json.dumps(answer)}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+        gateway = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        self.addCleanup(release.set)
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        self.env["RUNTIME_MODEL_URL"] = f"http://127.0.0.1:{gateway.server_port}/"
+        self.start()
+        self.assertTrue(started.wait(10))
+        sql("""INSERT INTO employee_plans(employment_id,request_id,title,due_at,automatic)
+               SELECT id,gen_random_uuid(),'busy',now(),true FROM employments LIMIT 1""")
+        wait_for("SELECT count(*) FROM runtime_jobs WHERE purpose='agenda'", "2")
+        self.assertEqual(seen, ["offline"])
+        release.set()
+        wait_for("SELECT count(*) FROM employee_plans WHERE outcome='done'", "2")
+        self.assertEqual(seen, ["offline", "busy"])
+        self.assertEqual(sql("SELECT count(*) FROM employee_plans WHERE title='later' AND ready_at IS NULL"), "1")
+        self.assertEqual(sql("SELECT note FROM employee_plans WHERE title='offline'"), "checked")
+
     def test_rotation_demo(self):
         self.env.update(RUNTIME_MODEL_KEY="", RUNTIME_MODEL="test", RUNTIME_CONCURRENCY="2",
                         RUNTIME_TIMEOUT_SECONDS="2", RUNTIME_SLICE_SECONDS="1")
@@ -122,4 +203,4 @@ class RuntimeTest(e2e.OrganizationTests):
 
 
 if __name__ == "__main__":
-    unittest.main(defaultTest="RuntimeTest.test_rotation_demo")
+    unittest.main(defaultTest=["RuntimeTest.test_rotation_demo", "RuntimeTest.test_company_clock_demo"])

@@ -26,15 +26,7 @@ use std::{
 const CHUNK_SIZE: usize = 64 * 1024;
 const DEFAULT_SAMPLE_PATHS: usize = 16;
 
-pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
-    "_shared",
-    "_tmp",
-    "_inputs",
-    ".git",
-    ".godot",
-    "node_modules",
-    "__pycache__",
-];
+pub const DEFAULT_IGNORED_DIRS: &[&str] = &["_shared", "_tmp", "_inputs", ".git"];
 
 #[derive(Clone, Debug)]
 pub struct CaptureOptions {
@@ -774,22 +766,13 @@ impl StreamingUtf8Checker {
             self.carry.clear();
             &combined
         };
-        let mut offset = 0;
-        while offset < slice.len() {
-            match std::str::from_utf8(&slice[offset..]) {
-                Ok(_) => break,
-                Err(err) => {
-                    offset += err.valid_up_to();
-                    if err.error_len().is_none() {
-                        // Incomplete multi-byte sequence at chunk end; carry into next chunk.
-                        self.carry.extend_from_slice(&slice[offset..]);
-                        break;
-                    } else {
-                        self.valid = false;
-                        self.carry.clear();
-                        break;
-                    }
-                }
+        if let Err(err) = std::str::from_utf8(slice) {
+            if err.error_len().is_none() {
+                // Preserve the incomplete trailing sequence for the next chunk.
+                self.carry.extend_from_slice(&slice[err.valid_up_to()..]);
+            } else {
+                self.valid = false;
+                self.carry.clear();
             }
         }
     }
@@ -904,8 +887,7 @@ pub fn guess_media_type(path: &str, is_utf8: bool) -> &'static str {
         Some("mp3") => "audio/mpeg",
         Some("json") => "application/json",
         Some(
-            "gd" | "tscn" | "tres" | "godot" | "cfg" | "import" | "md" | "txt" | "py" | "rs"
-            | "toml" | "yaml" | "yml" | "shader" | "gdshader",
+            "cfg" | "md" | "txt" | "py" | "rs" | "toml" | "yaml" | "yml" | "shader" | "gdshader",
         ) => "text/plain",
         Some("pck" | "exe" | "dll" | "so" | "bin") => "application/octet-stream",
         _ => {
@@ -1082,16 +1064,16 @@ mod tests {
         // Create >128 files (140 scripts/scenes + binaries), including:
         // - Single binary > 4 MiB (5.5 MiB GLB mesh)
         // - Multiple large binary assets pushing total > 16 MiB (e.g., ~18.5 MiB total)
-        // - Real valid PNG image, TTF font, Godot .import sidecars, and UTF-8 scripts.
+        // - Real valid PNG image, TTF font, sample .import sidecars, and UTF-8 scripts.
         fs::create_dir_all(src.join("scripts")).unwrap();
         fs::create_dir_all(src.join("assets/textures")).unwrap();
         fs::create_dir_all(src.join("assets/models")).unwrap();
         fs::create_dir_all(src.join("assets/fonts")).unwrap();
-        fs::create_dir_all(src.join(".godot")).unwrap();
-        fs::write(src.join(".godot/should_ignore.cache"), b"rebuildable").unwrap();
+        fs::create_dir_all(src.join(".local")).unwrap();
+        fs::write(src.join(".local/should_ignore.cache"), b"rebuildable").unwrap();
 
         fs::write(
-            src.join("project.godot"),
+            src.join("team.txt"),
             "config_version=5\n[application]\nconfig/name=\"P04Test\"\n",
         )
         .unwrap();
@@ -1120,7 +1102,8 @@ mod tests {
         let level_pack = synthetic_glb_bytes(6 * 1024 * 1024 + 256 * 1024);
         fs::write(src.join("assets/models/level01.glb"), &level_pack).unwrap();
 
-        let opts = CaptureOptions::default();
+        let mut opts = CaptureOptions::default();
+        opts.ignored_dirs.push(".local".into());
         let manifest = store.capture_directory(&src, &opts).unwrap();
 
         // Verify ALL acceptance thresholds: >128 files, >4 MiB single file, >16 MiB total!
@@ -1129,7 +1112,7 @@ mod tests {
             "expected >128 files, got {}",
             manifest.file_count
         );
-        assert_eq!(manifest.file_count, 146); // 140 scripts + project.godot + png + .import + 3 big binaries
+        assert_eq!(manifest.file_count, 146); // 140 scripts + team.txt + png + .import + 3 big binaries
         assert!(
             manifest.total_bytes > 16 * 1024 * 1024,
             "expected >16 MiB total, got {}",
@@ -1140,7 +1123,7 @@ mod tests {
             .iter()
             .any(|e| e.path == "assets/models/boss.glb" && e.size_bytes > 4 * 1024 * 1024));
         assert_eq!(manifest.binary_file_count, 4); // png + boss.glb + ttf + level01.glb
-        assert!(manifest.skipped_ignored.iter().any(|s| s == ".godot/"));
+        assert!(manifest.skipped_ignored.iter().any(|s| s == ".local/"));
 
         // Verify every blob in store
         let verified = store.verify_manifest(&manifest.manifest_id).unwrap();
@@ -1176,7 +1159,7 @@ mod tests {
             big_font
         );
         assert!(dst.join("assets/textures/hero.png.import").is_file());
-        assert!(!dst.join(".godot").exists());
+        assert!(!dst.join(".local").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -4,16 +4,14 @@ pub mod acp;
 pub mod artifact_store;
 pub mod dsh;
 pub mod git_repo;
-pub mod godot;
 mod history;
 pub mod integration;
 pub mod process_guard;
 pub mod project_store;
 pub mod runtime;
 mod sandbox;
-pub mod toolchain;
 mod tools;
-mod vision;
+pub mod vision;
 pub mod win_acl;
 
 pub use vision::{is_svg, preview};

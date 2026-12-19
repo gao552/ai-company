@@ -74,8 +74,6 @@ pub struct ProjectMetadata {
     pub name: String,
     pub created_at_epoch_s: u64,
     pub updated_at_epoch_s: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine_lock: Option<String>,
     pub quota: ProjectQuota,
 }
 
@@ -142,7 +140,6 @@ pub struct ProjectSummary {
     pub root: PathBuf,
     pub created_at_epoch_s: u64,
     pub updated_at_epoch_s: u64,
-    pub engine_lock: Option<String>,
     pub has_pgdata: bool,
     pub has_lab_session: bool,
     pub usage: ProjectDiskUsage,
@@ -161,7 +158,6 @@ pub struct CacheCleanupReport {
     pub project_id: String,
     pub removed_entries: u64,
     pub freed_bytes: u64,
-    pub pruned_engine_caches: u64,
     pub remaining_cache_bytes: u64,
     pub preserved_durable_bytes: u64,
 }
@@ -287,7 +283,6 @@ impl ProjectStore {
         &self,
         project_id: &str,
         name: Option<&str>,
-        engine_lock: Option<&str>,
     ) -> Result<(ProjectLayout, ProjectMetadata, bool)> {
         let id = validate_identifier(project_id, "项目 ID")?;
         let raw_root = self.root.join(&id);
@@ -333,12 +328,6 @@ impl ProjectStore {
                     changed = true;
                 }
             }
-            if let Some(lock) = engine_lock.map(str::trim).filter(|s| !s.is_empty()) {
-                if meta.engine_lock.as_deref() != Some(lock) {
-                    meta.engine_lock = Some(lock.to_owned());
-                    changed = true;
-                }
-            }
             if changed {
                 meta.updated_at_epoch_s = now;
                 write_json_atomic(&layout.meta_file, &meta)?;
@@ -354,10 +343,6 @@ impl ProjectStore {
                     .to_owned(),
                 created_at_epoch_s: now,
                 updated_at_epoch_s: now,
-                engine_lock: engine_lock
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
                 quota: self.default_quota,
             };
             write_json_atomic(&layout.meta_file, &meta)?;
@@ -428,14 +413,10 @@ impl ProjectStore {
     }
 
     /// Remove ONLY rebuildable cache data (`cache/tmp`, `cache/dsh_home`,
-    /// `cache/bin`, and optionally `.godot/` folders inside `worktrees/`).
+    /// `cache/bin`). Employee workspaces are never traversed.
     /// Durable `repo/`, `worktrees/` source & assets, `artifacts/`, `releases/`,
     /// `state/pgdata/`, `logs/`, and `project.json` are NEVER deleted.
-    pub fn clean_rebuildable_cache(
-        &self,
-        project_id: &str,
-        include_engine_caches: bool,
-    ) -> Result<CacheCleanupReport> {
+    pub fn clean_rebuildable_cache(&self, project_id: &str) -> Result<CacheCleanupReport> {
         let (layout, meta) = self.load_metadata(project_id)?;
         let mut removed_entries = 0u64;
         let mut freed_bytes = 0u64;
@@ -467,39 +448,6 @@ impl ProjectStore {
             }
         }
 
-        let mut pruned_engine_caches = 0u64;
-        if include_engine_caches && layout.worktrees_dir.is_dir() {
-            let mut stack = vec![layout.worktrees_dir.clone()];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() || !ft.is_dir() {
-                        continue;
-                    }
-                    let name = entry.file_name();
-                    if name == ".git" {
-                        continue;
-                    }
-                    if name == ".godot" {
-                        let sz = dir_size_bytes(&p);
-                        if fs::remove_dir_all(&p).is_ok() {
-                            pruned_engine_caches += 1;
-                            removed_entries += 1;
-                            freed_bytes = freed_bytes.saturating_add(sz);
-                        }
-                    } else {
-                        stack.push(p);
-                    }
-                }
-            }
-        }
-
         // Recreate clean empty cache roots with Windows ACLs intact.
         let _ = win_acl::prepare_sandbox_dir(&layout.cache_tmp_dir, "项目临时缓存根目录")?;
         fs::create_dir_all(&layout.cache_dsh_home_dir)?;
@@ -510,7 +458,6 @@ impl ProjectStore {
             project_id: meta.id,
             removed_entries,
             freed_bytes,
-            pruned_engine_caches,
             remaining_cache_bytes: after.cache_bytes,
             preserved_durable_bytes: after.durable_bytes,
         })
@@ -545,7 +492,6 @@ impl ProjectStore {
                 root: layout.root,
                 created_at_epoch_s: meta.created_at_epoch_s,
                 updated_at_epoch_s: meta.updated_at_epoch_s,
-                engine_lock: meta.engine_lock,
                 has_pgdata,
                 has_lab_session,
                 usage,
@@ -636,57 +582,56 @@ mod tests {
         )
         .unwrap();
 
-        let (layout, meta, created) = store
-            .init_or_open("game_alpha", Some("Alpha Game"), Some("4.8"))
-            .unwrap();
+        let (layout, meta, created) = store.init_or_open("team_alpha", Some("Alpha")).unwrap();
         assert!(created);
-        assert_eq!(meta.name, "Alpha Game");
-        assert_eq!(meta.engine_lock.as_deref(), Some("4.8"));
+        assert_eq!(meta.name, "Alpha");
 
         // Reopen is idempotent and preserves metadata.
-        let (_layout2, meta2, created2) = store.init_or_open("game_alpha", None, None).unwrap();
+        let (_layout2, meta2, created2) = store.init_or_open("team_alpha", None).unwrap();
         assert!(!created2);
-        assert_eq!(meta2.name, "Alpha Game");
+        assert_eq!(meta2.name, "Alpha");
 
         // Allocate employee workspace and verify disjoint temp root.
         let emp = store
-            .allocate_employee_workspace("game_alpha", "emp_dev1")
+            .allocate_employee_workspace("team_alpha", "emp_dev1")
             .unwrap();
         assert!(win_acl::ensure_disjoint_dirs(&emp.workspace_dir, &emp.temp_root).is_ok());
 
         // Populate durable files across repo, worktree, artifacts, releases, state, AND rebuildable cache.
-        fs::write(layout.repo_dir.join("project.godot"), b"config_version=5").unwrap();
-        fs::write(emp.workspace_dir.join("player.gd"), b"extends Node").unwrap();
-        fs::create_dir_all(emp.workspace_dir.join(".godot")).unwrap();
+        fs::write(layout.repo_dir.join("notes.txt"), b"config_version=5").unwrap();
+        fs::write(emp.workspace_dir.join("draft.txt"), b"work in progress").unwrap();
+        fs::create_dir_all(emp.workspace_dir.join(".local")).unwrap();
         fs::write(
-            emp.workspace_dir.join(".godot").join("cache.bin"),
+            emp.workspace_dir.join(".local").join("cache.bin"),
             vec![1u8; 4096],
         )
         .unwrap();
         fs::write(layout.artifacts_dir.join("v1_sprite.png"), vec![9u8; 2048]).unwrap();
-        fs::write(layout.releases_dir.join("game.pck"), vec![7u8; 1024]).unwrap();
+        fs::write(layout.releases_dir.join("output.bin"), vec![7u8; 1024]).unwrap();
         fs::create_dir_all(&layout.pgdata_dir).unwrap();
         fs::write(layout.pgdata_dir.join("PG_VERSION"), b"16").unwrap();
         fs::write(emp.temp_root.join("scratch.tmp"), vec![3u8; 8192]).unwrap();
 
         // Quota enforcement rejects oversized allocation.
-        assert!(store.enforce_quota("game_alpha", 2 * 1024 * 1024).is_err());
+        assert!(store.enforce_quota("team_alpha", 2 * 1024 * 1024).is_err());
 
-        // Clean cache (including .godot engine cache) MUST preserve all durable data!
-        let report = store.clean_rebuildable_cache("game_alpha", true).unwrap();
-        assert!(report.freed_bytes >= 8192 + 4096);
-        assert_eq!(report.pruned_engine_caches, 1);
+        // Only platform caches may be removed.
+        let report = store.clean_rebuildable_cache("team_alpha").unwrap();
+        assert!(report.freed_bytes == 8192);
         assert!(!emp.temp_root.join("scratch.tmp").exists());
-        assert!(!emp.workspace_dir.join(".godot").exists());
+        assert_eq!(
+            fs::read(emp.workspace_dir.join(".local/cache.bin")).unwrap(),
+            vec![1u8; 4096]
+        );
 
         // Durable files remain intact and readable!
         assert_eq!(
-            fs::read(layout.repo_dir.join("project.godot")).unwrap(),
+            fs::read(layout.repo_dir.join("notes.txt")).unwrap(),
             b"config_version=5"
         );
         assert_eq!(
-            fs::read(emp.workspace_dir.join("player.gd")).unwrap(),
-            b"extends Node"
+            fs::read(emp.workspace_dir.join("draft.txt")).unwrap(),
+            b"work in progress"
         );
         assert_eq!(
             fs::read(layout.artifacts_dir.join("v1_sprite.png"))
@@ -695,7 +640,7 @@ mod tests {
             2048
         );
         assert_eq!(
-            fs::read(layout.releases_dir.join("game.pck"))
+            fs::read(layout.releases_dir.join("output.bin"))
                 .unwrap()
                 .len(),
             1024
