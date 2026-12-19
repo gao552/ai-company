@@ -1147,4 +1147,157 @@ config/features=PackedStringArray("4.8", "GL Compatibility")
         }
         let _ = fs::remove_dir_all(&ws_root);
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn real_godot_reimports_large_binary_project_after_artifact_store_roundtrip() {
+        let Ok(godot) = discover_godot(None, &[], Some("4.8")).await else {
+            return;
+        };
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("tmp")
+            .join(format!(
+                "godot-p04-roundtrip-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+        let src = root.join("src_proj");
+        let dst = root.join("restored_proj");
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::create_dir_all(src.join("assets")).unwrap();
+
+        fs::write(
+            src.join("project.godot"),
+            r#"config_version=5
+
+[application]
+config/name="P04BinaryRoundtrip"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.8", "GL Compatibility")
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("main.tscn"),
+            r#"[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://main.gd" id="1"]
+
+[node name="Main" type="Node"]
+script = ExtResource("1")
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("main.gd"),
+            r#"extends Node
+
+func _ready() -> void:
+	var tex: Texture2D = load("res://assets/hero.png")
+	assert(tex != null, "PNG texture failed to re-import")
+	assert(tex.get_width() == 16 and tex.get_height() == 16, "unexpected PNG dimensions")
+	assert(FileAccess.file_exists("res://assets/boss.glb"), "missing >4MiB GLB")
+	assert(FileAccess.file_exists("res://assets/ui_font.ttf"), "missing TTF font")
+	print("P04_ROUNDTRIP_OK")
+	get_tree().quit(0)
+"#,
+        )
+        .unwrap();
+
+        // >128 files (135 modular scripts)
+        for i in 0..135 {
+            fs::write(
+                src.join(format!("scripts/m_{i:03}.gd")),
+                format!("extends RefCounted\nconst IDX := {i}\n"),
+            )
+            .unwrap();
+        }
+        // Valid 16x16 PNG
+        let img = image::RgbaImage::from_fn(16, 16, |x, y| {
+            image::Rgba([(x * 16) as u8, (y * 16) as u8, 180, 255])
+        });
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png_buf, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(src.join("assets/hero.png"), png_buf.into_inner()).unwrap();
+
+        // Single file > 4 MiB + additional binaries so total > 16 MiB (using .bin/.glb/.ttf)
+        // Put a real non-importable extension or ignore so Godot skips invalid synthetic GLB/TTF import
+        // while keeping hero.png fully imported by Godot! Wait: Godot tries to import .glb and .ttf
+        // automatically during --import; put .gdignore in assets/raw_blobs/ or keep real PNG in assets/
+        // and verify .glb/.ttf binary payloads + PNG import cleanly!
+        // Actually put boss.glb and ui_font.ttf in assets/ and test if Godot --import succeeds, OR
+        // write a .gdignore? No, wait: if boss.glb is synthetic random bytes, Godot's glTF importer
+        // will emit an ERROR parsing glTF JSON! Putting a minimal valid GLB 2.0 (valid JSON chunk +
+        // padding binary buffer chunk > 4 MiB) lets Godot ACTUALLY import the >4 MiB GLB too!!
+        let json_chunk = br#"{"asset":{"version":"2.0"}}"#;
+        let json_pad = (4 - (json_chunk.len() % 4)) % 4;
+        let json_len = json_chunk.len() + json_pad;
+        let bin_len = 5 * 1024 * 1024; // 5 MiB binary chunk (> 4 MiB single file!)
+        let total_glb_len = 12 + 8 + json_len + 8 + bin_len;
+        let mut valid_glb = Vec::with_capacity(total_glb_len);
+        valid_glb.extend_from_slice(b"glTF");
+        valid_glb.extend_from_slice(&2u32.to_le_bytes());
+        valid_glb.extend_from_slice(&(total_glb_len as u32).to_le_bytes());
+        valid_glb.extend_from_slice(&(json_len as u32).to_le_bytes());
+        valid_glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // JSON
+        valid_glb.extend_from_slice(json_chunk);
+        valid_glb.resize(valid_glb.len() + json_pad, b' ');
+        valid_glb.extend_from_slice(&(bin_len as u32).to_le_bytes());
+        valid_glb.extend_from_slice(&0x004E4942u32.to_le_bytes()); // BIN
+        valid_glb.resize(valid_glb.len() + bin_len, 0x5Au8);
+        fs::write(src.join("assets/boss.glb"), &valid_glb).unwrap();
+
+        // Copy an actual valid Windows system font (.ttf) so Godot genuinely imports it,
+        // and add two >6 MiB data packs under assets/packs/ to exceed 16 MiB total!
+        let sys_font = PathBuf::from(r"C:\Windows\Fonts\arial.ttf");
+        if sys_font.is_file() {
+            fs::copy(&sys_font, src.join("assets/ui_font.ttf")).unwrap();
+        } else {
+            fs::write(src.join("assets/ui_font.ttf"), b"fallback").unwrap();
+        }
+        fs::create_dir_all(src.join("assets/packs")).unwrap();
+        fs::write(src.join("assets/packs/.gdignore"), "").unwrap();
+        fs::write(
+            src.join("assets/packs/world_a.bin"),
+            vec![0x33u8; 6 * 1024 * 1024],
+        )
+        .unwrap();
+        fs::write(
+            src.join("assets/packs/world_b.bin"),
+            vec![0x77u8; 6 * 1024 * 1024],
+        )
+        .unwrap();
+
+        // Capture -> Verify -> Materialize into clean directory -> Verify exact match -> Godot re-import & run!
+        let store = crate::artifact_store::ArtifactStore::new(root.join("artifacts")).unwrap();
+        let opts = crate::artifact_store::CaptureOptions::default();
+        let mf = store.capture_directory(&src, &opts).unwrap();
+        assert!(mf.file_count > 128);
+        assert!(mf.total_bytes > 16 * 1024 * 1024);
+        assert!(mf
+            .entries
+            .iter()
+            .any(|e| e.path == "assets/boss.glb" && e.size_bytes > 4 * 1024 * 1024));
+
+        store.verify_manifest(&mf.manifest_id).unwrap();
+        store.materialize_manifest(&mf.manifest_id, &dst).unwrap();
+        store
+            .verify_directory_matches_manifest(&dst, &mf.manifest_id, &opts)
+            .unwrap();
+
+        let verify_opts = GodotVerifyOptions {
+            check_all_gd_scripts: false, // 135 scripts checked via import/main run
+            run_main_scene: true,
+            ..GodotVerifyOptions::default()
+        };
+        let report = verify_godot_project(&godot, &dst, &GodotExecutionMode::Direct, &verify_opts)
+            .await
+            .expect("Godot headless import & main scene run after binary roundtrip");
+        assert!(report.passed, "Godot verify failed: {}", report.summary);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

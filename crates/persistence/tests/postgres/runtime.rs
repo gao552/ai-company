@@ -776,3 +776,316 @@ async fn staffing_and_delivery_events() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn reference_contracts_tiered_brief_and_bounded_rework_context() {
+    use ai_company_application::{
+        context::{BriefRef, Criterion, Level, Origin, Requirement, Source, TaskBrief},
+        delivery::{Binding, DeliveryStore},
+        task::{Proposal, TaskService, TaskStore},
+    };
+    use ai_company_domain::{
+        task::{Action, Participant::*},
+        HumanId,
+    };
+    use serde_json::json;
+
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let hire = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (art_agent, a) = org.hire(profile("美术"), hire).await.unwrap();
+        let (dev_agent, d) = org.hire(profile("程序"), hire).await.unwrap();
+        let (art_emp, dev_emp) = (a.snapshot().id, d.snapshot().id);
+        let human = HumanId::from_uuid(
+            sqlx::query_scalar("SELECT owner_id FROM companies")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+        );
+        let source = Source::initial();
+        let doc: Requirement = serde_json::from_value(json!({
+            "content": "产出完整二进制资产包。集成并运行关卡逻辑。",
+            "fragments": [
+                {"key": "assets", "text": "产出完整二进制资产包。"},
+                {"key": "gameplay", "text": "集成并运行关卡逻辑。"}
+            ]
+        }))
+        .unwrap();
+        db.publish_requirement(Human(human), source.clone(), doc)
+            .await
+            .unwrap();
+
+        let owner = TaskService::new(db, Human(human));
+        let lead = TaskService::new(db, Employee(boss));
+
+        // Tiered engineering brief: >2048 chars across structured outputs + checks + spec_refs,
+        // while core summary (objective + criteria) stays concise <= 2048 chars.
+        let mut root_outputs = vec![
+            "asset_manifest".to_owned(),
+            "hero_png".to_owned(),
+            "asset_branch".to_owned(),
+            "build_log".to_owned(),
+        ];
+        for i in 0..45 {
+            root_outputs.push(format!(
+                "assets/levels/level_{i:02}_tileset_and_prefabs.tscn"
+            ));
+        }
+        let checks: Vec<Criterion> = (0..15)
+            .map(|i| Criterion {
+                text: format!(
+                    "工程验收检查 {i:02}：校验 SHA-256 一致性、无头导入通过且二进制资产无损坏"
+                ),
+                origin: Origin::Technical,
+                level: Level::Required,
+            })
+            .collect();
+        let sha = "c".repeat(64);
+        let spec_refs = vec![
+            BriefRef {
+                kind: "manifest".into(),
+                id: "mf_0123456789abcdef01234567".into(),
+                label: Some("基线工程骨架".into()),
+                sha256: Some(sha.clone()),
+            },
+            BriefRef {
+                kind: "git_ref".into(),
+                id: "main".into(),
+                label: Some("主干基线".into()),
+                sha256: None,
+            },
+        ];
+
+        let root_task = owner
+            .propose_delivery(
+                None,
+                Proposal {
+                    parent: None,
+                    candidate: boss,
+                    objective: "完成大工程二进制资产与玩法集成".into(),
+                    criteria: "全部二进制制品与目录清单校验一致".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: Some(source),
+                    refs: vec!["assets".into(), "gameplay".into()],
+                    outputs: root_outputs,
+                    checks,
+                    spec_refs: spec_refs.clone(),
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        lead.change(root_task.id, 1, Action::Accept).await.unwrap();
+        lead.change(
+            root_task.id,
+            2,
+            Action::RecordKickoff("确认引用契约与分支规范".into()),
+        )
+        .await
+        .unwrap();
+
+        // Subtask 1 (upstream): delivers manifest + artifact + git_ref + huge text output
+        let sub_art = lead
+            .propose_brief(
+                None,
+                Proposal {
+                    parent: Some(root_task.id),
+                    candidate: art_emp,
+                    objective: "制作二进制资产与目录快照".into(),
+                    criteria: "逐文件 SHA-256 校验一致".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: None,
+                    refs: vec!["assets".into()],
+                    outputs: vec![
+                        "asset_manifest".into(),
+                        "hero_png".into(),
+                        "asset_branch".into(),
+                        "build_log".into(),
+                    ],
+                    checks: vec![],
+                    spec_refs: spec_refs.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Subtask 2 (downstream): binds artifact, manifest, AND git_ref at execute phase!
+        let sub_dev = lead
+            .propose_brief(
+                None,
+                Proposal {
+                    parent: Some(root_task.id),
+                    candidate: dev_emp,
+                    objective: "接入上游二进制资产并完成关卡验证".into(),
+                    criteria: "重新导入与运行通过".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: None,
+                    refs: vec!["gameplay".into()],
+                    outputs: vec!["game_manifest".into()],
+                    checks: vec![],
+                    spec_refs,
+                }),
+            )
+            .await
+            .unwrap();
+
+        db.bind_input(
+            Employee(boss),
+            sub_dev.id,
+            Binding {
+                expected: 1,
+                source: sub_art.id.into_uuid(),
+                output: "asset_manifest".into(),
+                input: "upstream_manifest".into(),
+                kind: "manifest".into(),
+                required_at: "execute".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db.bind_input(
+            Employee(boss),
+            sub_dev.id,
+            Binding {
+                expected: 2,
+                source: sub_art.id.into_uuid(),
+                output: "hero_png".into(),
+                input: "hero_texture".into(),
+                kind: "artifact".into(),
+                required_at: "execute".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db.bind_input(
+            Employee(boss),
+            sub_dev.id,
+            Binding {
+                expected: 3,
+                source: sub_art.id.into_uuid(),
+                output: "asset_branch".into(),
+                input: "upstream_git".into(),
+                kind: "git_ref".into(),
+                required_at: "execute".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let art_svc = TaskService::new(db, Employee(art_emp));
+        let dev_svc = TaskService::new(db, Employee(dev_emp));
+        art_svc.change(sub_art.id, 1, Action::Accept).await.unwrap();
+        dev_svc.change(sub_dev.id, 4, Action::Accept).await.unwrap();
+
+        // Downstream cannot execute before upstream reference outputs are approved.
+        assert!(db
+            .enqueue(dev_emp, Work::Execute(sub_dev.id))
+            .await
+            .is_err());
+
+        let mf_val = json!({
+            "ref_type": "manifest",
+            "manifest_id": "mf_aaaaaaaaaaaaaaaaaaaaaaaa",
+            "root_sha256": sha,
+            "file_count": 150,
+            "total_bytes": 22_000_000,
+            "binary_file_count": 12,
+            "sample_paths": ["project.godot", "assets/hero.png", "assets/boss.glb"]
+        });
+        let art_val = json!({
+            "ref_type": "artifact",
+            "artifact_id": "art_bbbbbbbbbbbbbbbbbbbbbbbb",
+            "path": "assets/hero.png",
+            "size_bytes": 5_500_000,
+            "sha256": sha,
+            "media_type": "image/png"
+        });
+        let git_val = json!({
+            "ref_type": "git_ref",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "branch": "feat/assets-v1",
+            "repo": "repo"
+        });
+        let huge_log = "LOG_LINE_".repeat(30_000); // ~270 KiB text
+
+        // Submit v1 with reference outputs + huge 270 KiB log
+        art_svc
+            .submit(
+                sub_art.id,
+                2,
+                "资产初版提交".into(),
+                [
+                    ("asset_manifest".into(), mf_val.clone()),
+                    ("hero_png".into(), art_val.clone()),
+                    ("asset_branch".into(), git_val.clone()),
+                    ("build_log".into(), json!(huge_log)),
+                ]
+                .into(),
+            )
+            .await
+            .unwrap();
+
+        // Reviewer returns the task -> rework execute prompt MUST use compact references,
+        // NEVER inlining the 270 KiB log!
+        lead.change(
+            sub_art.id,
+            3,
+            Action::Return("贴图尺寸需调整并补充法线贴图".into()),
+        )
+        .await
+        .unwrap();
+        db.enqueue(art_emp, Work::Execute(sub_art.id))
+            .await
+            .unwrap();
+        let rework_job = db.next_job(art_agent.id).await.unwrap().unwrap();
+        assert!(
+            rework_job.prompt.len() < 8192,
+            "rework prompt must not overflow for large projects, got {} bytes",
+            rework_job.prompt.len()
+        );
+        assert!(rework_job.prompt.contains("贴图尺寸需调整并补充法线贴图"));
+        assert!(rework_job.prompt.contains("mf_aaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(rework_job.prompt.contains("art_bbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert!(rework_job.prompt.contains("feat/assets-v1"));
+        assert!(rework_job.prompt.contains("submission_output"));
+        assert!(!rework_job.prompt.contains(&"LOG_LINE_".repeat(100)));
+
+        // Resubmit v2 and approve -> downstream task receives exact reference bindings!
+        art_svc
+            .submit(
+                sub_art.id,
+                4,
+                "资产二版已整改".into(),
+                [
+                    ("asset_manifest".into(), mf_val.clone()),
+                    ("hero_png".into(), art_val.clone()),
+                    ("asset_branch".into(), git_val.clone()),
+                    ("build_log".into(), json!("ok")),
+                ]
+                .into(),
+            )
+            .await
+            .unwrap();
+        lead.change(sub_art.id, 5, Action::Approve).await.unwrap();
+
+        db.enqueue(dev_emp, Work::Execute(sub_dev.id))
+            .await
+            .unwrap();
+        let dev_job = db.next_job(dev_agent.id).await.unwrap().unwrap();
+        let dev_prompt: serde_json::Value = serde_json::from_str(&dev_job.prompt).unwrap();
+        assert_eq!(dev_prompt["resolved_inputs"]["upstream_manifest"], mf_val);
+        assert_eq!(dev_prompt["resolved_inputs"]["hero_texture"], art_val);
+        assert_eq!(dev_prompt["resolved_inputs"]["upstream_git"], git_val);
+    }
+
+    with_db(check).await;
+}

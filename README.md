@@ -27,12 +27,12 @@ AI Company 是用 Rust 和 PostgreSQL 实现的多智能体协作框架。每个
 
 ### 大型游戏开发测试前的基础设施改造
 
-**状态：进行中（P0-1、P0-2、P0-3 已完成）。** 首轮建议用 Godot 4.8、GDScript 和 Windows 桌面端验证。工具发现、权限、工程存储、协作和验收应由通用基础设施提供，Godot 只负责引擎相关的导入、运行和导出。权限和任务状态由代码检查，模型不能通过提示词自行授权或宣布验收通过。
+**状态：进行中（P0-1、P0-2、P0-3、P0-4 已完成）。** 首轮建议用 Godot 4.8、GDScript 和 Windows 桌面端验证。工具发现、权限、工程存储、协作和验收应由通用基础设施提供，Godot 只负责引擎相关的导入、运行和导出。权限和任务状态由代码检查，模型不能通过提示词自行授权或宣布验收通过。
 
 #### 当前限制
 
 - **员工执行环境**。已实现通用工具探测/版本锁定（[toolchain.rs](crates/harness/src/toolchain.rs)）与 Godot 控制台运行/无头校验（[godot.rs](crates/harness/src/godot.rs)，支持 `probe-tools`、`preflight-godot`、`verify-godot`），无需全局 PATH。[DSH 执行器](crates/harness/src/dsh.rs) 已修复 Windows 沙箱临时目录分离、非系统盘 NTFS ACL 准备、Windows Job Object 进程树回收、工具环境注入与启动预检（`preflight-sandbox`）。当前默认导出模板目录为空，尚未验证员工自主下载安装依赖。
-- **工程交付与持久化**。已实现分层持久化项目工作区与容量配额管理（[project_store.rs](crates/harness/src/project_store.rs)，`project init/list/status/clean-cache`），[测试台](apps/lab/room.py) 已持久化 `repo/`、`worktrees/`、`artifacts/`、`releases/`、`state/pgdata/` 与 `logs/`，关闭时仅清理可重建 `cache/` 并支持重启后打开恢复同一项目。DSH 收集器目前仍只保留 UTF-8 文本（最多 128 文件、单文件 4 MiB、合计 16 MiB），`task_bindings` 仅支持 `integer` 与 `text`，`brief` 额外说明硬限 2048 字符，退回重做时会把上次 `outputs` 原样拼入提示词。
+- **工程交付与持久化**。已实现分层持久化项目工作区与容量配额管理（[project_store.rs](crates/harness/src/project_store.rs)，`project init/list/status/clean-cache`），[测试台](apps/lab/room.py) 已持久化 `repo/`、`worktrees/`、`artifacts/`、`releases/`、`state/pgdata/` 与 `logs/`，关闭时仅清理可重建 `cache/` 并支持重启后打开恢复同一项目。已实现内容寻址二进制制品存储与完整目录快照（[artifact_store.rs](crates/harness/src/artifact_store.rs)，`artifact capture/verify/materialize/inspect`），DSH 执行结束自动捕获完整目录清单（支持超 128 文件、单文件超 4 MiB、总计超 16 MiB 及 PNG/GLB/字体等二进制，禁止静默丢弃）。[0022_reference_contracts.sql](migrations/0022_reference_contracts.sql) 与 [delivery.rs](crates/application/src/delivery.rs) 已将 `task_bindings` 扩展至 `artifact`/`git_ref`/`manifest`，[context.rs](crates/application/src/context.rs) 将工程 `brief` 分层为摘要层（2048 字）、结构化交付/检查层（16384 字）与外部引用层（`spec_refs`），退回重做改传受控引用摘要而非内联大工程全文。
 - **协作、验收与调度**。员工按任务使用独立目录，缺少分支合并与回滚。`integrate` 当前固定为无工具模式（`NoTools`），无法在工作区合入分支或运行构建校验；`review` 与[岗前自评](apps/server/src/runtime/assessment.rs)只面向内联文本和 SVG 预览，无法消费工程 diff、测试日志或游戏截图。父任务一旦拆分即禁止追加新子任务，不支持整合后派发修复单或多里程碑迭代。测试台默认并发为 2、DSH 总超时 30 分钟，且调度缺少 Token/返工熔断；岗前培训当前强依赖在线英文维基百科。
 
 #### P0 · 大型协作测试前完成

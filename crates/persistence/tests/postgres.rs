@@ -83,7 +83,7 @@ async fn migration_is_repeatable_and_enforces_constraints() {
             .fetch_one(pool)
             .await
             .unwrap();
-        assert_eq!(count, 18);
+        assert_eq!(count, 22);
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_tables
             WHERE schemaname=current_schema() AND tablename <> '_sqlx_migrations'",
@@ -91,7 +91,7 @@ async fn migration_is_repeatable_and_enforces_constraints() {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(count, 31);
+        assert_eq!(count, 32);
         pool.execute("INSERT INTO human_principals(display_name) VALUES ('owner')")
             .await
             .unwrap();
