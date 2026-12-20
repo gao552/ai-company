@@ -74,7 +74,7 @@ fn classify(job: &Job, text: &str) -> Result<(Outcome, String), &'static str> {
     }
     if action.is_some() && action::is_coordination(job, &value.to_string()) {
         return action::decision(job, &value.to_string())
-            .ok_or("请核对可选的协作操作、接收人和必填字段，协作请求不能附带成果。");
+            .ok_or("请核对可选的协作操作、对象和必填字段，协作请求不能混入正式交付或验收。");
     }
     if job.purpose == "review" && action == Some("approve") && fields.len() == 1 {
         return Ok((Outcome::Done, value.to_string()));
@@ -286,6 +286,162 @@ mod tests {
         assert!(
             coordination_step(&job, r#"{"action":"message","body":"recall_team"}"#, 0, 0).is_none()
         );
+    }
+
+    #[test]
+    fn sharing_a_partial_snapshot_is_optional_and_never_submits_work() {
+        let mut job = job();
+        let ask = json!({"action":"request_inspection","outputs":{"report":"草案"},
+            "question":"叙事清楚吗？","progress":"继续制作"});
+        let mut show = json!({"action":"show_progress","outputs":{"report":1},"progress":"初稿"});
+        let decide = |j: &Job, v: &Value| action::decision(j, &v.to_string()).map(|v| v.0);
+        assert!(decide(&job, &ask).is_none());
+        job.coordination = Some(json!({"inspection":{"can_share":true}}));
+        job.prompt = json!({"delivery_keys":["report","appendix"]}).to_string();
+        for purpose in ["plan", "review", "agenda", "execute", "integrate"] {
+            job.purpose = purpose.into();
+            for cmd in [&ask, &show] {
+                assert_eq!(
+                    decide(&job, cmd),
+                    matches!(purpose, "execute" | "integrate").then_some(Outcome::Coordinate)
+                );
+            }
+        }
+        assert!(action::inspection_guide(&job).contains("request_inspection"));
+        for value in [
+            json!({"workspace":"draft"}),
+            json!({"file":"draft/test.txt"}),
+            json!({"ref_type":"git_ref","commit":"a".repeat(40)}),
+        ] {
+            show["outputs"]["report"] = value;
+            assert_eq!(decide(&job, &show), Some(Outcome::Coordinate));
+        }
+        for (key, value) in [
+            ("outputs", json!({})),
+            ("outputs", json!({"report":true})),
+            ("outputs", json!({"report":"草案","other":1})),
+            ("outputs", json!({"report":{"workspace":"../secret"}})),
+            (
+                "outputs",
+                json!({"report":{"file":"draft","workspace":"."}}),
+            ),
+            ("outputs", json!({"report":{"ref_type":"artifact"}})),
+            ("question", json!("字".repeat(501))),
+            ("progress", json!(" ")),
+            ("verification", json!({})),
+        ] {
+            let mut invalid = ask.clone();
+            invalid[key] = value;
+            assert!(decide(&job, &invalid).is_none());
+            assert_eq!(
+                parse(&job, &invalid.to_string(), 0, 0).outcome,
+                Outcome::Continue
+            );
+        }
+        job.prompt = "{}".into();
+        assert!(decide(&job, &show).is_none());
+        assert_eq!(
+            coordination_step(&job, &ask.to_string(), 0, 0)
+                .unwrap()
+                .outcome,
+            Outcome::Continue
+        );
+    }
+
+    #[test]
+    fn inspection_is_scoped_to_children_and_feedback_to_the_viewed_snapshot() {
+        let mut job = job();
+        let child = uuid::Uuid::new_v4();
+        let snapshot = uuid::Uuid::new_v4();
+        let inspect = json!({"action":"inspect_work","task_id":child,"progress":"检查"});
+        let feedback = json!({"action":"inspection_feedback","snapshot":snapshot,
+            "feedback":"请核对第一段","progress":"已查看"});
+        let decide = |j: &Job, v: &Value| action::decision(j, &v.to_string()).map(|v| v.0);
+        job.purpose = "review".into();
+        assert!(decide(&job, &inspect).is_none());
+        job.coordination = Some(json!({"inspection":{"children":[{"task_id":child}]}}));
+        assert_eq!(decide(&job, &inspect), Some(Outcome::Coordinate));
+        assert!(decide(&job, &feedback).is_none());
+        job.coordination = Some(json!({"inspection":{"reminder":true,
+            "children":[{"task_id":child}],"current":{"snapshot":snapshot}}}));
+        assert_eq!(decide(&job, &feedback), Some(Outcome::Coordinate));
+        for (cmd, key, value) in [
+            (&inspect, "task_id", json!(job.id)),
+            (&inspect, "snapshot", json!(uuid::Uuid::nil())),
+            (&feedback, "snapshot", json!(job.id)),
+            (&feedback, "feedback", json!("字".repeat(2001))),
+            (&feedback, "feedback", json!(" ")),
+            (&feedback, "outputs", json!({})),
+        ] {
+            let mut invalid = cmd.clone();
+            invalid[key] = value;
+            assert!(decide(&job, &invalid).is_none());
+        }
+        for action in ["approve", "return"] {
+            let mut mixed = feedback.clone();
+            mixed["action"] = json!(action);
+            assert_eq!(
+                parse(&job, &mixed.to_string(), 0, 0).outcome,
+                Outcome::Continue
+            );
+        }
+        job.purpose = "agenda".into();
+        assert!(action::inspection_guide(&job).contains("done"));
+        assert_eq!(decide(&job, &json!({"action":"done"})), Some(Outcome::Done));
+        assert_eq!(decide(&job, &feedback), Some(Outcome::Coordinate));
+        for source in ["research", "support", "project_invitation", "consultation"] {
+            job.prompt = json!({"source":source}).to_string();
+            assert!(action::inspection_guide(&job).is_empty());
+            assert!(decide(&job, &inspect).is_none());
+            assert!(decide(&job, &feedback).is_none());
+        }
+    }
+
+    #[test]
+    fn json_and_dsml_inspection_requests_stay_separate_from_acceptance() {
+        let mut job = job();
+        let task = uuid::Uuid::new_v4();
+        let version = uuid::Uuid::new_v4();
+        job.coordination = Some(json!({"inspection":{"can_share":true,
+            "children":[{"task_id":task}],"current":{"snapshot":version}}}));
+        for (purpose, cmd) in [
+            (
+                "execute",
+                json!({"action":"show_progress","outputs":{"report":"草稿"},"progress":"继续"}),
+            ),
+            (
+                "integrate",
+                json!({"action":"request_inspection","outputs":{"report":2},"progress":"继续"}),
+            ),
+            (
+                "agenda",
+                json!({"action":"inspect_work","task_id":task,"snapshot":version,"progress":"核对"}),
+            ),
+            (
+                "review",
+                json!({"action":"inspection_feedback","snapshot":version,"feedback":"意见","progress":"已查看"}),
+            ),
+        ] {
+            job.purpose = purpose.into();
+            let args: String = cmd
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| {
+                    let kind = v.is_string();
+                    let text = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+                    format!(r#"<｜DSML｜ parameter name="{k}" string="{kind}">{text}</｜DSML｜ parameter>"#)
+                })
+                .collect();
+            let tagged = format!(
+                r#"<｜DSML｜ calls><｜DSML｜ invoke name="tool">{args}</｜DSML｜ invoke></｜DSML｜ calls>"#
+            );
+            for text in [cmd.to_string(), tagged] {
+                let step = super::super::parse_step_text(&text, 1, 1, &job);
+                assert_eq!(step.outcome, Outcome::Coordinate);
+                assert_eq!(serde_json::from_str::<Value>(&step.progress).unwrap(), cmd);
+            }
+        }
     }
 
     #[test]

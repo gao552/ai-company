@@ -14,6 +14,7 @@ use ai_company_application::{
         FoundingStore, HiringRequest, HiringRequestDraft, HiringRequestService,
         HiringRequestStatus, HiringRequestStore, RosterStore,
     },
+    inspection::{InspectionStore, OpenInspection},
     material::{MaterialStore, Upload},
     meeting::{Booking, MeetingStore, Response as MeetingResponse},
     memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
@@ -811,7 +812,7 @@ async fn work_reply<S: RuntimeStore>(
         .filter(|j| j.employment == p.employment && j.id == id && j.steps == input.step)
         .ok_or(EmployeeToolError::Conflict)?;
     let (outcome, progress) =
-        ai_company_application::action::decision(&job, &input.decision.to_string())
+        ai_company_application::inspection::external_decision(&job, &input.decision)
             .ok_or(EmployeeToolError::Invalid)?;
     store
         .checkpoint(
@@ -833,6 +834,48 @@ async fn agenda<S: AgendaStore>(
     Extension(p): Extension<EmployeePrincipal>,
 ) -> Reply {
     Ok(Json(store.agenda(p.employment).await?))
+}
+
+#[derive(Deserialize)]
+struct InspectionPage {
+    #[serde(default)]
+    offset: u32,
+}
+
+async fn inspectable_work<S: InspectionStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Query(page): Query<InspectionPage>,
+) -> Reply {
+    Ok(Json(
+        store.inspectable_work(p.employment, page.offset).await?,
+    ))
+}
+
+async fn inspect_work<S: InspectionStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(input): Json<OpenInspection>,
+) -> Reply {
+    Ok(Json(store.inspect_work(p.employment, input).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectionFeedback {
+    feedback: String,
+}
+
+async fn inspection_feedback<S: InspectionStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<InspectionFeedback>,
+) -> Reply {
+    store
+        .inspection_feedback(p.employment, id, &input.feedback)
+        .await?;
+    Ok(Json(json!({"inspection":id})))
 }
 
 async fn create_plan<S: AgendaStore>(
@@ -1255,6 +1298,11 @@ where
         )
         .route("/work", get(current_work::<S>))
         .route("/work/{id}", post(work_reply::<S>))
+        .route(
+            "/inspections",
+            get(inspectable_work::<S>).post(inspect_work::<S>),
+        )
+        .route("/inspections/{id}/feedback", post(inspection_feedback::<S>))
         .route("/plans", get(agenda::<S>).post(create_plan::<S>))
         .route("/plans/{id}/{action}", post(act_on_plan::<S>))
         .route("/meetings", get(meetings::<S>).post(book_meeting::<S>))

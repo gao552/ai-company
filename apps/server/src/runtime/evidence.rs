@@ -26,6 +26,7 @@ pub(super) struct EvidenceBundle {
     pub images: Vec<RuntimeImage>,
     pub written_files: Vec<String>,
     pub preview_files: Vec<String>,
+    pub unavailable: Vec<String>,
     pub is_engineering_delivery: bool,
     // Private to a single assessment. Never serialize the underlying texts,
     // file store, or paths into the assessment or the external review.
@@ -115,12 +116,20 @@ pub(super) async fn assessment_bundle(
     build(outputs, artifact_store, git_repo, None, true).await
 }
 
+pub(super) async fn inspection_bundle(
+    outputs: &serde_json::Map<String, Value>,
+    artifact_store: Option<&ArtifactStore>,
+    snapshot_root: Option<&Path>,
+) -> Result<EvidenceBundle> {
+    build(outputs, artifact_store, None, snapshot_root, true).await
+}
+
 async fn build(
     outputs: &serde_json::Map<String, Value>,
     artifact_store: Option<&ArtifactStore>,
     git_repo: Option<&ProjectGitRepo>,
     snapshot_root: Option<&Path>,
-    self_check: bool,
+    include_text: bool,
 ) -> Result<EvidenceBundle> {
     let ephemeral_guard = if snapshot_root.is_none() {
         let dir = env::temp_dir().join(format!(
@@ -146,6 +155,7 @@ async fn build(
     let mut images = Vec::new();
     let mut written_files = Vec::new();
     let mut preview_files = Vec::new();
+    let mut unavailable = Vec::new();
     let mut inline_chars = 0usize;
     let mut texts = BTreeMap::new();
     let mut lengths = Vec::new();
@@ -166,6 +176,7 @@ async fn build(
         let value = receipt.as_ref().unwrap_or(reference);
         // 1. Directory manifest reference
         if matches_kind(value, "manifest") {
+            let mut available = false;
             is_engineering_delivery = true;
             let meta_name = format!("{safe_name}.manifest.json");
             let _ = std::fs::write(
@@ -223,6 +234,7 @@ async fn build(
                     written_files.push(format!("submitted/{meta_name}"));
                 }
                 if materialized.is_ok() {
+                    available = true;
                     written_files.push(format!(
                         "submitted/{safe_name}/ ({} files, {} bytes)",
                         mref.file_count, mref.total_bytes
@@ -235,6 +247,9 @@ async fn build(
                     );
                     collect_log_files_from_dir(&mat_dir, &mut test_logs);
                 }
+            }
+            if !available {
+                unavailable.push(key.clone());
             }
             outputs_summary.insert(key.clone(), summary);
             continue;
@@ -312,6 +327,7 @@ async fn build(
 
         // 3. Single binary/file artifact reference
         if matches_kind(value, "artifact") {
+            let mut available = false;
             is_engineering_delivery = true;
             let mut summary = value.clone();
             // Only the verified snapshot can supply an excerpt.
@@ -330,11 +346,12 @@ async fn build(
             ) {
                 let dst = submitted_dir.join(&safe_name);
                 if store.materialize_artifact_to_path(&aref, &dst).is_ok() {
+                    available = true;
                     written_files
                         .push(format!("submitted/{safe_name} ({} bytes)", aref.size_bytes));
                     // A submitted media_type can be missing or inaccurate.
                     // Use the store's own metadata and the verified snapshot.
-                    if self_check
+                    if include_text
                         && aref.size_bytes <= 8 * 1024 * 1024
                         && store.load_artifact(&aref.artifact_id).is_ok_and(|a| {
                             a.is_utf8
@@ -373,6 +390,9 @@ async fn build(
                     }
                 }
             }
+            if !available {
+                unavailable.push(key.clone());
+            }
             outputs_summary.insert(key.clone(), summary);
             continue;
         }
@@ -405,7 +425,7 @@ async fn build(
 
         // Delay allocation until all direct texts and verified attachments are
         // known. Inline reports already get a tail here, not a second log copy.
-        if self_check && value.is_string() {
+        if include_text && value.is_string() {
             lengths.push((text.chars().count(), key));
             outputs_summary.insert(
                 key.clone(),
@@ -498,6 +518,7 @@ async fn build(
         test_logs,
         images,
         written_files,
+        unavailable,
         preview_files,
         is_engineering_delivery,
     })

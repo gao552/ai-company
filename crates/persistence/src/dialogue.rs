@@ -94,7 +94,12 @@ impl Booking {
     }
 }
 
-pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreResult<()> {
+pub(super) async fn coordinate(
+    db: &crate::Database,
+    tx: &mut Tx<'_>,
+    job: &Job,
+    raw: &str,
+) -> StoreResult<()> {
     let host = job.employment.into_uuid();
     let command = Coordination::parse(raw, &job.purpose, host);
     // Requests lock the parent first, then the requesting task, in the same
@@ -113,7 +118,18 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_error)?
-    } else if job.purpose == "meeting" || matches!(command, Some(Coordination::RequestInput { .. }))
+    } else if job.purpose == "meeting"
+        || matches!(
+            command,
+            Some(
+                Coordination::RequestInput { .. }
+                    | Coordination::ShowProgress { .. }
+                    | Coordination::RequestInspection { .. }
+                    | Coordination::ListInspections { .. }
+                    | Coordination::InspectWork { .. }
+                    | Coordination::InspectionFeedback { .. }
+            )
+        )
     {
         None
     } else if job.purpose == "agenda" {
@@ -135,6 +151,29 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
         )
     };
     match command {
+        Some(
+            ref cmd @ (Coordination::ShowProgress { ref progress, .. }
+            | Coordination::RequestInspection { ref progress, .. }
+            | Coordination::ListInspections { ref progress, .. }
+            | Coordination::InspectWork { ref progress, .. }
+            | Coordination::InspectionFeedback { ref progress, .. }),
+        ) => {
+            use sqlx::Acquire;
+            let mut save = tx.begin().await.map_err(db_error)?;
+            let receipt = match crate::inspection::act(db, &mut save, job, cmd).await {
+                Ok(receipt) => {
+                    save.commit().await.map_err(db_error)?;
+                    receipt
+                }
+                Err(StoreError::Constraint(_) | StoreError::StaleVersion) => {
+                    save.rollback().await.map_err(db_error)?;
+                    "阶段检查操作未生效，请核对当前任务、版本或可展示的成果。可继续原工作。"
+                        .to_owned()
+                }
+                Err(error) => return Err(error),
+            };
+            resume(tx, job.id, &format!("{progress}\n{receipt}")).await
+        }
         Some(Coordination::RequestInput { request, progress }) => {
             let receipt = match crate::input_reminders::request(tx, job, &request).await {
                 Ok(()) => "已向直接派工人提出资料请求。可继续其他工作。",
@@ -339,7 +378,7 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
             let changed = sqlx::query(
                 "UPDATE employee_plans SET closed_at=now(),outcome='cancelled'
                 WHERE id=$1 AND employment_id=$2 AND automatic AND task_id IS NOT DISTINCT FROM $3
-                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL AND consultation IS NULL AND NOT input_reminder
+                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL AND consultation IS NULL AND NOT input_reminder AND inspection_snapshot IS NULL
                 AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=employee_plans.id)",
             )
             .bind(plan_id)

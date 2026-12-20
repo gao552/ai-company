@@ -649,6 +649,20 @@ impl RuntimeStore for Database {
         step: &Step,
         session: Option<&[u8]>,
     ) -> StoreResult<()> {
+        self.checkpoint_with_preview(job, step, session, None).await
+    }
+}
+
+impl Database {
+    /// The harness can supply only the exact named output files captured
+    /// with this checkpoint. Their visibility never implies a submission.
+    pub async fn checkpoint_with_preview(
+        &self,
+        job: &Job,
+        step: &Step,
+        session: Option<&[u8]>,
+        preview: Option<&ai_company_application::delivery::Outputs>,
+    ) -> StoreResult<()> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let mut preparation = None;
         if job.purpose == "agenda" {
@@ -742,7 +756,7 @@ impl RuntimeStore for Database {
         if let Some(plan) = preparation {
             crate::preparation::record(&mut tx, plan, job, step).await?;
         } else if step.outcome == Outcome::Coordinate {
-            crate::dialogue::coordinate(&mut tx, job, &step.progress).await?;
+            crate::dialogue::coordinate(self, &mut tx, job, &step.progress).await?;
         } else if job.purpose == "agenda" && step.outcome == Outcome::Done {
             crate::agenda::finish(&mut tx, job, &step.progress).await?;
             sqlx::query("UPDATE employee_plans SET response=$2,note=NULL WHERE job_id=$1 AND consultation IS NOT NULL")
@@ -753,12 +767,24 @@ impl RuntimeStore for Database {
         } else if job.purpose == "kickoff" && step.outcome == Outcome::Done {
             crate::meeting::finish_kickoff(&mut tx, job.id).await?;
         }
+        if step.outcome == Outcome::Continue {
+            if let Some(outputs) = preview.filter(|outputs| !outputs.is_empty()) {
+                use sqlx::Acquire;
+                let mut capture = tx.begin().await.map_err(db_error)?;
+                match crate::inspection::checkpoint(self, &mut capture, job, outputs).await {
+                    Ok(()) => capture.commit().await.map_err(db_error)?,
+                    // A missing preview must not cost the employee their work.
+                    Err(StoreError::StaleVersion | StoreError::Constraint(_)) => {
+                        capture.rollback().await.map_err(db_error)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         tx.commit().await.map_err(db_error)?;
         Ok(())
     }
-}
 
-impl Database {
     pub async fn automatic_job(&self, agent: AgentId) -> StoreResult<Option<Job>> {
         self.select_job(agent, true).await
     }
@@ -878,7 +904,7 @@ impl Database {
               'pending_plans',coalesce((SELECT jsonb_agg(jsonb_build_object('id',pending.id,
                   'title',pending.title,'due_at',pending.due_at,'wake_on',pending.wake_on) ORDER BY pending.created_at)
                 FROM employee_plans pending WHERE pending.consultation IS NULL AND pending.employment_id=j.employment_id
-                   AND pending.closed_at IS NULL AND pending.ready_at IS NULL AND pending.automatic AND pending.pattern_id IS NULL AND NOT pending.input_reminder
+                   AND pending.closed_at IS NULL AND pending.ready_at IS NULL AND pending.automatic AND pending.pattern_id IS NULL AND NOT pending.input_reminder AND pending.inspection_snapshot IS NULL
                   AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=pending.id)
                   AND pending.task_id IS NOT DISTINCT FROM CASE WHEN j.purpose IN ('review','unblock')
                       THEN (SELECT parent_id FROM tasks WHERE id=j.task_id) ELSE j.task_id END),'[]'),
@@ -946,6 +972,11 @@ impl Database {
         };
         if let Some(team) = crate::team_memory::context(self, &job).await? {
             job.attach_team(team);
+        }
+        if let Some(inspection) = crate::inspection::context(self, &job).await? {
+            if let Some(data) = job.coordination.as_mut() {
+                data["inspection"] = inspection;
+            }
         }
         if let Some(handoff) = crate::input_reminders::context(self, &job).await? {
             if let Some(data) = job.coordination.as_mut() {

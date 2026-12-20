@@ -311,6 +311,7 @@ impl Work<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Job {
     pub images: Vec<crate::material::Preview>,
     /// Employee-only context, including any personal notes. Never a source of permissions.
@@ -426,7 +427,7 @@ pub struct RunStatus {
 }
 
 #[async_trait]
-pub trait RuntimeStore: Sync {
+pub trait RuntimeStore: Sync + crate::inspection::InspectionStore {
     async fn assistance_requests(
         &self,
         owner: ai_company_domain::HumanId,

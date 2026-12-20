@@ -9,6 +9,7 @@ pub mod delivery;
 pub mod document;
 pub mod employee;
 pub mod health;
+pub mod inspection;
 pub mod material;
 pub mod meeting;
 pub mod memory;

@@ -698,6 +698,82 @@ async fn immutable_requirement_versions_and_manual_brief_scope() {
 }
 
 #[tokio::test]
+async fn inspection_access_requires_the_current_manager_and_an_opened_version() {
+    use super::input_reminders::{approve_source, delegate, fixture};
+    use ai_company_application::employee::EmployeeCredentialStore;
+    async fn check(db: &Database) {
+        let f = fixture(db).await;
+        approve_source(db, &f).await;
+        delegate(db, &f, json!([{"name":"animatic","required_at":"execute"}])).await;
+        let client = async |actor| Client {
+            app: ai_company_api::employee_tools(Arc::new(db.clone())),
+            token: db.issue_employee_token(f.owner, actor, 3600).await.unwrap(),
+        };
+        let worker = client(f.staff).await;
+        let manager = client(f.plan.employment).await;
+        let outsider = client(f.publisher).await;
+        let directory = "/employee/v1/inspections";
+        let list = manager.get(directory).await;
+        let task = &list["tasks"][0]["task_id"];
+        assert!(task.is_string());
+        assert_eq!(outsider.get(directory).await["tasks"], json!([]));
+        let work = worker.get("/employee/v1/work").await;
+        let path = format!("/employee/v1/work/{}", work["id"].as_str().unwrap());
+        let mut reply = json!({"step":work["step"],"decision":{
+            "action":"show_progress","outputs":{"mix":{"workspace":"private.wav"}},"progress":"个人进度"
+        }});
+        worker
+            .request("POST", &path, "", None, reply.clone(), 422)
+            .await;
+        reply["decision"]["outputs"]["mix"] = json!("第一版");
+        worker.post(&path, "", reply.clone()).await;
+        let open = json!({"task_id":task});
+        let first = manager.post(directory, "", open.clone()).await;
+        assert_eq!(first["outputs"]["mix"], "第一版");
+        assert!(!first.to_string().contains("个人进度"));
+        let feedback = format!(
+            "{directory}/{}/feedback",
+            first["inspection"].as_str().unwrap()
+        );
+        reply["step"] = worker.get("/employee/v1/work").await["step"].clone();
+        reply["decision"]["outputs"]["mix"] = json!("修改版");
+        worker.post(&path, "", reply).await;
+        let second = manager.post(directory, "", open.clone()).await;
+        assert_eq!(second["version"], 2);
+        assert_eq!(second["outputs"]["mix"], "修改版");
+        let old = manager
+            .post(
+                directory,
+                "",
+                json!({"task_id":task,"snapshot":first["snapshot"]}),
+            )
+            .await;
+        assert_eq!(old["outputs"]["mix"], "第一版");
+        let note = json!({"feedback":"开场可以放慢一点"});
+        outsider
+            .request("POST", directory, "", None, open, 409)
+            .await;
+        outsider
+            .request("POST", &feedback, "", None, note.clone(), 409)
+            .await;
+        manager
+            .request("POST", &feedback, "", None, json!({"feedback":"  "}), 422)
+            .await;
+        manager.post(&feedback, "", note.clone()).await;
+        manager
+            .request("POST", &feedback, "", None, note, 409)
+            .await;
+        let resumed = worker.get("/employee/v1/work").await;
+        assert_eq!(resumed["id"], work["id"]);
+        assert_eq!(
+            resumed["coordination"]["inspection"]["feedback"][0]["snapshot"],
+            first["snapshot"]
+        );
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn introduction_is_self_authored_and_follows_the_person() {
     use super::employees::{profile, setup};
     use ai_company_application::{

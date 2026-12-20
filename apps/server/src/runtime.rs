@@ -32,6 +32,8 @@ use tokio::{
 pub(crate) mod assessment;
 #[path = "runtime/evidence.rs"]
 mod evidence;
+#[path = "runtime/inspection.rs"]
+mod inspection;
 #[path = "runtime/plan_repair.rs"]
 mod plan_repair;
 #[path = "runtime/prompt.rs"]
@@ -276,6 +278,7 @@ impl Settings {
                 system.push_str(&format!(r#" 本组共享工作目录为 {}，个人任务资料另存。协作工具、版本约定和整合方法由团队决定。提交共享文件或目录可在 outputs 对应字段填写 {{"workspace":"相对路径"}}，根目录用 "."。使用 Git 时可交付完整提交哈希。"#,path.display()));
             }
             let actions = ai_company_application::action::available(job);
+            system.push_str(&ai_company_application::action::inspection_guide(job));
             system.push_str(&ai_company_application::action::handoff_guide(job));
             system.push_str(&ai_company_application::action::people_guide(&actions));
             system.push_str(&format!(
@@ -386,7 +389,9 @@ minutes 是启动会记录，原任务约定和权限不变。
         };
         let autonomous = delivery_keys(job).is_some();
         let eng_integrate = is_engineering_integrate(job);
-        let format = if job.purpose == "agenda"
+        let format = if inspection::reminder(job) {
+            r#"这是一次阶段检查。意见只针对所看版本，可直接用 {"action":"done"} 结束。"#
+        } else if job.purpose == "agenda"
             && job
                 .coordination
                 .as_ref()
@@ -503,7 +508,7 @@ minutes 是启动会记录，原任务约定和权限不变。
     }
 
     async fn request(&self, job: &Job) -> Result<Step> {
-        let mut payload = self.payload(job)?;
+        let mut payload = inspection::payload(self, job).await?;
         if job.purpose == "review" && delivery_keys(job).is_some() {
             let assignment: Value = serde_json::from_str(&job.prompt)?;
             if let Some(outputs) = assignment["outputs"].as_object() {
@@ -605,7 +610,7 @@ minutes 是启动会记录，原任务约定和权限不变。
             Some(bytes) => serde_json::from_slice(bytes)?,
             None => Session::default(),
         };
-        let mut data = self.payload(job)?;
+        let mut data = inspection::payload(self, job).await?;
         harness.prepare(&session, &mut data)?;
         Self::resolve_shared(db, job, &mut data).await?;
         db.check_execution(job).await?;
@@ -742,7 +747,7 @@ minutes 是启动会记录，原任务约定和权限不变。
             || is_engineering_integrate(job)
         {
             CapabilityTier::WorkspaceExec
-        } else if job.purpose == "review" {
+        } else if job.purpose == "review" || inspection::read_only(job) {
             CapabilityTier::ReadOnlyInspect
         } else {
             CapabilityTier::NoTools
@@ -866,6 +871,12 @@ minutes 是启动会记录，原任务约定和权限不变。
     ) -> Result<(Step, Option<Vec<u8>>)> {
         let tier = Self::job_tier(job);
         let independent = Self::support_check(job);
+        let mut view = inspection::prepare(job, inspection::read_only(job)).await?;
+        let mut inspection_images = view
+            .as_mut()
+            .map(|v| std::mem::take(&mut v.images))
+            .unwrap_or_default();
+        let job = view.as_ref().map_or(job, |v| &v.job);
         let mut session = match checkpoint {
             _ if independent => RuntimeSession::default(),
             Some(bytes) => RuntimeSession::from_bytes(bytes, runtime.backend_id()),
@@ -952,7 +963,13 @@ minutes 是启动会记录，原任务约定和权限不变。
                 session.latest_manifest_id = Some(manifest_id);
             }
         }
-        let (_review_guard, mut images, review_dir) = if tier == CapabilityTier::ReadOnlyInspect {
+        let (_review_guard, mut images, review_dir) = if inspection::read_only(job) {
+            let dir = view
+                .as_ref()
+                .and_then(|v| v.directory.as_ref())
+                .map(|dir| dir.0.clone());
+            (None, Vec::new(), dir)
+        } else if tier == CapabilityTier::ReadOnlyInspect {
             let (guard, bundle, note) = Self::prepare_review_snapshot(job).await?;
             let dir = guard.0.clone();
             user_prompt = compact_review_user_prompt(&user_prompt, &bundle);
@@ -983,6 +1000,7 @@ minutes 是启动会记录，原任务约定和权限不变。
             })
             .collect();
         references.append(&mut images);
+        references.append(&mut inspection_images);
         let images = references;
 
         db.check_execution(job).await?;
@@ -1196,6 +1214,12 @@ minutes 是启动会记录，原任务约定和权限不变。
             router.ensure_ready(runtime).await?;
         }
         let (mut step, session) = self.perform(db, job, selected, checkpoint).await?;
+        inspection::resolve(
+            job,
+            &mut step,
+            session.as_deref(),
+            self.execution_epoch.is_some(),
+        );
         if ai_company_application::action::is_preparation(job) && step.outcome == Outcome::Continue
         {
             db.check_execution(job).await?;
@@ -2279,7 +2303,13 @@ async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<(
                 )
             }
         };
-        db.checkpoint_session(&job, &step, session.as_deref())
+        let preview = inspection::named_files(
+            &job,
+            &step,
+            session.as_deref(),
+            config.execution_epoch.is_some(),
+        );
+        db.checkpoint_with_preview(&job, &step, session.as_deref(), preview.as_ref())
             .await?;
         tracing::info!(job=%job.id,outcome=?step.outcome,input=step.input_tokens,output=step.output_tokens,"decision checkpoint");
         if job.purpose == "meeting"

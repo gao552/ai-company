@@ -102,7 +102,7 @@ pub(super) fn capture(job: &Job, value: &Value, store: Option<&ArtifactStore>) -
     capture_from(&path_for(job)?, value["workspace"].as_str()?, store?)
 }
 
-fn private_path(rel: &str) -> bool {
+pub(super) fn private_path(rel: &str) -> bool {
     valid_rel_path(rel)
         && rel.split('/').all(|part| {
             let folded = part.to_ascii_lowercase();
@@ -276,7 +276,11 @@ pub(super) fn private_output(
     Some(value)
 }
 
-fn capture_from(root: &std::path::Path, rel: &str, store: &ArtifactStore) -> Option<Value> {
+pub(super) fn capture_from(
+    root: &std::path::Path,
+    rel: &str,
+    store: &ArtifactStore,
+) -> Option<Value> {
     let root = root.canonicalize().ok()?;
     let path = if rel == "." {
         root.clone()

@@ -330,11 +330,11 @@ impl AgendaStore for Database {
 
 pub(super) async fn finish(tx: &mut Tx<'_>, job: &Job, note: &str) -> StoreResult<()> {
     let (plan,reminder): (Uuid,bool) = sqlx::query_as(
-        "UPDATE employee_plans SET outcome=CASE WHEN $2::text='' AND NOT input_reminder THEN 'idle' ELSE 'done' END,
+        "UPDATE employee_plans SET outcome=CASE WHEN $2::text='' AND NOT input_reminder AND inspection_snapshot IS NULL THEN 'idle' ELSE 'done' END,
           note=NULLIF($2,''),closed_at=now()
           WHERE job_id=$1 AND closed_at IS NULL
             AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=employee_plans.id)
-            AND ($2<>'' OR input_reminder OR EXISTS(
+            AND ($2<>'' OR input_reminder OR inspection_snapshot IS NOT NULL OR EXISTS(
             SELECT FROM work_patterns w WHERE w.id=employee_plans.pattern_id AND w.agent_id IS NOT NULL)) RETURNING id,input_reminder",
     )
     .bind(job.id)
@@ -363,6 +363,15 @@ impl Database {
             "UPDATE employee_plans p SET closed_at=now(),outcome='obsolete' FROM project_members m
             WHERE m.invitation=p.id AND p.closed_at IS NULL AND (m.support_until<=now() OR EXISTS(
                 SELECT FROM employments e WHERE e.id=m.employee AND e.department_id<>m.department_id))",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "UPDATE employee_plans p SET closed_at=now(),outcome='obsolete'
+             WHERE p.inspection_snapshot IS NOT NULL AND p.closed_at IS NULL AND NOT EXISTS(
+                 SELECT FROM visible_work_snapshots s WHERE s.id=p.inspection_snapshot
+                    AND s.manager=p.employment_id AND s.parent_id=p.task_id)",
         )
         .execute(&mut *tx)
         .await

@@ -16,6 +16,8 @@ mod goals;
 mod input_delivery;
 #[path = "postgres/input_reminders.rs"]
 mod input_reminders;
+#[path = "postgres/inspection.rs"]
+mod inspection;
 #[path = "postgres/meeting.rs"]
 mod meeting;
 #[path = "postgres/memory.rs"]
@@ -113,7 +115,7 @@ async fn migration_is_repeatable_and_enforces_constraints() {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(count, 50);
+        assert_eq!(count, 52);
         let fields: Vec<String> = sqlx::query_scalar(
             "SELECT column_name::text FROM information_schema.columns
              WHERE table_schema=current_schema() AND table_name='role_training'

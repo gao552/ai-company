@@ -415,6 +415,20 @@ Windows 双击 [启动测试台.cmd](启动测试台.cmd)，或在仓库根目�
 
 正式任务通过 `brief.spec_refs` 绑定版本，每项使用 `kind="project_material"`、该版原件 UUID 作为 `id`，并可附带 `sha256` 和 `label`。选择资料不会自动授予阅读权限。
 
+### 检查进行中的成果
+
+员工在执行或整合时可用 `show_progress` 展示部分成果，或用 `request_inspection` 请直接派工的负责人检查。两者都保留当前工作进度。员工可以继续修改、再次展示或正式提交，无需等回复。
+
+```json
+{"action":"request_inspection","outputs":{"街景":{"workspace":"preview/street.png"}},"question":"街道的空旷感是否足够？","progress":"继续制作远景"}
+```
+
+- 交付项名称取自本任务。模型可选文本、整数或任务内的具体文件和子目录。保存工作进度时，平台也会对与交付项名称完全相同的工作文件保留阶段版本。检查不开放员工的整个工作区或工作记录。
+- 负责人可在工作或个人计划中用 `inspect_work` 指定 `task_id` 查看当前任务版本下的最新成果，也可带上 `snapshot` 查看指定快照。暂无成果时会提醒员工展示，下一次有成果时再通知负责人。员工主动申请检查也会生成一次提醒。
+- 负责人可用 `inspection_feedback` 指定所看快照并给出意见，或结束检查提醒。检查不改变任务要求、验收结论或下游依赖。正式送审仍由员工单独发起。
+
+员工客户端可以通过 `POST /employee/v1/work/{job_id}` 提交展示或检查申请，直接传入的成果仅限文本和整数。负责人可用 `GET /employee/v1/inspections?offset=0` 列出在办任务，向同一路径 POST `task_id` 和可选的 `snapshot`，再通过 `POST /employee/v1/inspections/{id}/feedback` 向该次检查发送 `feedback`。文件捕获由运行器完成。
+
 ### 部门拆分任务时转交资料
 
 负责人可以把自己任务中已有的输入按名称转给直属子任务。上游还在制作时就能安排，接收人只会拿到通过验收的版本。整包原样委派仍沿用已有的开工条件。重新拆分时，负责人可以在工作包里按需填写 `forward_inputs`。

@@ -65,6 +65,29 @@ pub enum GoalSource {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
+    ShowProgress {
+        outputs: crate::delivery::Outputs,
+        progress: String,
+    },
+    RequestInspection {
+        outputs: crate::delivery::Outputs,
+        question: Option<String>,
+        progress: String,
+    },
+    ListInspections {
+        offset: u32,
+        progress: String,
+    },
+    InspectWork {
+        task_id: Uuid,
+        snapshot: Option<Uuid>,
+        progress: String,
+    },
+    InspectionFeedback {
+        snapshot: Uuid,
+        feedback: String,
+        progress: String,
+    },
     RequestInput {
         request: String,
         progress: String,
@@ -180,13 +203,71 @@ const RECALL_TEAM: &str = "recall_team";
 const REMEMBER_COLLEAGUE: &str = "remember_colleague";
 const REQUEST_INPUT: &str = "request_input";
 const FORWARD_INPUTS: &str = "forward_inputs";
+const SHOW_PROGRESS: &str = "show_progress";
+const REQUEST_INSPECTION: &str = "request_inspection";
+const INSPECT_WORK: &str = "inspect_work";
+const LIST_INSPECTIONS: &str = "list_inspections";
+const INSPECTION_FEEDBACK: &str = "inspection_feedback";
 pub const STANDALONE_ACTIONS: &[&str] = &[
     UPDATE_INTRODUCTION,
     RECALL_TEAM,
     REMEMBER_COLLEAGUE,
     REQUEST_INPUT,
     FORWARD_INPUTS,
+    SHOW_PROGRESS,
+    REQUEST_INSPECTION,
+    INSPECT_WORK,
+    LIST_INSPECTIONS,
+    INSPECTION_FEEDBACK,
 ];
+
+// Local file selectors are valid only before capture. They are never stored
+// as a substitute for the actual, immutable contents of the snapshot.
+fn valid_preview(outputs: &crate::delivery::Outputs) -> bool {
+    !outputs.is_empty()
+        && outputs.values().all(|v| {
+            if v.get("workspace").is_some() || v.get("file").is_some() {
+                return v.as_object().is_some_and(|obj| obj.len() == 1)
+                    && (v["workspace"]
+                        .as_str()
+                        .is_some_and(crate::delivery::valid_rel_path)
+                        || v["file"]
+                            .as_str()
+                            .is_some_and(crate::delivery::valid_rel_path));
+            }
+            crate::delivery::is_valid_output_value(v)
+        })
+}
+
+fn inspection_scope(job: &Job) -> Option<&Value> {
+    let inspection = job.coordination.as_ref()?.get("inspection")?;
+    match job.purpose.as_str() {
+        "agenda"
+            if matches!(
+                assignment(job)["source"].as_str(),
+                Some("research" | "support" | "project_invitation" | "consultation")
+            ) =>
+        {
+            None
+        }
+        "execute" | "integrate" | "agenda" | "plan" | "review" | "unblock" => Some(inspection),
+        _ => None,
+    }
+}
+
+fn can_share(job: &Job, inspection: &Value) -> bool {
+    matches!(job.purpose.as_str(), "execute" | "integrate")
+        && inspection["can_share"] == true
+        && assignment(job)["delivery_keys"]
+            .as_array()
+            .is_some_and(|keys| !keys.is_empty())
+}
+
+fn can_inspect(inspection: &Value) -> bool {
+    inspection["children"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+}
 
 fn request_purpose(purpose: &str) -> bool {
     matches!(purpose, "plan" | "execute" | "integrate" | "agenda")
@@ -235,6 +316,45 @@ impl Coordination {
             return None;
         }
         match &command {
+            Self::ShowProgress { outputs, progress }
+                if matches!(purpose, "execute" | "integrate")
+                    && valid(progress)
+                    && valid_preview(outputs) =>
+            {
+                Some(command)
+            }
+            Self::RequestInspection {
+                outputs,
+                progress,
+                question,
+            } if matches!(purpose, "execute" | "integrate")
+                && valid(progress)
+                && valid_preview(outputs)
+                && question
+                    .as_deref()
+                    .is_none_or(|q| valid(q) && q.chars().count() <= 500) =>
+            {
+                Some(command)
+            }
+            Self::ListInspections { progress, .. } if valid(progress) => Some(command),
+            Self::InspectWork {
+                task_id,
+                snapshot,
+                progress,
+            } if !task_id.is_nil() && snapshot.is_none_or(|id| !id.is_nil()) && valid(progress) => {
+                Some(command)
+            }
+            Self::InspectionFeedback {
+                snapshot,
+                feedback,
+                progress,
+            } if !snapshot.is_nil()
+                && valid(feedback)
+                && feedback.chars().count() <= 2000
+                && valid(progress) =>
+            {
+                Some(command)
+            }
             Self::RequestInput { request, progress }
                 if request_purpose(purpose)
                     && valid(request)
@@ -416,6 +536,22 @@ pub fn available(job: &Job) -> Vec<&'static str> {
                 result.extend([RECALL_TEAM, REMEMBER_COLLEAGUE]);
             }
         }
+        if let Some(inspection) = inspection_scope(job) {
+            if can_share(job, inspection) {
+                result.extend([SHOW_PROGRESS, REQUEST_INSPECTION]);
+            }
+            if can_inspect(inspection) {
+                result.push(INSPECT_WORK);
+            }
+            if inspection["has_more"] == true
+                || inspection["offset"].as_u64().unwrap_or_default() > 0
+            {
+                result.push(LIST_INSPECTIONS);
+            }
+            if inspection["current"].is_object() {
+                result.push(INSPECTION_FEEDBACK);
+            }
+        }
         if let Some(handoff) = handoff_scope(job) {
             if request_purpose(&job.purpose) && handoff["can_request"] == true {
                 result.push(REQUEST_INPUT);
@@ -471,6 +607,36 @@ fn assignment(job: &Job) -> Value {
     serde_json::from_str(&job.prompt).unwrap_or_default()
 }
 
+pub fn inspection_guide(job: &Job) -> String {
+    let Some(inspection) = inspection_scope(job) else {
+        return String::new();
+    };
+    let mut guide = String::new();
+    if can_share(job, inspection) {
+        guide.push_str(r#" 可展示阶段成果 {"action":"show_progress","outputs":{"交付项":"当前成果"},"progress":"进度"}，改用 request_inspection 可请负责人检查，可加 question（最多500字）。outputs 任选一项或多项 delivery_keys。申请后继续工作。inspection.requested 表示上级希望查看，feedback 是反馈。"#);
+        guide.push_str(r#" 可用 {"workspace":"具体相对路径"} 展示文件或子目录。保存进度时，与交付项同名的工作文件可供直属负责人查看。"#);
+    }
+    if can_inspect(inspection) {
+        guide.push_str(r#" 可主动查看 {"action":"inspect_work","task_id":"inspection.children 中的 task_id","progress":"进度"}，可加 snapshot 指定版本。"#);
+    }
+    if inspection["has_more"] == true || inspection["offset"].as_u64().unwrap_or_default() > 0 {
+        guide.push_str(r#" 每页 12 项，用 {"action":"list_inspections","offset":12,"progress":"进度"} 跳过指定项数。"#);
+    }
+    if inspection["current"].is_object() {
+        if inspection["current"]["unavailable"].is_array() {
+            guide.push_str(" unavailable 里的成果暂时无法打开，请勿据此判断质量，其他工作可继续。");
+        }
+        guide.push_str(r#" 可回复 {"action":"inspection_feedback","snapshot":"inspection.current.snapshot","feedback":"给员工的意见，最多2000字","progress":"进度"}。"#);
+    }
+    if job.purpose == "agenda" && inspection["reminder"] == true {
+        guide.push_str(r#" 可用 {"action":"done"} 结束检查提醒。"#);
+    }
+    if !guide.is_empty() {
+        guide.push_str(" 检查不等于交付或验收，每次只选一个动作。");
+    }
+    guide
+}
+
 pub fn handoff_guide(job: &Job) -> String {
     let Some(handoff) = handoff_scope(job) else {
         return String::new();
@@ -522,6 +688,11 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                 .and_then(|v| v["action"].as_str()),
             Some(
                 "request_hire"
+                    | SHOW_PROGRESS
+                    | REQUEST_INSPECTION
+                    | INSPECT_WORK
+                    | LIST_INSPECTIONS
+                    | INSPECTION_FEEDBACK
                     | REQUEST_INPUT
                     | FORWARD_INPUTS
                     | UPDATE_INTRODUCTION
@@ -562,23 +733,47 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
         });
     }
     if is_coordination(job, raw) {
-        if let Coordination::ForwardInputs {
-            task_id, inputs, ..
-        } = Coordination::parse(raw, &job.purpose, job.employment.into_uuid())?
-        {
-            let handoff = handoff_scope(job)?;
-            let child = handoff["children"].as_array()?.iter().any(|c| {
-                c["task_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(task_id)
-            });
-            if !child || !inputs.iter().all(|i| i.offered(handoff)) {
+        let uuid = |v: &Value| v.as_str().and_then(|s| Uuid::parse_str(s).ok());
+        let child = |scope: &Value, id: Uuid| {
+            scope["children"]
+                .as_array()
+                .is_some_and(|children| children.iter().any(|c| uuid(&c["task_id"]) == Some(id)))
+        };
+        match Coordination::parse(raw, &job.purpose, job.employment.into_uuid())? {
+            Coordination::ShowProgress { outputs, .. }
+            | Coordination::RequestInspection { outputs, .. } => {
+                let prompt = assignment(job);
+                let keys = prompt["delivery_keys"].as_array()?;
+                if !outputs.keys().all(|k| keys.iter().any(|v| v == k.as_str())) {
+                    return None;
+                }
+            }
+            Coordination::InspectWork { task_id, .. }
+                if !child(inspection_scope(job)?, task_id) =>
+            {
                 return None;
             }
+            Coordination::InspectionFeedback { snapshot, .. }
+                if uuid(&inspection_scope(job)?["current"]["snapshot"]) != Some(snapshot) =>
+            {
+                return None;
+            }
+            Coordination::ForwardInputs {
+                task_id, inputs, ..
+            } => {
+                let handoff = handoff_scope(job)?;
+                if !child(handoff, task_id) || !inputs.iter().all(|i| i.offered(handoff)) {
+                    return None;
+                }
+            }
+            _ => {}
         }
         return Some((Outcome::Coordinate, raw.into()));
     }
     if action == "done"
         && job.purpose == "agenda"
-        && handoff_scope(job).is_some_and(|h| h["reminder"] == true)
+        && (handoff_scope(job).is_some_and(|h| h["reminder"] == true)
+            || inspection_scope(job).is_some_and(|i| i["reminder"] == true))
         && data.as_object()?.len() == 1
     {
         return Some((Outcome::Done, String::new()));

@@ -12,7 +12,7 @@ pub const MAX_IMAGES: usize = 12;
 pub const MAX_ORIGINAL: usize = 64 * 1024 * 1024;
 pub const MAX_TEXT: usize = 16_000;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preview {
     pub label: String,
