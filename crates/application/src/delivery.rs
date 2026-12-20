@@ -14,6 +14,20 @@ pub type Outputs = std::collections::BTreeMap<String, Value>;
 /// file/directory snapshot to mount when the downstream task is authorized.
 pub trait OutputStore: Send + Sync {
     fn freeze(&self, project: Option<Uuid>, workspace: &Value, reference: &Value) -> Option<Value>;
+
+    /// Scope submission-specific references to the persisted task and assignee.
+    /// An approved child Git reference arrives as its already frozen manifest.
+    fn freeze_submission(
+        &self,
+        project: Option<Uuid>,
+        workspace: &Value,
+        _task: Uuid,
+        _employee: Uuid,
+        _key: &str,
+        reference: &Value,
+    ) -> Option<Value> {
+        self.freeze(project, workspace, reference)
+    }
 }
 
 /// A reported observation, independent of the decision to accept a delivery.

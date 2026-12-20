@@ -1,12 +1,14 @@
 //! One model turn per scheduling step. Only the isolated workspace crosses
 //! the sandbox boundary. Never put the private transcript in public progress.
 pub mod acp;
+mod acp_lockdown;
 pub mod artifact_store;
 pub mod codex;
 pub mod dsh;
 pub mod git_repo;
 mod history;
 pub mod integration;
+mod isolated;
 pub mod process_guard;
 pub mod project_store;
 pub mod runtime;
@@ -16,6 +18,7 @@ pub mod vision;
 pub mod win_acl;
 mod workspace;
 
+pub use isolated::export_commit as export_isolated_commit;
 pub use vision::{is_svg, preview};
 
 use anyhow::{ensure, Result};
@@ -241,7 +244,10 @@ mod tests {
             .unwrap();
         assert_eq!(reply["content"], "初稿");
         for (name, input) in [
-            ("read_shared_file", json!({"id":uuid::Uuid::new_v4()})),
+            (
+                "read_shared_file",
+                json!({"id":uuid::Uuid::new_v4().to_string()}),
+            ),
             ("shell", json!({"command":"echo unavailable"})),
             ("write_file", json!({"path":"../file","content":"x"})),
         ] {

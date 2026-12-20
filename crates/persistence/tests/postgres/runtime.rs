@@ -207,6 +207,7 @@ async fn runtime_scopes_separate_execution_review_and_integration() {
         assert!(db.enqueue(boss, Work::Integrate(main.id)).await.is_err());
         db.enqueue(math, Work::Execute(children[0])).await.unwrap();
         let work = db.next_job(a.id).await.unwrap().unwrap();
+        assert_eq!(db.git_output_scope(&work).await.unwrap(), None);
         let input: serde_json::Value = serde_json::from_str(&work.prompt).unwrap();
         assert_eq!(
             input,

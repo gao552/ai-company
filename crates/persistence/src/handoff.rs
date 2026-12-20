@@ -20,14 +20,15 @@ impl Database {
             return Ok(json!({}));
         }
         let store = self.outputs.clone().ok_or(TaskError::Invalid)?;
-        let (project, workspace): (Option<Uuid>, Option<Value>) = sqlx::query_as(
-            "SELECT t.project_id,to_jsonb(f) FROM tasks t LEFT JOIN employee_folders f
+        let (project, employee, workspace): (Option<Uuid>, Option<Uuid>, Option<Value>) = sqlx::query_as(
+            "SELECT t.project_id,t.assignee,to_jsonb(f) FROM tasks t LEFT JOIN employee_folders f
             ON f.project_id=t.project_id AND f.employee=t.assignee WHERE t.id=$1",
         )
         .bind(id)
         .fetch_one(&mut **tx)
         .await
         .map_err(db_error)?;
+        let employee = employee.ok_or(TaskError::Invalid)?;
         // A manager forwarding an approved, unchanged result reuses its frozen
         // bytes even if the originating department has since moved its branch.
         let pinned: Value = sqlx::query_scalar(
@@ -59,7 +60,14 @@ impl Database {
                     &reference
                 };
                 let snapshot = store
-                    .freeze(project, workspace.as_ref().unwrap_or(&Value::Null), input)
+                    .freeze_submission(
+                        project,
+                        workspace.as_ref().unwrap_or(&Value::Null),
+                        id,
+                        employee,
+                        &key,
+                        input,
+                    )
                     .ok_or(TaskError::Invalid)?;
                 frozen[key] = snapshot;
             }
@@ -67,6 +75,24 @@ impl Database {
         })
         .await
         .map_err(|_| TaskError::Invalid)?
+    }
+
+    /// Only the current assignee's live execution or integration step can
+    /// publish project Git output. Job text and coordination confer no scope.
+    pub async fn git_output_scope(&self, job: &Job) -> StoreResult<Option<(Uuid, Uuid)>> {
+        sqlx::query_as(
+            "SELECT t.project_id,t.id FROM scoped_runtime_jobs j JOIN tasks t ON t.id=j.task_id
+            WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready'
+              AND j.purpose=$4 AND j.purpose IN ('execute','integrate')
+              AND t.assignee=j.employment_id AND t.project_id IS NOT NULL",
+        )
+        .bind(job.id)
+        .bind(job.employment.into_uuid())
+        .bind(job.steps)
+        .bind(&job.purpose)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_error)
     }
 
     /// A frozen return is readable only by the same live seat. A reviewer

@@ -208,6 +208,84 @@ class GraphTests(unittest.TestCase):
         with self.assertRaises(learning.InvalidAction):
             session.apply(dict(action="finish", sources=[], conclusion="未读原文"))
 
+    def test_duplicate_hits_can_be_inspected_or_fetched_directly_after_resume(self):
+        hits = [dict(title=f"标题{i}", url=f"https://ref.test/{'a' * 80}/{i}") for i in (1, 2)]
+        session = self.open(2)
+        queries = iter(["查询甲", "查询乙"])
+        with patch.object(research, "search", return_value=hits) as search:
+            with self.assertRaises(learning.TurnLimit):
+                session.run(lambda *_: dict(action="search", query=next(queries)))
+            self.assertEqual(search.call_count, 2)
+        resumed = self.open(5)
+        context = resumed.context()
+        summary = context["last"]
+        self.assertEqual((summary["search"], summary["same_as"]), (2, 1))
+        self.assertEqual(summary["matches"], [["标题1", "ref.test"], ["标题2", "ref.test"]])
+        self.assertNotIn("results", summary)
+        self.assertNotIn(hits[0]["url"], json.dumps(context))
+        self.assertEqual([h["search"] for h in context["recent"]], [1, 2])
+        self.assertEqual(context["recent"][0]["query"], "查询甲")
+        self.assertNotIn("query", context["recent"][1])
+        with patch.object(research, "search") as search, patch.object(research, "download") as download:
+            self.assertTrue(resumed.apply(dict(action="search", query=" 查询乙 "))["reused"])
+            self.assertEqual(resumed.apply(dict(action="results", search=2))["results"], hits)
+            self.assertEqual(resumed.apply(dict(action="catalog", offset=1))["searches"],
+                             [dict(search=2, goal=1, query="查询乙")])
+            self.assertFalse(resumed.sources)
+            with self.assertRaisesRegex(learning.InvalidAction, "sources.*暂无"):
+                resumed.apply(dict(action="finish", sources=[1], conclusion="还没取得原文"))
+            for args in (dict(search=True, rank=1), dict(search=1, rank=0), dict(search=1, rank=3),
+                         dict(search=2), dict(search=1, rank=1, url=hits[1]["url"])):
+                with self.assertRaises(learning.InvalidAction):
+                    resumed.apply(dict(action="fetch", **args))
+            with self.assertRaises(learning.InvalidAction):
+                self.open(key=str(uuid4())).apply(dict(action="results", search=1))
+            search.assert_not_called()
+            download.assert_not_called()
+            download.return_value = research.Download(hits[1]["url"], "text/plain", b"reference")
+            doc = resumed.apply(dict(action="fetch", search=2, rank=2))
+            self.assertEqual((doc["source"], doc["url"], doc["text"]), (1, hits[1]["url"], "reference"))
+            self.assertEqual(download.call_args.args[0], hits[1]["url"])
+            self.assertTrue(resumed.apply(dict(action="fetch", url=hits[1]["url"]))["reused"])
+            download.assert_called_once()
+            self.assertEqual(resumed.goals[0]["consulted"], [1])
+        self.assertEqual(resumed.state["searches"][1]["results"], hits)
+
+    def test_exact_ordered_matches_only_and_legacy_search_index(self):
+        session = self.open()
+        hits = [dict(title=f"标题{i}", url=f"https://ref.test/{i}") for i in (1, 2)]
+        session.state["searches"].append(dict(goal=1, query="旧查询", results=hits))
+        session.checkpoint("旧版存档")
+        resumed = self.open()
+        renamed = [dict(hit, title="新标题") for hit in hits]
+        with patch.object(research, "search", side_effect=[hits[::-1], renamed, hits]):
+            self.assertEqual(resumed.apply(dict(action="search", query="倒序"))["results"], hits[::-1])
+            self.assertEqual(resumed.apply(dict(action="search", query="改名"))["results"], renamed)
+            self.assertEqual(resumed.apply(dict(action="search", query="另一个词"))["same_as"], 1)
+            self.assertEqual(resumed.apply(dict(action="results", search=1))["results"], hits)
+        resumed.state["searches"][0]["results"][0]["url"] = "file:///private"
+        with patch.object(research, "download") as download, self.assertRaises(research.ResearchError):
+            resumed.apply(dict(action="fetch", search=1, rank=1))
+        download.assert_not_called()
+
+    def test_prompt_history_omits_internal_fields_without_weakening_gates(self):
+        session = self.open(2)
+        self.assertNotIn("finish_requires", session.context())
+        with self.assertRaises(learning.TurnLimit):
+            session.run(lambda *_: dict(action="finish", practices=[1], conclusion="尚未实践"))
+        loaded = self.open(3)
+        history = loaded.state["history"]
+        self.assertTrue(all(h["key"] and h["time"] for h in history))
+        recent = loaded.context()["recent"]
+        self.assertTrue(all("key" not in h and "time" not in h for h in recent))
+        self.assertIn("practices", recent[0]["error"])
+        self.assertEqual([h["step"] for h in recent], [1, 2])
+        self.assertLess(len(json.dumps(recent, ensure_ascii=False)), len(json.dumps(history, ensure_ascii=False)))
+        with self.assertRaisesRegex(learning.Paused, "重复"):
+            loaded.run(lambda *_: dict(action="finish", practices=[1], conclusion="尚未实践"))
+        self.assertFalse(loaded.state["finished"])
+        self.assertEqual(loaded.state["used"], 3)
+
 
 class RecruitmentTrainingTests(unittest.TestCase):
     def test_concept_hire_pause_budget_and_appointment(self):

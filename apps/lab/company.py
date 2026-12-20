@@ -60,8 +60,10 @@ class CompanyLifecycle:
             try:
                 meta = read_json(path)
                 if meta["company_id"] == path.parents[1].name:
-                    items.append({k: meta.get(k) for k in ("company_id", "company_name", "phase",
-                                                         "project_id", "updated_at", "harness")})
+                    item = {k: meta.get(k) for k in ("company_id", "company_name", "phase",
+                                                    "project_id", "updated_at", "harness")}
+                    item["isolated"] = path.with_name("execution_isolation.json").is_file()
+                    items.append(item)
             except (OSError, ValueError, KeyError):
                 continue
         return sorted(items, key=lambda i: i["updated_at"], reverse=True)

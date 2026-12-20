@@ -12,7 +12,8 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "tests"), str(ROOT / "dsh-poc")]
 import materials
 import deliveries
-from training import Onboarding
+from isolation import company_codex_home, configure_isolation, recovery_policy, verify_isolation
+from training import Onboarding, training_env
 from company import CompanyLifecycle, read_json, save_json
 from e2e import build_server, free_port
 from gateway_proxy import load_hhh_key
@@ -165,6 +166,9 @@ class Lab(CompanyLifecycle):
         self.trace_offset = 0
         self.tools = []
         self.usage = {}
+        self.execution_policy = None
+        self._preflight_env = {}
+        self._verified_backends = set()
         self.onboarding = None
         self.dsh_available = detect_dsh_available()
         self.codex_exe = codex_executable()
@@ -310,6 +314,7 @@ class Lab(CompanyLifecycle):
             AI_COMPANY_TEAM_WORKSPACE=str(project_dir / "repo") if self.project_id else "",
             AI_COMPANY_PROJECT_SOURCE=self.source if self.project_id else "",
             AI_COMPANY_ARTIFACTS_ROOT=str(project_dir / "artifacts"),
+            AI_COMPANY_USAGE_PYTHON=str(Path(sys.executable).resolve()),
             RUNTIME_HARNESS=self.harness,
             RUNTIME_WORKSPACE_ROOT=str(project_dir / "worktrees"),
             RUNTIME_DSH_WORKSPACE_ROOT=str(project_dir / "worktrees"),
@@ -321,6 +326,10 @@ class Lab(CompanyLifecycle):
             RUNTIME_TIMEOUT_SECONDS="600",
             RUNTIME_CONCURRENCY="2",
         )
+        decoder_bin = ROOT / "target" / "lab-tools" / "media" / "bin"
+        if (decoder_bin / "ffmpeg.exe").is_file():
+            env["PATH"] = str(decoder_bin) + os.pathsep + env.get("PATH", "")
+            env["AI_COMPANY_VIDEO_DECODER"] = str(decoder_bin / "ffmpeg.exe")
         self.dsh_configured = self.dsh_available and bool(endpoint)
         if self.codex_exe:
             env["RUNTIME_CODEX_EXE"] = self.codex_exe
@@ -339,6 +348,7 @@ class Lab(CompanyLifecycle):
             env["AI_COMPANY_TOOLS_ROOT"] = str(tools)
         if desktop:
             env["RUNTIME_DSH_DEEPP_CREDENTIALS"] = str(Path.home() / ".dsh" / ".credentials.yaml")
+        configure_isolation(getattr(self, "execution_policy", None), project_dir, env, self.harness, self.bindings)
         return env
 
     def _prepare_server_binary(self, project_dir):
@@ -363,19 +373,38 @@ class Lab(CompanyLifecycle):
         info = json.loads(out)
         return Path(info["layout"]["root"]), info
 
+    def _preflight(self, exe, env, backend):
+        if self.execution_policy:
+            if backend == "codex" and (not self.codex_exe or not company_codex_home(env)):
+                raise RuntimeError("请配置公司独立的 RUNTIME_CODEX_HOME、config.toml 和 Codex CLI")
+            if backend in self._verified_backends:
+                return
+        preflight = subprocess.run(
+            [exe, "preflight-sandbox"], cwd=ROOT, env=dict(env, RUNTIME_HARNESS=backend),
+            creationflags=HIDDEN, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45
+        )
+        if preflight.returncode != 0:
+            detail = (preflight.stderr or preflight.stdout or "").strip()
+            raise RuntimeError(f"{backend} 员工沙箱环境预检未通过：" + detail[-600:])
+        if self.execution_policy:
+            verify_isolation(self.execution_policy, backend, json.loads(preflight.stdout))
+        name = "preflight.json" if backend == self.harness else f"preflight-{backend}.json"
+        (self.folder / name).write_text(preflight.stdout, encoding="utf-8")
+        self._verified_backends.add(backend)
+
     def _launch_server(self, exe, env, rotate_token=False):
+        if self.execution_policy:
+            # Check each selected backend once per server/workspace before resuming.
+            # New assignments are checked before they reach the live routing file.
+            self._verified_backends.clear()
+            self._preflight_env = training_env(env)
+            for backend in dict.fromkeys([self.harness, *self.bindings.values()]):
+                self._preflight(exe, self._preflight_env, backend)
+        elif self.harness == "codex" or (self.harness == "dsh" and self.project_id):
+            self._preflight(exe, env, self.harness)
+            env["RUNTIME_SANDBOX_PREFLIGHT"] = "false"
         if self.onboarding is None:
             self.onboarding = Onboarding(self, LOCK, exe, env)
-        if self.harness == "codex" or (self.harness == "dsh" and self.project_id):
-            preflight = subprocess.run(
-                [exe, "preflight-sandbox"], cwd=ROOT, env=env,
-                creationflags=HIDDEN, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45
-            )
-            if preflight.returncode != 0:
-                detail = (preflight.stderr or preflight.stdout or "").strip()
-                raise RuntimeError("员工沙箱环境预检未通过：" + detail[-600:])
-            (self.folder / "preflight.json").write_text(preflight.stdout, encoding="utf-8")
-            env["RUNTIME_SANDBOX_PREFLIGHT"] = "false"
         log = (self.folder / "server.log").open("ab")
         with log:
             if rotate_token:
@@ -404,6 +433,11 @@ class Lab(CompanyLifecycle):
 
     def _database(self, fresh):
         project_dir = self.company_dir
+        self.execution_policy = recovery_policy(project_dir)
+        if self.execution_policy:
+            if self.harness not in ("dsh", "codex"):
+                raise RuntimeError("容器隔离模式只支持 DSH 和 Codex")
+            self.permission_mode = "workspace-write"
         pgdata = self.pgdata = project_dir / "state" / "pgdata"
         self.folder = project_dir / "logs"
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -493,6 +527,7 @@ class Lab(CompanyLifecycle):
         if self.phase == "idle":
             return {"phase": "idle", "people": {}, "rounds": [],
                     "harness": self.harness, "dsh_available": self.dsh_available, "codex_available": bool(self.codex_exe),
+                    "isolated_codex_available": bool(self.codex_exe and company_codex_home(os.environ)),
                     "projects_root": str(self.projects_root()), "permission_mode": self.permission_mode,
                     "companies": self.list_companies(), "projects": self.list_persisted_projects()}
         if self.proc.poll() is not None:
@@ -512,12 +547,16 @@ class Lab(CompanyLifecycle):
                 usage = re.search(r"^(\S+) .*model-usage ([0-9a-f-]+) (\d+) (\{.*\})$", text)
                 if usage:
                     when, job, step, counters = usage.groups()
-                    self.usage.setdefault(job, {})[int(step)] = dict(time=when, step=int(step), **json.loads(counters))
+                    # Step numbers can repeat across tool continuations and retries.
+                    # The original byte position is stable when a log is replayed.
+                    record = dict(time=when, step=int(step), log_offset=self.trace_offset - len(line), **json.loads(counters))
+                    self.usage.setdefault(job, {})[record["log_offset"]] = record
                     continue
                 batch = re.search(r"tool-batch ([0-9a-f-]+) (\d+) (\d+) (true|false)", text)
                 if batch:
                     job, step, ms, first = batch.groups()
-                    call = self.usage.get(job, {}).get(int(step))
+                    call = next((c for c in reversed(self.usage.get(job, {}).values())
+                                 if c["step"] == int(step) and c.get("usage_kind") != "summary"), None)
                     if call is not None:
                         call.update(tool_ms=int(ms), first_write=first == "true")
                     continue
@@ -559,7 +598,9 @@ class Lab(CompanyLifecycle):
                      project_id=self.project_id, project_root=str(self.project_dir) if self.project_dir else None,
                      requirement=self.requirement, director=lead, company_director=self.director,
                      harness=self.harness, dsh_available=self.dsh_configured, permission_mode=self.permission_mode,
-                     codex_available=bool(self.codex_exe), harness_bindings=dict(self.bindings))
+                     codex_available=bool(self.codex_exe and (not self.execution_policy
+                                          or company_codex_home(self._preflight_env))),
+                     isolated=bool(self.execution_policy), harness_bindings=dict(self.bindings))
         (self.folder / "activity.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return state
 
@@ -788,6 +829,8 @@ class Lab(CompanyLifecycle):
             raise ValueError("请检查本地 DSH 安装与网关配置")
         if choice == "codex" and not self.codex_exe:
             raise ValueError("未找到 Codex CLI，请安装或配置 RUNTIME_CODEX_EXE")
+        if self.execution_policy:
+            self._preflight(self.server_exe, self._preflight_env, choice or self.harness)
         updated = dict(self.bindings)
         if remove:
             updated.pop(remove, None)

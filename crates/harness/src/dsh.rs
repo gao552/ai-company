@@ -11,6 +11,9 @@
 //! - [`CapabilityTier::WorkspaceExec`] (`execute`): isolated `dsh --profile headless
 //!   --json` execution with strictly disjoint `TEMP`/`TMP` redirection, Windows ACL
 //!   directory preparation, Job Object process-tree cleanup, and workspace collection.
+mod isolated;
+mod usage_reader;
+
 use crate::{
     acp::{AcpLaunchSpec, AcpPool},
     artifact_store::ArtifactStore,
@@ -29,7 +32,6 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -59,7 +61,6 @@ pub struct DshConfig {
     pub effort: Option<String>,
     pub permission_mode: String,
     pub step_timeout: Duration,
-    pub total_timeout: Duration,
     pub acp_pool_size: usize,
 }
 
@@ -366,17 +367,6 @@ impl DshHarness {
             ),
             "invalid RUNTIME_DSH_PERMISSION_MODE: {permission_mode}"
         );
-        let total_secs: u64 = env::var("RUNTIME_DSH_TIMEOUT_SECONDS")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.parse())
-            .transpose()
-            .context("invalid RUNTIME_DSH_TIMEOUT_SECONDS")?
-            .unwrap_or_else(|| step_timeout.as_secs().max(1800));
-        ensure!(
-            total_secs > 0,
-            "RUNTIME_DSH_TIMEOUT_SECONDS must be positive"
-        );
         Self::new(DshConfig {
             exe,
             bin_js_url,
@@ -389,7 +379,6 @@ impl DshHarness {
             effort,
             permission_mode,
             step_timeout,
-            total_timeout: Duration::from_secs(total_secs),
             acp_pool_size: concurrency.max(1),
         })
     }
@@ -522,16 +511,14 @@ impl DshHarness {
 
     fn build_tier_patch_yaml(&self, tier: CapabilityTier) -> Result<String> {
         let mut yaml = self.build_provider_patch_section(tier != CapabilityTier::WorkspaceExec)?;
+        if isolated::enabled() {
+            ensure!(tier == CapabilityTier::NoTools, "native tools disabled");
+            yaml.push_str(&crate::acp_lockdown::patch());
+            return Ok(yaml);
+        }
         match tier {
-            CapabilityTier::NoTools => {
-                yaml.push_str(concat!(
-                    "- id: tool-fs\n  disabled: true\n",
-                    "- id: tool-fs-search\n  disabled: true\n",
-                    "- id: tool-pwsh\n  disabled: true\n",
-                    "- id: tool-bash\n  disabled: true\n",
-                    "- id: tool-jobs\n  disabled: true\n",
-                ));
-            }
+            // A filesystem denylist alone still advertises web and delegation tools.
+            CapabilityTier::NoTools => yaml.push_str(&crate::acp_lockdown::patch()),
             CapabilityTier::ReadOnlyInspect => {
                 yaml.push_str(concat!(
                     "- id: tool-pwsh\n  disabled: true\n",
@@ -568,12 +555,16 @@ impl DshHarness {
 
     async fn acp_tier_pool(&self, tier: CapabilityTier) -> Result<&AcpTierPool> {
         let (cell, slug, perm_mode) = match tier {
-            CapabilityTier::NoTools => (&self.no_tools_acp, "acp-notools", "danger-full-access"),
+            CapabilityTier::NoTools => (&self.no_tools_acp, "acp-notools", "read-only"),
             CapabilityTier::ReadOnlyInspect => (&self.read_only_acp, "acp-readonly", "read-only"),
             CapabilityTier::WorkspaceExec => bail!("WorkspaceExec uses headless runner"),
         };
         cell.get_or_try_init(|| async {
-            let base = self.config.workspace_root.join(slug);
+            let base = if isolated::enabled() {
+                self.config.workspace_root.join("_platform").join(slug)
+            } else {
+                self.config.workspace_root.join(slug)
+            };
             let home_dir = base.join("h");
             let default_cwd = base.join("empty");
             fs::create_dir_all(&home_dir).context("create DSH ACP home directory")?;
@@ -858,6 +849,16 @@ impl DshHarness {
             full
         };
 
+        if mounted_inputs
+            .iter()
+            .any(|name| name.starts_with("_inputs/reference_"))
+        {
+            prompt.push_str("\n_inputs/reference_*/ 下是授权项目资料原件，预览不代表全部内容。");
+            if env::var_os("AI_COMPANY_VIDEO_DECODER").is_some_and(|p| Path::new(&p).is_file()) {
+                prompt.push_str("本工作区提供 ffmpeg 命令，可解码视频和提取连续帧。");
+            }
+        }
+
         let host_tools = (self.config.permission_mode == "danger-full-access")
             .then(|| env::var_os("AI_COMPANY_TOOLS_ROOT"))
             .flatten()
@@ -1027,6 +1028,8 @@ impl DshHarness {
                             total_input += input as i64;
                             total_output += output as i64;
                             on_event(RuntimeEvent::StepUsage(RuntimeStepUsage {
+                                usage_kind: Some("assistant"),
+                                context_used: None,
                                 step: step_num,
                                 elapsed_ms: step_started.elapsed().as_millis(),
                                 input_tokens: input,
@@ -1480,14 +1483,20 @@ impl AgentRuntime for DshHarness {
         "dsh"
     }
 
-    fn timeout_for(&self, tier: CapabilityTier) -> Duration {
+    fn timeout_for(&self, tier: CapabilityTier) -> Option<Duration> {
         match tier {
-            CapabilityTier::WorkspaceExec => self.config.total_timeout,
-            CapabilityTier::NoTools | CapabilityTier::ReadOnlyInspect => self.config.step_timeout,
+            // Streaming work is bounded by the per-read idle timer only.
+            CapabilityTier::WorkspaceExec => None,
+            CapabilityTier::NoTools | CapabilityTier::ReadOnlyInspect => {
+                Some(self.config.step_timeout)
+            }
         }
     }
 
     async fn preflight(&self) -> Result<Value> {
+        if isolated::enabled() {
+            return self.isolated_preflight().await;
+        }
         let report = self.preflight_report().await?;
         Ok(serde_json::to_value(report)?)
     }
@@ -1498,6 +1507,9 @@ impl AgentRuntime for DshHarness {
         req: RuntimeRequest<'_>,
         on_event: EventCallback<'_>,
     ) -> Result<RuntimeOutcome> {
+        if isolated::enabled() {
+            return self.isolated_run(session, req, on_event).await;
+        }
         match req.tier {
             CapabilityTier::WorkspaceExec => self.run_headless_exec(session, req, on_event).await,
             CapabilityTier::NoTools | CapabilityTier::ReadOnlyInspect => {
@@ -1505,58 +1517,6 @@ impl AgentRuntime for DshHarness {
             }
         }
     }
-}
-
-fn latest_canonical_session_jsonl(dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut best: Option<(u32, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        let gen = if s == "session.jsonl" {
-            Some(0u32)
-        } else {
-            s.strip_prefix("session.v")
-                .and_then(|r| r.strip_suffix(".jsonl"))
-                .and_then(|n| n.parse::<u32>().ok())
-        };
-        if let Some(g) = gen {
-            if best.as_ref().is_none_or(|(bg, _)| g >= *bg) {
-                best = Some((g, entry.path()));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-fn find_session_jsonl(dsh_home: &Path, session_id: &str) -> Option<PathBuf> {
-    let sessions_dir = dsh_home.join("sessions");
-    let target_file = format!("{session_id}.jsonl");
-    let mut stack = vec![sessions_dir];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if ft.is_dir() {
-                if name_str == session_id {
-                    if let Some(found) = latest_canonical_session_jsonl(&path) {
-                        return Some(found);
-                    }
-                }
-                stack.push(path);
-            } else if ft.is_file() && name_str == target_file {
-                return Some(path);
-            }
-        }
-    }
-    None
 }
 
 fn emit_session_jsonl_usage(
@@ -1570,57 +1530,42 @@ fn emit_session_jsonl_usage(
 ) -> (i64, i64) {
     let mut total_in = 0i64;
     let mut total_out = 0i64;
-    let mut found_any = false;
-    if let Some(path) = find_session_jsonl(dsh_home, session_id) {
-        if let Ok(mut file) = fs::File::open(&path) {
-            if file.seek(SeekFrom::Start(*offset)).is_ok() {
-                let mut buf = String::new();
-                if let Ok(n) = file.read_to_string(&mut buf) {
-                    *offset += n as u64;
-                    for line in buf.lines() {
-                        let Ok(ev) = serde_json::from_str::<Value>(line) else {
-                            continue;
-                        };
-                        if ev["type"].as_str() != Some("assistant/message") {
-                            continue;
-                        }
-                        let usage = &ev["data"]["usage"];
-                        if !usage.is_object() {
-                            continue;
-                        }
-                        let input = usage["inputTokens"].as_u64().unwrap_or(0);
-                        let output = usage["outputTokens"].as_u64().unwrap_or(0);
-                        let cache_read = usage["cacheReadTokens"].as_u64();
-                        let reasoning = usage["reasoningTokens"].as_u64();
-                        total_in += input as i64;
-                        total_out += output as i64;
-                        found_any = true;
-                        on_event(RuntimeEvent::StepUsage(RuntimeStepUsage {
-                            step: *step_counter,
-                            elapsed_ms: elapsed.as_millis(),
-                            input_tokens: input,
-                            output_tokens: output,
-                            reasoning_tokens: reasoning,
-                            cache_read_tokens: cache_read,
-                        }));
-                        *step_counter += 1;
-                    }
-                }
-            }
+    let mut found_assistant = false;
+    for usage in usage_reader::read(dsh_home, session_id, offset) {
+        let summary = usage["isSummary"] == true;
+        let input = usage["inputTokens"].as_u64().unwrap_or(0);
+        let output = usage["outputTokens"].as_u64().unwrap_or(0);
+        let cache_read = usage["cacheReadTokens"].as_u64();
+        let reasoning = usage["reasoningTokens"].as_u64();
+        total_in += input as i64;
+        total_out += output as i64;
+        on_event(RuntimeEvent::StepUsage(RuntimeStepUsage {
+            usage_kind: Some(if summary { "summary" } else { "assistant" }),
+            context_used: None,
+            step: *step_counter,
+            elapsed_ms: if summary { 0 } else { elapsed.as_millis() },
+            input_tokens: input,
+            output_tokens: output,
+            reasoning_tokens: reasoning,
+            cache_read_tokens: cache_read,
+        }));
+        // A summary has separate usage but does not consume a worker/tool step.
+        if !summary {
+            found_assistant = true;
+            *step_counter += 1;
         }
     }
-    if !found_any {
-        let used = fallback_used.unwrap_or(0);
+    if !found_assistant {
+        // ACP's current context occupancy can include earlier prompts and outputs.
+        // Keep it out of request usage and the cumulative project budget.
         on_event(RuntimeEvent::StepUsage(RuntimeStepUsage {
+            usage_kind: Some("unreported"),
+            context_used: fallback_used,
             step: *step_counter,
             elapsed_ms: elapsed.as_millis(),
-            input_tokens: used,
-            output_tokens: 0,
-            reasoning_tokens: None,
-            cache_read_tokens: None,
+            ..Default::default()
         }));
         *step_counter += 1;
-        total_in = used as i64;
     }
     (total_in, total_out)
 }
@@ -1751,13 +1696,19 @@ mod tests {
             effort: Some("high".into()),
             permission_mode: "workspace-write".into(),
             step_timeout: Duration::from_secs(60),
-            total_timeout: Duration::from_secs(300),
             acp_pool_size: 2,
         })
         .unwrap();
+        assert_eq!(h.timeout_for(CapabilityTier::WorkspaceExec), None);
+        for tier in [CapabilityTier::NoTools, CapabilityTier::ReadOnlyInspect] {
+            assert_eq!(h.timeout_for(tier), Some(h.config.step_timeout));
+        }
         let no_tools = h.build_tier_patch_yaml(CapabilityTier::NoTools).unwrap();
         assert!(no_tools.contains("- id: tool-fs\n  disabled: true"));
         assert!(no_tools.contains("- id: tool-pwsh\n  disabled: true"));
+        assert!(no_tools.contains("allow: []"));
+        assert!(no_tools.contains("- id: tool-subagent\n  disabled: true"));
+        assert!(no_tools.contains("- id: tool-web\n  disabled: true"));
         assert!(no_tools.contains("- id: acp\n"));
 
         let ro = h
@@ -1769,19 +1720,6 @@ mod tests {
         assert!(ro.contains("- id: tool-pwsh\n  disabled: true"));
         assert!(ro.contains("defaultPreset: read-only-auto"));
         let _ = fs::remove_file(&fake);
-    }
-
-    #[test]
-    fn find_session_jsonl_matches_canonical_subdir_layout() {
-        let home = env::temp_dir().join(format!("dsh-sid-{}", uuid::Uuid::new_v4().simple()));
-        let sid = "85a23d5a-ee00-4489-98a3-0013821554e0";
-        let sdir = home.join("sessions").join("--cwd--").join(sid);
-        fs::create_dir_all(&sdir).unwrap();
-        fs::write(sdir.join("session.jsonl"), "{}\n").unwrap();
-        fs::write(sdir.join("session.v2.jsonl"), "{}\n").unwrap();
-        let found = find_session_jsonl(&home, sid).unwrap();
-        assert_eq!(found.file_name().unwrap(), "session.v2.jsonl");
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1829,7 +1767,6 @@ mod tests {
             effort: None,
             permission_mode: "workspace-write".into(),
             step_timeout: Duration::from_secs(30),
-            total_timeout: Duration::from_secs(60),
             acp_pool_size: 1,
         })
         .unwrap();
@@ -1840,6 +1777,7 @@ mod tests {
             system_prompt: "",
             user_prompt: "",
             followup_prompt: None,
+            coordination: None,
             workspace_dir: None,
             team_dir: None,
             shared_files: &[],
@@ -1897,7 +1835,6 @@ mod tests {
             effort: None,
             permission_mode: "workspace-write".into(),
             step_timeout: Duration::from_secs(30),
-            total_timeout: Duration::from_secs(60),
             acp_pool_size: 1,
         })
         .expect("construct DshHarness");

@@ -1248,3 +1248,202 @@ async fn owner_can_recover_only_the_failed_seat_and_limit_only_automatic_dispatc
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn git_output_authority_tracks_live_jobs_and_freezes_only_the_assigned_output() {
+    use ai_company_application::{delivery::OutputStore, runtime::Work};
+    use ai_company_domain::task::Action::*;
+    use std::sync::Arc;
+
+    struct ScopedStore {
+        project: Uuid,
+        child: (Uuid, Uuid),
+        parent: (Uuid, Uuid),
+        git: Value,
+        snapshot: Value,
+    }
+    impl OutputStore for ScopedStore {
+        fn freeze(&self, _: Option<Uuid>, _: &Value, _: &Value) -> Option<Value> {
+            None
+        }
+
+        fn freeze_submission(
+            &self,
+            project: Option<Uuid>,
+            workspace: &Value,
+            task: Uuid,
+            employee: Uuid,
+            key: &str,
+            reference: &Value,
+        ) -> Option<Value> {
+            if project != Some(self.project)
+                || workspace["project_id"] != self.project.to_string()
+                || workspace["employee"] != employee.to_string()
+            {
+                return None;
+            }
+            let published =
+                (task, employee) == self.child && key == "source" && reference == &self.git;
+            let forwarded =
+                (task, employee) == self.parent && key == "release" && reference == &self.snapshot;
+            (published || forwarded).then(|| self.snapshot.clone())
+        }
+    }
+
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let (agent, seat) = org
+            .hire(
+                profile("开发"),
+                Assignment {
+                    manager_id: Some(boss),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let staff = seat.snapshot().id;
+        let human = owner(db).await;
+        let source = Source::initial();
+        let project = source.id;
+        db.create_project(
+            human,
+            NewProject {
+                id: project,
+                name: "交付范围".into(),
+                lead: boss.into_uuid(),
+                members: vec![staff.into_uuid()],
+            },
+        )
+        .await
+        .unwrap();
+        db.publish_requirement(
+            Human(human),
+            source.clone(),
+            Requirement {
+                content: "交付源码".into(),
+                fragments: vec![Fragment {
+                    key: "a".into(),
+                    text: "交付源码".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let proposal = |parent, candidate| Proposal {
+            parent,
+            candidate,
+            objective: "交付源码".into(),
+            criteria: "可还原".into(),
+            dependencies: vec![],
+        };
+        let brief = |source, key: &str| {
+            Some(TaskBrief {
+                source,
+                refs: vec!["a".into()],
+                outputs: vec![key.into()],
+                checks: vec![],
+                spec_refs: vec![],
+            })
+        };
+        let main = TaskService::new(db, Human(human))
+            .propose_brief(None, proposal(None, boss), brief(Some(source), "release"))
+            .await
+            .unwrap()
+            .id;
+        let lead = TaskService::new(db, Employee(boss));
+        lead.change(main, 1, Accept).await.unwrap();
+        let kickoff = lead
+            .change(main, 2, RecordKickoff("确认分工".into()))
+            .await
+            .unwrap();
+        let child = lead
+            .propose_brief(None, proposal(Some(main), staff), brief(None, "source"))
+            .await
+            .unwrap()
+            .id;
+        TaskService::new(db, Employee(staff))
+            .change(child, 1, Accept)
+            .await
+            .unwrap();
+
+        db.enqueue(staff, Work::Execute(child)).await.unwrap();
+        let mut job = db.next_job(agent.id).await.unwrap().unwrap();
+        let expected = Some((project, child.into_uuid()));
+        job.prompt = json!({"project_id":Uuid::new_v4(),"task_id":main.into_uuid()}).to_string();
+        job.coordination = Some(json!({"project":{"id":Uuid::new_v4()}}));
+        assert_eq!(db.git_output_scope(&job).await.unwrap(), expected);
+        job.employment = boss;
+        assert_eq!(db.git_output_scope(&job).await.unwrap(), None);
+        job.employment = staff;
+        job.purpose = "integrate".into();
+        assert_eq!(db.git_output_scope(&job).await.unwrap(), None);
+        job.purpose = "execute".into();
+        db.pause(staff, job.id).await.unwrap();
+        job.steps += 1;
+        assert_eq!(db.git_output_scope(&job).await.unwrap(), None);
+        db.resume(staff, job.id).await.unwrap();
+        assert_eq!(db.git_output_scope(&job).await.unwrap(), expected);
+        job.steps -= 1;
+        assert_eq!(db.git_output_scope(&job).await.unwrap(), None);
+
+        let git = json!({"ref_type":"git_ref","commit":"a".repeat(40)});
+        let snapshot = json!({"ref_type":"manifest","manifest_id":"mf_test",
+            "root_sha256":"b".repeat(64),"file_count":1,"total_bytes":42});
+        let configured = db.clone().with_output_store(Arc::new(ScopedStore {
+            project,
+            child: (child.into_uuid(), staff.into_uuid()),
+            parent: (main.into_uuid(), boss.into_uuid()),
+            git: git.clone(),
+            snapshot: snapshot.clone(),
+        }));
+        let worker = TaskService::new(&configured, Employee(staff));
+        let lead = TaskService::new(&configured, Employee(boss));
+        let submit = |key: &str, value: Value| [(key.to_owned(), value)].into();
+        worker
+            .submit(child, 2, "已提交".into(), submit("source", git.clone()))
+            .await
+            .unwrap();
+        job.steps += 1;
+        assert_eq!(db.git_output_scope(&job).await.unwrap(), None);
+
+        db.enqueue(boss, Work::Review(child)).await.unwrap();
+        let reviewer = db.ready_agents().await.unwrap()[0];
+        let review = db.next_job(reviewer).await.unwrap().unwrap();
+        assert_eq!(review.purpose, "review");
+        assert_eq!(db.git_output_scope(&review).await.unwrap(), None);
+        lead.change(child, 3, Approve).await.unwrap();
+        db.enqueue(boss, Work::Integrate(main)).await.unwrap();
+        let integration = db.next_job(reviewer).await.unwrap().unwrap();
+        assert_eq!(
+            db.git_output_scope(&integration).await.unwrap(),
+            Some((project, main.into_uuid()))
+        );
+
+        // A different commit has no child snapshot and must not fall back to generic freezing.
+        let other = json!({"ref_type":"git_ref","commit":"c".repeat(40)});
+        assert!(lead
+            .submit(
+                main,
+                kickoff.version,
+                "未授权".into(),
+                submit("release", other)
+            )
+            .await
+            .is_err());
+        let result = lead
+            .submit(main, kickoff.version, "转交".into(), submit("release", git))
+            .await
+            .unwrap();
+        let frozen: Value = sqlx::query_scalar(
+            "SELECT snapshots FROM task_submissions WHERE task_id=$1 AND version=$2",
+        )
+        .bind(main.into_uuid())
+        .bind(result.version)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(frozen["release"], snapshot);
+    }
+    with_db(check).await;
+}

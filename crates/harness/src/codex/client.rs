@@ -16,6 +16,28 @@ pub(super) struct Client {
     _child: Child,
 }
 
+fn company_home(home: &Path, workspace: &Path) -> Result<PathBuf> {
+    ensure!(
+        home.is_absolute(),
+        "请为隔离 Codex 指定独立的 RUNTIME_CODEX_HOME 绝对路径"
+    );
+    let dir = win_acl::normalize_dir_path(home)?;
+    let config = dir.join("config.toml");
+    ensure!(
+        config.is_file() && !config.is_symlink(),
+        "缺少公司独立的 Codex config.toml"
+    );
+    for user in ["USERPROFILE", "HOME"].iter().filter_map(env::var_os) {
+        let personal = PathBuf::from(user).join(".codex");
+        if personal.try_exists()? {
+            let personal = win_acl::normalize_dir_path(&personal)?;
+            win_acl::ensure_disjoint_dirs(&dir, &personal)?;
+        }
+    }
+    win_acl::ensure_disjoint_dirs(&dir, &win_acl::normalize_dir_path(workspace)?)?;
+    Ok(dir)
+}
+
 impl Client {
     pub async fn start(
         runtime: &CodexRuntime,
@@ -65,7 +87,16 @@ impl Client {
                 cmd.env(key, v);
             }
         }
-        if let Some(home) = env::var_os("RUNTIME_CODEX_HOME").filter(|v| !v.is_empty()) {
+        let home = env::var_os("RUNTIME_CODEX_HOME").filter(|v| !v.is_empty());
+        if isolated::enabled() {
+            ensure!(!exec && team.is_none(), "隔离公司不允许 Codex 启用宿主工具");
+            let home = home.context("隔离公司需要独立 RUNTIME_CODEX_HOME")?;
+            cmd.env(
+                "CODEX_HOME",
+                company_home(Path::new(&home), &runtime.workspace.workspace_root)?,
+            )
+            .args(["-c", "features.hooks=false"]);
+        } else if let Some(home) = home {
             cmd.env("CODEX_HOME", home);
         }
         for setting in [
@@ -172,7 +203,7 @@ impl Client {
         &mut self,
         thread: &str,
         params: Value,
-        req: &RuntimeRequest<'_>,
+        access: Access<'_>,
         emit: EventCallback<'_>,
     ) -> Result<RuntimeOutcome> {
         let started = Instant::now();
@@ -182,6 +213,7 @@ impl Client {
             .context("missing Codex turn id")?;
         let mut answer = String::new();
         let mut usage = RuntimeStepUsage {
+            usage_kind: Some("codex"),
             step: 1,
             ..Default::default()
         };
@@ -191,23 +223,10 @@ impl Client {
             let method = msg["method"].as_str().unwrap_or_default();
             if let Some(id) = msg.get("id") {
                 ensure!(
-                    method == "item/tool/call"
-                        && p["threadId"] == thread
-                        && p["turnId"] == turn
-                        && req.tier == CapabilityTier::ReadOnlyInspect
-                        && p["tool"] == "read_evidence",
+                    method == "item/tool/call" && p["threadId"] == thread && p["turnId"] == turn,
                     "Codex 请求了未经授权的操作，已终止本轮"
                 );
-                emit(RuntimeEvent::ToolCall {
-                    step: 1,
-                    tool: "read_evidence".into(),
-                });
-                let result = match evidence(req.workspace_dir, &p["arguments"]) {
-                    Ok(content) => json!({"success":true,"contentItems":[content]}),
-                    Err(_) => {
-                        json!({"success":false,"contentItems":[{"type":"inputText","text":"该文件不可读或超出快照限制"}]})
-                    }
-                };
+                let result = access.call(p, emit).await?;
                 self.send(json!({"id":id,"result":result})).await?;
                 continue;
             }
@@ -237,7 +256,7 @@ impl Client {
                     ) = item["type"].as_str()
                     {
                         ensure!(
-                            req.tier == CapabilityTier::WorkspaceExec,
+                            matches!(access, Access::Native),
                             "Codex 隔离模式意外使用了内置工具"
                         );
                         emit(RuntimeEvent::ToolCall {

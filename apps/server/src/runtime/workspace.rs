@@ -1,7 +1,23 @@
 //! The team owns the shared directory. The platform only snapshots the
 //! specifically submitted version. It never switches the team's branch.
 use super::*;
-use ai_company_application::delivery::OutputStore;
+#[path = "isolated_git.rs"]
+pub(super) mod isolated_git;
+use ai_company_application::delivery::{valid_rel_path, OutputStore};
+
+pub(super) fn isolated() -> bool {
+    env::var_os("AI_COMPANY_EXECUTION_EPOCH")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+pub(super) fn authorized_project(job: &Job) -> bool {
+    job.coordination
+        .as_ref()
+        .and_then(|v| v["project"]["id"].as_str())
+        .is_some_and(|id| {
+            !id.is_empty() && env::var("AI_COMPANY_PROJECT_SOURCE").as_deref() == Ok(id)
+        })
+}
 
 pub(super) fn team_path() -> Option<PathBuf> {
     env::var_os("AI_COMPANY_TEAM_WORKSPACE")
@@ -38,6 +54,9 @@ fn location(root: &std::path::Path, scope: &Value) -> Option<PathBuf> {
 }
 
 pub(super) fn path_for(job: &Job) -> Option<PathBuf> {
+    if isolated() {
+        return None;
+    }
     let project = &job.coordination.as_ref()?["project"];
     if env::var("AI_COMPANY_PROJECT_SOURCE").ok()?.as_str() != project["id"].as_str()? {
         return None;
@@ -69,6 +88,9 @@ fn nearest_repo_at(root: &std::path::Path, dir: &std::path::Path) -> Option<Proj
 }
 
 pub(super) fn repository(job: &Job, session: Option<&RuntimeSession>) -> Option<ProjectGitRepo> {
+    if isolated() {
+        return None;
+    }
     if team_path().is_some() {
         nearest_repo(&path_for(job)?)
     } else {
@@ -78,6 +100,180 @@ pub(super) fn repository(job: &Job, session: Option<&RuntimeSession>) -> Option<
 
 pub(super) fn capture(job: &Job, value: &Value, store: Option<&ArtifactStore>) -> Option<Value> {
     capture_from(&path_for(job)?, value["workspace"].as_str()?, store?)
+}
+
+fn private_path(rel: &str) -> bool {
+    valid_rel_path(rel)
+        && rel.split('/').all(|part| {
+            let folded = part.to_ascii_lowercase();
+            let stem = folded.split('.').next().unwrap_or_default().trim_end();
+            !part.ends_with([' ', '.'])
+                && !part.contains(['<', '>', '"', '|', '?', '*'])
+                && !matches!(folded.as_str(), "_inputs" | "_shared" | "_tmp" | ".git")
+                && !matches!(stem, "nul" | "con" | "prn" | "aux" | "conin$" | "conout$")
+                && !["com", "lpt"].iter().any(|prefix| {
+                    stem.strip_prefix(*prefix)
+                        .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+                })
+        })
+}
+
+/// Select bytes only from the immutable snapshot captured by this turn's
+/// harness. Never traverse a live employee directory or a model-supplied ID.
+fn private_capture(ctx: &DeliveryContext<'_>, rel: &str) -> Option<Value> {
+    let store = ctx.artifact_store?;
+    let current = ctx.latest_manifest?;
+    if rel != "." && !private_path(rel) {
+        return None;
+    }
+    let snapshot = store.load_manifest(&current.manifest_id).ok()?;
+    if snapshot.file_count == 0 || &snapshot.to_ref() != current {
+        return None;
+    }
+    if rel == "." {
+        if snapshot
+            .entries
+            .iter()
+            .any(|entry| !private_path(&entry.path))
+        {
+            return None;
+        }
+        return serde_json::to_value(current).ok();
+    }
+    let stage = store
+        .root()
+        .join(format!("delivery-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&stage).ok()?;
+    let guard = TempDirGuard(stage);
+    let prefix = format!("{rel}/");
+    let mut selected = Vec::new();
+    for mut entry in snapshot.entries {
+        let single = entry.path == rel;
+        if !single && !entry.path.starts_with(&prefix) {
+            continue;
+        }
+        if !private_path(&entry.path) {
+            return None;
+        }
+        if !single {
+            entry.path = entry.path.strip_prefix(&prefix)?.to_owned();
+        }
+        let destination = guard.0.join(&entry.path);
+        std::fs::create_dir_all(destination.parent()?).ok()?;
+        let blob = store.blob_path(&entry.sha256).ok()?;
+        if !std::fs::symlink_metadata(&blob).ok()?.is_file() {
+            return None;
+        }
+        let mut src = std::fs::File::open(blob).ok()?;
+        let mut dst = std::fs::File::create_new(destination).ok()?;
+        if std::io::copy(&mut src, &mut dst).ok()? != entry.size_bytes {
+            return None;
+        }
+        drop(dst);
+        if single {
+            let file = store.capture_file(&guard.0, rel).ok()?;
+            return (file.sha256 == entry.sha256 && file.size_bytes == entry.size_bytes)
+                .then(|| json!(file));
+        }
+        selected.push(entry);
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let subset = store
+        .capture_directory(&guard.0, &CaptureOptions::default())
+        .ok()?;
+    (subset.entries == selected).then(|| json!(subset.to_ref()))
+}
+
+/// Inputs are authorized only in structured assignment fields. A reference
+/// quoted inside a handbook, a note, or a previous answer is not a grant.
+fn approved_reference(job: &Job, value: &Value) -> bool {
+    let Ok(data) = serde_json::from_str::<Value>(&job.prompt) else {
+        return false;
+    };
+    let contains = |v: &Value| {
+        v.as_object()
+            .is_some_and(|m| m.values().any(|x| x == value))
+    };
+    if job.purpose == "integrate"
+        && data["deliveries"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| contains(&item["outputs"])))
+    {
+        return true;
+    }
+    // The handoff layer can forward a child's already-frozen Git commit.
+    // A new or arbitrary Git hash must never be resolved against a host repo.
+    !matches_kind(value, "git_ref")
+        && (contains(&data["resolved_inputs"])
+            || (job.purpose == "integrate" && contains(&data["inputs"])))
+}
+
+pub(super) fn private_output(
+    job: &Job,
+    ctx: &DeliveryContext<'_>,
+    key: &str,
+    supplied: &Value,
+    expected: Option<&str>,
+) -> Option<Value> {
+    let alias = supplied.as_str().filter(|path| {
+        path.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+        }) && (*path == key || path.replace('.', "_") == key)
+    });
+    let value = if let Some(path) = supplied.get("workspace") {
+        if supplied.as_object()?.len() != 1 {
+            return None;
+        }
+        private_capture(ctx, path.as_str()?)?
+    } else if supplied.is_object() {
+        if approved_reference(job, supplied) {
+            supplied.clone()
+        } else {
+            let local = match supplied["ref_type"].as_str()? {
+                "git_ref" => isolated_git::for_job(job, key, ctx.artifact_store?, supplied)?,
+                "manifest" => private_capture(ctx, ".")?,
+                "artifact" => private_capture(ctx, supplied["path"].as_str()?)?,
+                _ => return None,
+            };
+            if &local != supplied {
+                return None;
+            }
+            local
+        }
+    } else if matches!(expected, Some("manifest" | "artifact")) {
+        let rel = if supplied.is_null() {
+            key
+        } else {
+            supplied.as_str()?
+        };
+        private_capture(ctx, rel)?
+    } else if supplied.is_null() || alias.is_some() {
+        let rel = alias.unwrap_or(key);
+        if !private_path(rel) {
+            return None;
+        }
+        if expected == Some("text") || ctx.latest_manifest.is_none() {
+            json!(ctx.files.get(rel)?)
+        } else {
+            private_capture(ctx, rel)?
+        }
+    } else {
+        supplied.clone()
+    };
+    if !is_valid_output_value(&value) || expected.is_some_and(|kind| !matches_kind(&value, kind)) {
+        return None;
+    }
+    if matches_kind(&value, "manifest") && value["file_count"].as_u64()? == 0 {
+        return None;
+    }
+    if (matches_kind(&value, "manifest") || matches_kind(&value, "artifact"))
+        && !verify_reference_with_store(&value, ctx.artifact_store, None)
+    {
+        return None;
+    }
+    Some(value)
 }
 
 fn capture_from(root: &std::path::Path, rel: &str, store: &ArtifactStore) -> Option<Value> {
@@ -145,6 +341,21 @@ fn freeze(value: &Value, store: &ArtifactStore, repo: Option<&ProjectGitRepo>) -
 }
 
 impl OutputStore for Workspace {
+    fn freeze_submission(
+        &self,
+        project: Option<uuid::Uuid>,
+        scope: &Value,
+        task: uuid::Uuid,
+        employee: uuid::Uuid,
+        key: &str,
+        reference: &Value,
+    ) -> Option<Value> {
+        if isolated() && matches_kind(reference, "git_ref") {
+            return isolated_git::for_submission(project, task, employee, key, reference);
+        }
+        self.freeze(project, scope, reference)
+    }
+
     fn freeze(&self, project: Option<uuid::Uuid>, scope: &Value, value: &Value) -> Option<Value> {
         if let Some(source) = env::var_os("AI_COMPANY_PROJECT_SOURCE") {
             if project.map(|id| id.to_string()).as_deref()
@@ -154,6 +365,12 @@ impl OutputStore for Workspace {
             }
         }
         let store = resolve_artifact_store(None)?;
+        if isolated() {
+            if matches_kind(value, "manifest") && value["file_count"].as_u64()? == 0 {
+                return None;
+            }
+            return freeze(value, &store, None).ok();
+        }
         let repo = if let Some(root) = team_path() {
             nearest_repo(&location(&root, scope)?)
         } else {
@@ -207,7 +424,10 @@ pub(super) async fn pin_inputs(
                         manifest: serde_json::from_value(manifest.clone())?,
                     };
                 } else {
-                    ensure!(team_path().is_none(), "上游版本缺少已验收的快照，无法交接");
+                    ensure!(
+                        !isolated() && team_path().is_none(),
+                        "上游版本缺少已验收的快照，无法交接"
+                    );
                 }
             }
         }
@@ -218,6 +438,196 @@ pub(super) async fn pin_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task() -> Job {
+        let employee = ai_company_domain::EmploymentId::generate();
+        Job {
+            images: vec![],
+            coordination: None,
+            id: employee.into_uuid(),
+            employment: employee,
+            name: String::new(),
+            position: String::new(),
+            prompt: json!({"work_prompt":"提交文件","delivery_keys":["out"]}).to_string(),
+            progress: String::new(),
+            purpose: "execute".into(),
+            steps: 1,
+        }
+    }
+
+    #[test]
+    fn private_submission_uses_only_named_snapshot_bytes_and_preserves_types() {
+        let root = env::temp_dir().join(format!("isolated-output-{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(root.clone());
+        let store = ArtifactStore::new(root.join("store")).unwrap();
+        let ws = root.join("work");
+        for dir in ["files/sub", "files2", "empty", "_shared", "_inputs", ".git"] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        let bytes = b"\x00\xffpayload";
+        std::fs::write(ws.join("files/sub/data.bin"), bytes).unwrap();
+        std::fs::write(ws.join("files/说明.md"), "notes").unwrap();
+        std::fs::write(ws.join("files2/not-selected"), "unrelated").unwrap();
+        std::fs::write(ws.join("_inputs/ref"), "input").unwrap();
+        let snapshot = store
+            .capture_directory(&ws, &CaptureOptions::default())
+            .unwrap()
+            .to_ref();
+        std::fs::write(ws.join("files/sub/data.bin"), "changed after capture").unwrap();
+        std::fs::write(ws.join("draft"), "not in snapshot").unwrap();
+        let empty = ai_company_harness::Files::new();
+        let ctx = DeliveryContext {
+            isolated: true,
+            artifact_store: Some(&store),
+            latest_manifest: Some(&snapshot),
+            workspace_dir: Some(&ws),
+            ..DeliveryContext::inline(&empty)
+        };
+        let mut job = task();
+        job.prompt = json!({
+            "work_prompt":"交付约定",
+            "delivery_keys":["folder","item","summary","n"],
+            "output_kinds":{"folder":"manifest","item":"artifact","summary":"text","n":"integer"}
+        })
+        .to_string();
+        let mut step = Step {
+            outcome: Outcome::Done,
+            progress: json!({"progress":"ok","outputs":{
+                "folder":{"workspace":"files"},
+                "item":{"workspace":"files/sub/data.bin"},
+                "summary":"signed off", "n":3
+            }})
+            .to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        finish_delivery(&job, &mut step, &ctx);
+        assert_eq!(step.outcome, Outcome::Done);
+        let result: Value = serde_json::from_str(&step.progress).unwrap();
+        let outputs = &result["outputs"];
+        assert_eq!(outputs["summary"], "signed off");
+        assert_eq!(outputs["n"], 3);
+        assert_eq!(outputs["folder"]["file_count"], 2);
+        assert_eq!(outputs["folder"]["binary_file_count"], 1);
+        assert_eq!(outputs["item"]["size_bytes"], bytes.len());
+        let restored = root.join("consumer");
+        store
+            .materialize_manifest(
+                outputs["folder"]["manifest_id"].as_str().unwrap(),
+                &restored,
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(restored.join("sub/data.bin")).unwrap(), bytes);
+        assert!(!restored.join("files2").exists());
+        assert_eq!(private_capture(&ctx, ".").unwrap(), json!(snapshot));
+        for path in [
+            "",
+            "..",
+            "../outside",
+            "/absolute",
+            "C:/outside",
+            r"files\sub\data.bin",
+            "_inputs/ref",
+            "_shared",
+            ".git",
+            "_tmp",
+            "files/../sub",
+            "files//sub",
+            "files:NUL",
+            "empty",
+            "draft",
+            "NUL.txt",
+        ] {
+            assert!(private_capture(&ctx, path).is_none(), "accepted {path:?}");
+        }
+        assert!(private_output(
+            &job,
+            &ctx,
+            "out",
+            &json!({"workspace":"files"}),
+            Some("artifact")
+        )
+        .is_none());
+        assert!(private_output(
+            &job,
+            &ctx,
+            "out",
+            &json!({"workspace":"files/sub/data.bin"}),
+            Some("manifest")
+        )
+        .is_none());
+        assert!(private_output(
+            &job,
+            &ctx,
+            "out",
+            &json!({"workspace":"files"}),
+            Some("text")
+        )
+        .is_none());
+        assert!(private_output(
+            &job,
+            &ctx,
+            "out",
+            &json!({"workspace":"files","ref_type":"manifest"}),
+            None
+        )
+        .is_none());
+        assert!(
+            private_output(&job, &ctx, "out", &json!("not-a-commit"), Some("git_ref")).is_none()
+        );
+    }
+
+    #[test]
+    fn private_submission_rejects_empty_and_unassigned_global_references() {
+        let root = env::temp_dir().join(format!("isolated-auth-{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(root.clone());
+        let store = ArtifactStore::new(root.join("store")).unwrap();
+        let ws = root.join("work");
+        std::fs::create_dir(&ws).unwrap();
+        let blank = store
+            .capture_directory(&ws, &CaptureOptions::default())
+            .unwrap()
+            .to_ref();
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("out"), "other bytes").unwrap();
+        let unrelated = store
+            .capture_directory(&other, &CaptureOptions::default())
+            .unwrap()
+            .to_ref();
+        let artifact = store.capture_file(&other, "out").unwrap();
+        let files = ai_company_harness::Files::new();
+        let ctx = DeliveryContext {
+            isolated: true,
+            artifact_store: Some(&store),
+            latest_manifest: Some(&blank),
+            workspace_dir: Some(&other),
+            ..DeliveryContext::inline(&files)
+        };
+        let mut job = task();
+        assert!(private_capture(&ctx, ".").is_none());
+        assert!(private_output(&job, &ctx, "out", &json!({"workspace":"out"}), None).is_none());
+        for reference in [json!(unrelated), json!(artifact)] {
+            job.purpose = "execute".into();
+            job.prompt = json!({"work_prompt":"任务","training":{"example":reference}}).to_string();
+            assert!(private_output(&job, &ctx, "out", &reference, None).is_none());
+            job.prompt =
+                json!({"work_prompt":"任务","resolved_inputs":{"approved":reference}}).to_string();
+            assert_eq!(
+                private_output(&job, &ctx, "out", &reference, None),
+                Some(reference.clone())
+            );
+            job.purpose = "integrate".into();
+            job.prompt = json!({"deliveries":[{"outputs":{"prior":reference}}]}).to_string();
+            assert_eq!(
+                private_output(&job, &ctx, "out", &reference, None),
+                Some(reference)
+            );
+        }
+        job.prompt = json!({"deliveries":[{"outputs":{"prior":blank}}]}).to_string();
+        assert!(private_output(&job, &ctx, "out", &json!(blank), None).is_none());
+    }
+
     #[test]
     fn department_and_group_share_only_their_selected_paths() {
         let root = env::temp_dir().join(format!("shared-layout-{}", uuid::Uuid::new_v4()));

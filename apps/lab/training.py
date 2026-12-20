@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 from uuid import UUID
@@ -14,14 +15,25 @@ else:
     from learning import Learning, MAX_TURNS, Paused, TrainingError
 
 
+def training_env(env):
+    # Filter case-insensitively, including plain dicts on Windows. Never inherit a
+    # caller-selected executable for decompressing the private session stream.
+    reserved = {"DATABASE_URL", "RUNTIME_HARNESS_BINDINGS", "RUN_MIGRATIONS", "MIGRATIONS_DIR"}
+    # The no-tools model turn must retain the same isolation boundary as work.
+    isolation = {"AI_COMPANY_REQUIRE_ISOLATION", "AI_COMPANY_EXECUTION_EPOCH",
+                 "AI_COMPANY_EXEC_IMAGE", "AI_COMPANY_DOCKER_CLI"}
+    return {k: v for k, v in env.items() if k.upper() not in reserved
+            and (not k.upper().startswith("AI_COMPANY_") or k.upper() in isolation)}
+
+
 def model_turn(exe, env, stop, instruction, material):
     if stop.is_set():
         raise TrainingError("培训已停止")
     with tempfile.TemporaryDirectory(prefix="role-study-", dir=env.get("RUNTIME_DSH_TEMP_ROOT")) as work:
-        child_env = dict(env, RUNTIME_DSH_WORKSPACE_ROOT=work, RUNTIME_TIMEOUT_SECONDS="360",
+        child_env = dict(training_env(env), RUNTIME_DSH_WORKSPACE_ROOT=work, RUNTIME_TIMEOUT_SECONDS="360",
                          RUNTIME_CONCURRENCY="1", RUST_LOG="error")
-        child_env.pop("DATABASE_URL", None)
-        child_env.pop("RUNTIME_HARNESS_BINDINGS", None)
+        if sys.executable and os.path.isabs(sys.executable):
+            child_env["AI_COMPANY_USAGE_PYTHON"] = os.path.realpath(sys.executable)
         child_env["RUNTIME_WORKSPACE_ROOT"] = work
         material = material.copy()
         image = material.pop("_jpeg", None)
@@ -45,6 +57,32 @@ def model_turn(exe, env, stop, instruction, material):
     if proc.returncode:
         raise TrainingError("培训模型未完成请求，请检查模型连接后重试")
     return json.loads(raw)
+
+
+USAGE_FIELDS = ("events", "missing", "cache_reported", "cache_read_tokens", "input_total")
+
+
+def usage_summary(data):
+    summary = data.get("usage_summary")
+    if (not isinstance(summary, dict)
+            or any(type(summary.get(k)) is not int or summary[k] < 0 for k in USAGE_FIELDS)
+            or summary["cache_reported"] > summary["events"]
+            or (not summary["cache_reported"] and summary["cache_read_tokens"])
+            or summary["cache_read_tokens"] > summary["input_total"]):
+        return None
+    return {k: summary[k] for k in USAGE_FIELDS}
+
+
+def turn_usage(record, reply):
+    # input_total includes cache reads. Never add it to the legacy input field.
+    fields = dict(turns=record["turns"]+1, input_tokens=record["input_tokens"]+reply["input_tokens"],
+                  output_tokens=record["output_tokens"]+reply["output_tokens"])
+    summary = usage_summary(reply)
+    if summary is not None:
+        previous = usage_summary(record) or {}
+        fields["usage_summary"] = {k: previous.get(k, 0)+summary[k] for k in USAGE_FIELDS}
+        fields["usage_summary_turns"] = record.get("usage_summary_turns", 0)+1
+    return fields
 
 
 def field(obj, key, limit=400):
@@ -81,7 +119,7 @@ class Onboarding:
 
     def __init__(self, lab, lock, exe, env):
         self.lab, self.lock, self.exe = lab, lock, exe
-        self.env = {k: v for k, v in env.items() if k != "DATABASE_URL" and not k.startswith("AI_COMPANY_")}
+        self.env = training_env(env)
         tmp = lab.company_dir / "cache" / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)
         self.env.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp), RUNTIME_DSH_TEMP_ROOT=str(tmp))
@@ -170,6 +208,9 @@ class Onboarding:
                       leader=bool(req.get("leader")), candidate=req.get("name", req["title"]),
                       stage="等待培训", attempt=old.get("attempt", 0)+1, turns=old.get("turns", 0),
                       input_tokens=old.get("input_tokens", 0), output_tokens=old.get("output_tokens", 0))
+        previous_usage = usage_summary(old)
+        if previous_usage is not None:
+            record.update(usage_summary=previous_usage, usage_summary_turns=old.get("usage_summary_turns", 0))
         if previous:
             record.update(learning=dict(previous, limit=previous["limit"]+extra), sources=old.get("sources", []))
         if row:
@@ -209,8 +250,7 @@ class Onboarding:
         def ask(instruction, material):
             update()
             reply = model_turn(self.exe, env, self.stop, instruction, material)
-            update(turns=record["turns"]+1, input_tokens=record["input_tokens"]+reply["input_tokens"],
-                   output_tokens=record["output_tokens"]+reply["output_tokens"])
+            update(**turn_usage(record, reply))
             return reply["answer"]
 
         try:

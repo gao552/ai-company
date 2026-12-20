@@ -17,20 +17,25 @@ from lab_setup import fixture_doc, lesson, research, wait_leaders
 import training
 
 
+# Either backend can be assigned to the chair after a binding change.
+DSH_SPEECH = "DSH fixture。两位员工独立核对需求，汇总时逐项标记共识与尚待确认的交接事项。"
+CODEX_SPEECH = "Codex fixture。两位员工分别提交意见，按议题汇总共识并列出需要复核的分歧。"
+
+
 ACP = """
 import {createInterface} from 'node:readline';
 export async function runCli() {
   const send = body => console.log(JSON.stringify({jsonrpc:"2.0", ...body}));
   for await (const line of createInterface({input:process.stdin})) {
-    const {method,id}=JSON.parse(line);
+    const {method,id,params}=JSON.parse(line);
     if(method==='session/prompt'){
-      const text=JSON.stringify({action:"done",progress:"DSH fixture"});
-      send({method:"session/update",params:{update:{sessionUpdate:"agent_message_chunk",content:{text}}}});
+      const text=JSON.stringify({action:"done",progress:%s});
+      send({method:"session/update",params:{sessionId:params.sessionId,update:{sessionUpdate:"agent_message_chunk",content:{text}}}});
     }
     send({id,result:{sessionId:"fixture",stopReason:"end_turn"}});
   }
 }
-"""
+""" % json.dumps(DSH_SPEECH)
 
 
 class LocalResponses(BaseHTTPRequestHandler):
@@ -43,7 +48,7 @@ class LocalResponses(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append(request)
-        answer = json.dumps({"action": "done", "progress": "Codex fixture"})
+        answer = json.dumps({"action": "done", "progress": self.server.reply})
         events = [
             dict(type="response.created", response={"id": "resp_local"}),
             dict(type="response.output_item.done", item=dict(
@@ -72,12 +77,20 @@ class CodexLabTest(unittest.TestCase):
             self.assertEqual(env["RUNTIME_MODEL_KEY"], "")
 
     def test_mixed_employees(self):
+        self._mixed_employees()
+
+    @unittest.skipUnless(os.environ.get("AI_COMPANY_TEST_ISOLATED_IMAGE"), "Requires a pinned local employee image")
+    def test_isolated_mixed_employees(self):
+        self._mixed_employees(os.environ["AI_COMPANY_TEST_ISOLATED_IMAGE"])
+
+    def _mixed_employees(self, image=None):
         codex = room.codex_executable()
         node = shutil.which("node")
         if not codex or not node:
             self.skipTest("Local Codex CLI and Node required for the protocol smoke test")
         server = ThreadingHTTPServer(("127.0.0.1", 0), LocalResponses)
         server.calls = []
+        server.reply = "Codex fixture"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -127,6 +140,16 @@ stream_max_retries = 0
 
                 try:
                     lab.command("/company", dict(company_id="mixed", harness="codex", departments="工程部"))
+                    if image:
+                        company = lab.company_dir
+                        lab.close()
+                        room.save_json(company / "state" / "execution_isolation.json",
+                                       dict(version=1, epoch="mixed-test", image=image))
+                        state = lab.command("/open-company", dict(company_id="mixed", harness="codex"))
+                        self.assertTrue(state["isolated"])
+                        self.assertEqual(lab.onboarding.env["AI_COMPANY_EXECUTION_EPOCH"], "mixed-test")
+                        self.assertEqual(lab.onboarding.env["RUNTIME_SANDBOX_IMAGE"], image)
+                        self.assertNotIn("CODEX_HOME", lab.onboarding.env)
                     answer = training.model_turn(lab.server_exe, dict(lab.onboarding.env, RUNTIME_MODEL_URL=""),
                                                  threading.Event(), "测试培训", {"sample": "local"})
                     self.assertEqual(answer["answer"]["progress"], "Codex fixture")
@@ -138,17 +161,27 @@ stream_max_retries = 0
                         wait_leaders(lab, timeout=75)
                     self.assertEqual(modes, {"codex", "dsh"})
                     lead, other = lab.leaders()
-                    self.assertEqual(meeting(), {lead:"Codex fixture", other:"DSH fixture"})
+                    server.reply = CODEX_SPEECH
+                    self.assertEqual(meeting(), {lead:CODEX_SPEECH, other:DSH_SPEECH})
                     lab.command("/employee-harness", dict(employee=other, harness="codex"))
                     lab.command("/employee-harness", dict(employee=lead, harness="dsh"))
-                    self.assertEqual(meeting(), {lead:"DSH fixture", other:"Codex fixture"})
+                    self.assertEqual(meeting(), {lead:DSH_SPEECH, other:CODEX_SPEECH})
                     self.assertTrue(server.calls)
                     self.assertTrue(all(not r.get("tools") for r in server.calls))
                     lab.close()
                     state = lab.command("/open-company", dict(company_id="mixed", harness="dsh"))
                     self.assertEqual(state["harness_bindings"][other], "codex")
+                    if image:
+                        self.assertTrue(state["isolated"])
+                        for name, backend in (("preflight.json", "dsh"), ("preflight-codex.json", "codex")):
+                            proof = room.read_json(lab.folder / name)
+                            self.assertEqual(proof["backend"], backend)
+                            self.assertEqual(proof["image"], image)
+                            self.assertFalse(proof["native_tools"])
+                            self.assertEqual(proof["network"], "none")
+                            self.assertEqual(proof["execution"], "disposable-container")
                     lab.command("/employee-harness", dict(employee=lead, harness=""))
-                    self.assertEqual(meeting(), {lead:"DSH fixture", other:"Codex fixture"})
+                    self.assertEqual(meeting(), {lead:DSH_SPEECH, other:CODEX_SPEECH})
                     with self.assertRaises(ValueError):
                         lab.command("/employee-harness", dict(employee=lead, harness="fake"))
                 finally:

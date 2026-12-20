@@ -94,6 +94,16 @@ async fn build(
     for (idx, (key, value)) in outputs.iter().enumerate() {
         let safe_name = sanitize_snapshot_name(key, idx);
 
+        // The review sees the frozen commit only. Never reconstruct a worker's
+        // repository on the host or take the snapshot ID from the model.
+        let receipt = if workspace::isolated() && matches_kind(value, "git_ref") {
+            let store = artifact_store.context("missing isolated artifact store")?;
+            Some(workspace::isolated_git::evidence(store, value).context("invalid Git receipt")?)
+        } else {
+            None
+        };
+        let reference = value;
+        let value = receipt.as_ref().unwrap_or(reference);
         // 1. Directory manifest reference
         if matches_kind(value, "manifest") {
             is_engineering_delivery = true;
@@ -138,10 +148,21 @@ async fn build(
                 }
 
                 let mat_dir = submitted_dir.join(&safe_name);
-                if store
-                    .materialize_manifest(&mref.manifest_id, &mat_dir)
-                    .is_ok()
-                {
+                let materialized = store.materialize_manifest(&mref.manifest_id, &mat_dir);
+                if receipt.is_some() {
+                    ensure!(
+                        materialized.is_ok(),
+                        "unable to materialize isolated commit"
+                    );
+                    summary["git_ref"] = reference.clone();
+                    let meta_name = format!("{safe_name}.git_ref.json");
+                    std::fs::write(
+                        submitted_dir.join(&meta_name),
+                        serde_json::to_vec(reference)?,
+                    )?;
+                    written_files.push(format!("submitted/{meta_name}"));
+                }
+                if materialized.is_ok() {
                     written_files.push(format!(
                         "submitted/{safe_name}/ ({} files, {} bytes)",
                         mref.file_count, mref.total_bytes

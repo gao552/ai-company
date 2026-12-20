@@ -2,17 +2,81 @@
 import json
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import monitor, room
 from lab_setup import choose, fixture_doc, prepare_company, research
 import training
+
+
+class TrainingUsageTest(unittest.TestCase):
+    def test_reader_uses_lab_python_without_control_plane_settings(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(training.subprocess, "Popen") as launch:
+            env = dict(AI_COMPANY_USAGE_PYTHON="untrusted.exe", ai_company_usage_python="other.exe",
+                       AI_COMPANY_PROJECTS_ROOT="private", ai_company_repo_root="private",
+                       database_url="private", RUNTIME_HARNESS_BINDINGS="private",
+                       RUN_MIGRATIONS="true", MIGRATIONS_DIR="private", RUNTIME_HARNESS="dsh")
+            board = training.Onboarding(Mock(company_dir=Path(root)), threading.RLock(), "stub", env)
+            self.assertFalse(any(k.upper().startswith("AI_COMPANY_") for k in board.env))
+            child = launch.return_value.__enter__.return_value
+            child.communicate.return_value = (b'{"answer":{}}', b"")
+            child.returncode = 0
+            training.model_turn("stub", dict(board.env, **env), board.stop, "test", {})
+            settings = launch.call_args.kwargs["env"]
+            self.assertEqual(settings["AI_COMPANY_USAGE_PYTHON"], str(Path(sys.executable).resolve()))
+            self.assertEqual([k for k in settings if k.upper().startswith("AI_COMPANY_")],
+                             ["AI_COMPANY_USAGE_PYTHON"])
+            self.assertEqual(settings["RUNTIME_HARNESS"], "dsh")
+            self.assertFalse(set(settings).intersection(env.keys() - {"AI_COMPANY_USAGE_PYTHON", "RUNTIME_HARNESS"}))
+            self.assertFalse(Path(launch.call_args.kwargs["cwd"]).exists())
+
+    def test_optional_counters_do_not_recount_legacy_tokens(self):
+        record = dict(turns=0, input_tokens=0, output_tokens=0)
+        reply = dict(input_tokens=11, output_tokens=3, answer={})
+        base = dict(events=1, missing=0, cache_reported=1, cache_read_tokens=9, input_total=20)
+        for bad in (None, {}, dict(base, events=True), dict(base, missing=-1),
+                    dict(base, cache_read_tokens=21), dict(base, cache_reported=2)):
+            record.update(training.turn_usage(record, dict(reply, usage_summary=bad)))
+        self.assertEqual(record, dict(turns=6, input_tokens=66, output_tokens=18))
+        record.update(training.turn_usage(record, dict(reply, usage_summary=dict(base, unknown="private"))))
+        record.update(training.turn_usage(record, reply))
+        self.assertEqual(record["usage_summary"], base)
+        self.assertEqual(record["usage_summary_turns"], 1)
+        self.assertEqual((record["turns"], record["input_tokens"], record["output_tokens"]), (8, 88, 24))
+
+    def test_retry_accumulates_only_reported_summaries_after_restoring_old_record(self):
+        req = dict(id=str(uuid4()), actor=str(uuid4()), position=str(uuid4()), leader=True,
+                   title="负责人", department="部门", skills="协调", ordinal=1)
+        previous = dict(turns=4, input_tokens=40, output_tokens=8, state="paused")
+        first = dict(events=2, missing=0, cache_reported=1, cache_read_tokens=60, input_total=70)
+        second = dict(events=0, missing=1, cache_reported=0, cache_read_tokens=0, input_total=0)
+        with tempfile.TemporaryDirectory() as root, patch.object(training.threading, "Thread"):
+            lab = Mock(company_dir=Path(root), bindings={}, harness="dsh")
+            for n, usage in enumerate((first, second), 1):
+                board = training.Onboarding(lab, threading.RLock(), "stub", {})
+                lab.query.return_value = [dict(id=req["id"], progress=previous, state="pending", handbook=None)]
+                board.restore()
+                lab.query.return_value = False
+                board.enroll(req)
+                current = board.records[req["id"]]
+                reply = dict(answer=dict(action="pause", reason="暂停"), input_tokens=10 if n == 1 else 0,
+                             output_tokens=3 if n == 1 else 0, usage_summary=usage)
+                with patch.object(training, "model_turn", return_value=reply):
+                    board._run(req, req["position"], current, False, False)
+                self.assertEqual(current["state"], "paused")
+                self.assertEqual(current["turns"], 4+n)
+                self.assertEqual((current["input_tokens"], current["output_tokens"]), (50, 11))
+                self.assertEqual(current["usage_summary_turns"], n)
+                self.assertEqual(current["usage_summary"], dict(first, missing=n-1))
+                previous = json.loads(json.dumps(current))
 
 
 class TrainingTest(unittest.TestCase):

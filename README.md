@@ -357,11 +357,13 @@ Windows 双击 [启动测试台.cmd](启动测试台.cmd)，或在仓库根目�
 
 1. 新建公司时，在右侧「新公司默认运行环境」选择 DSH 或 Codex。打开已有公司时，在公司卡片上确认默认值。旧存档沿用原设置，仍可选内置 Rust 模式。
 2. 同一家公司可以混用 DSH 和 Codex。在招聘前给岗位选择运行环境，培训和入职后的工作沿用该选择。暂停培训后可以调整，继续培训时生效。
-3. 在「在职员工」中选择 DSH、Codex 或「跟随公司」。修改从下一轮调度生效，本轮交付和自评使用同一运行环境。跨环境恢复保留已保存的工作文件、制品和 Git 引用，重新建立模型会话。任职变更后需要为新任职重新选择。环境不可用时会报错，平台不会自动改派给另一个模型。
+3. 在「在职员工」中选择 DSH、Codex 或「跟随公司」。修改从下一轮调度生效，本轮交付和自评使用同一运行环境。跨环境恢复保留已保存的工作文件和制品，重新建立模型会话。普通模式还可保留 Git 引用。任职变更后需要为新任职重新选择。环境不可用时会报错，平台不会自动改派给另一个模型。
 
-**DSH** 使用原有 Desktop 和网关配置，按现有部署使用本机登录或 `HHH_API_KEY`。**Codex** 使用本机 [Codex CLI](https://learn.chatgpt.com/docs/app-server) 的登录，单独运行时无需 DSH 和内网网关。先用运行测试台的账号执行 `codex login`。测试台会查找 PATH 和 Windows 桌面安装，也可以在本机配置文件中指定 `RUNTIME_CODEX_EXE`。需要独立的登录和历史记录时，将 `RUNTIME_CODEX_HOME` 指向已单独登录的 Codex 目录。凭据由 CLI 管理。
+**DSH** 使用原有 Desktop 和网关配置，按现有部署使用本机登录或 `HHH_API_KEY`。**Codex** 通过本机 [Codex CLI](https://learn.chatgpt.com/docs/app-server) 连接模型。测试台会查找 PATH 和 Windows 桌面安装，也可以指定 `RUNTIME_CODEX_EXE`。在测试台本机配置里将 `RUNTIME_CODEX_HOME` 指向公司专用目录，在该目录的 `config.toml` 中配置模型、供应商和鉴权方式。可选的 `RUNTIME_CODEX_MODEL` 只覆盖模型名。自定义网关需兼容流式 Responses 和函数调用。
 
-Codex 会议、规划、培训和自评在独立的无工具会话中运行。培训实践和资料检索仍由平台执行。验收仅增加读取交付快照的工具。执行和工程整合使用任务工作区及获准的团队目录。命令默认断网，Windows 使用 MXC。DSH 的完全访问设置不授予 Codex。当前适配器依赖 [隔离工具会话](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#isolated-dynamic-tools-experimental) 和命名权限配置，CLI 版本不支持时会停止对应工作。
+**开启[容器隔离](docs/execution-isolation.md)的公司**可以按员工混用两个后端。Codex 必须使用公司独立目录并支持[隔离工具会话](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#isolated-dynamic-tools-experimental)。会议、规划、培训问答和自评没有工具。验收只读交付快照。执行和工程整合通过平台提供的工具操作独立断网容器。启动时和首次切换前会核验所选后端，失败时不放开宿主权限。
+
+普通模式下，Codex 的执行和工程整合使用任务工作区及获准的团队目录，Windows 使用 MXC。DSH 的完全访问设置不授予 Codex。培训实践和资料检索仍由平台执行。
 
 ### 先成立公司，再承接项目
 
@@ -893,6 +895,8 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 手动模式下，结构化 `Work::Execute` 使用简短系统提示和纯文本工作要求，只恢复同一运行的进度。首次不附加会议发言、收件箱、历史记忆、人员名单或管理协议。模型返回非空纯文本且正常停止时，框架保存为运行结果。业务提交和验收仍由外部调用方分别触发。此模式不会把模型返回的 JSON 当作管理命令。
 
 ## Rust 员工 Harness
+
+[读图、上下文恢复和用量统计](docs/context-and-cache.md)说明了隔离执行时如何合批看图、按需回读任务与命令输出，以及测试台如何分别统计作业和培训缓存。
 
 [工具循环](crates/harness/src/lib.rs) 由 Rust 调度器驱动。应用迁移至 `0018_delivery_events.sql` 后，带 `brief` 的叶子任务进入 Execute 时可以在同一工作会话中调用工具、读取工具结果、继续工作。会议、规划、验收、整合、总结和旧任务不加载这一组工具。DSH 与内置模式由 `RUNTIME_MODEL_URL` 启用，未配置时只入队。Codex 直接通过本机 app-server 工作。请使用支持 OpenAI Chat Completions 非流式函数调用的可信网关。
 
