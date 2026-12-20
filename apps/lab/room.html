@@ -97,7 +97,7 @@ dialog{padding:26px;width:min(630px,94%);max-height:89vh;color:inherit}dialog::b
 <span>独立读图 <b id="visionUsage"></b></span>
 </div>
 <div><small id="cacheCoverage"></small></div>
-<small>命中率按作业输入量加权。DSH 输入与缓存分列，Codex 输入已含缓存。部分上报时用 * 标记，并保留已知输入估算命中率下限。未报用量、来源不明和仅有汇总的培训记录不参与计算。上下文占用不计入用量。</small>
+<small>命中率按作业输入量加权。DSH 输入与缓存分列，Codex 输入已含缓存。Codex CLI 在上游未提供缓存数时也可能报 0。部分上报时用 * 标记，并保留已知输入估算命中率下限。未报用量、来源不明和仅有汇总的培训记录不参与计算。上下文占用不计入用量。</small>
 <div><small id="trainingCache"></small></div>
 <div class="between"><h3>逐次请求明细</h3><small id="coverage"></small></div>
 <div id="calls" class="scroll"></div><button class="link moreRows" id="moreCalls" hidden>加载更多请求</button>
@@ -393,7 +393,8 @@ function drawUsage(jobs,records){
 }
 function drawCalls(){
  const rows=(state.jobs||[]).flatMap(j=>(j.calls||[]).map(c=>({j,c,time:Date.parse(c.time)}))).sort((a,b)=>b.time-a.time);
- const labels=new Map([['assistant','DSH'],['codex','Codex'],['summary','压缩摘要'],['vision','独立读图']]);
+ const labels=new Map([['assistant','DSH'],['codex','Codex'],['summary','压缩摘要'],['vision','独立读图'],['codex_vision','Codex 独立读图']]);
+ const includesCache=c=>c.usage_kind==='codex'||c.usage_kind==='codex_vision';
  const valid=n=>Number.isSafeInteger(n)&&n>=0;
  const total=(calls,key)=>{
   const values=calls.map(c=>c[key]).filter(valid);
@@ -403,11 +404,11 @@ function drawCalls(){
  const eligible=calls.filter(c=>{
   if(!labels.has(c.usage_kind)||!valid(c.input_tokens))return false;
   if(c.cache_read_tokens==null)return true;
-  return valid(c.cache_read_tokens)&&(c.usage_kind!=='codex'||c.cache_read_tokens<=c.input_tokens);
+  return valid(c.cache_read_tokens)&&(!includesCache(c)||c.cache_read_tokens<=c.input_tokens);
  });
  const reported=eligible.filter(c=>valid(c.cache_read_tokens));
  const hit=reported.reduce((n,c)=>n+c.cache_read_tokens,0);
- const base=eligible.reduce((n,c)=>n+c.input_tokens+(c.usage_kind==='codex'?0:c.cache_read_tokens||0),0);
+ const base=eligible.reduce((n,c)=>n+c.input_tokens+(includesCache(c)?0:c.cache_read_tokens||0),0);
  const partial=reported.length<eligible.length;
  let rate='—';
  if(base&&reported.length){
@@ -419,7 +420,7 @@ function drawCalls(){
  txt('reason',total(calls,'reasoning_tokens'));
  txt('other',total(calls,'non_reasoning_tokens'));
  for(const kind of ['summary','vision']){
-  const group=calls.filter(c=>c.usage_kind===kind);
+  const group=calls.filter(c=>c.usage_kind===kind||(kind==='vision'&&c.usage_kind==='codex_vision'));
   txt(kind+'Usage',!group.length?'—':countTokens(group.length)+' 次 · 输入 '+total(group,'input_tokens')+
    ' · 缓存 '+total(group,'cache_read_tokens')+' · 输出 '+total(group,'output_tokens'));
  }

@@ -3,6 +3,7 @@ mod config;
 mod console;
 mod demo;
 mod runtime;
+mod study;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -49,6 +50,10 @@ async fn main() -> Result<()> {
         println!("{response}");
         return Ok(());
     }
+    if args == ["training-window"] {
+        let model = runtime::Settings::load()?.context("training model unavailable")?;
+        return model.study_window().await;
+    }
     if args == ["training-turn"] {
         let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
         let model = runtime::Settings::load()?.context("training model unavailable")?;
@@ -67,7 +72,7 @@ async fn main() -> Result<()> {
                 input["instruction"]
                     .as_str()
                     .context("missing instruction")?,
-                &input["material"].to_string(),
+                &runtime::prompt_json(&input["material"]),
                 &images,
             )
             .await?;

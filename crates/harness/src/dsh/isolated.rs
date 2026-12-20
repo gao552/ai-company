@@ -9,6 +9,8 @@ use serde_json::json;
 
 mod context;
 mod images;
+pub(crate) use context::Outputs;
+pub(crate) use images::{Observation, Viewer};
 
 impl DshHarness {
     pub(super) async fn isolated_preflight(&self) -> Result<Value> {

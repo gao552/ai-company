@@ -8,8 +8,10 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
@@ -48,6 +50,7 @@ class LocalResponses(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append(request)
+        tokens = getattr(self.server, "input_tokens", 12)
         answer = json.dumps({"action": "done", "progress": self.server.reply})
         events = [
             dict(type="response.created", response={"id": "resp_local"}),
@@ -56,7 +59,7 @@ class LocalResponses(BaseHTTPRequestHandler):
                 content=[dict(type="output_text", text=answer)])),
             dict(type="response.completed", response=dict(
                 id="resp_local", status="completed",
-                usage=dict(input_tokens=12, output_tokens=3, total_tokens=15))),
+                usage=dict(input_tokens=tokens, output_tokens=3, total_tokens=tokens+3))),
         ]
         data = "".join("event: " + e["type"] + "\ndata: " + json.dumps(e) + "\n\n" for e in events).encode()
         self.send_response(200)
@@ -67,6 +70,30 @@ class LocalResponses(BaseHTTPRequestHandler):
 
 
 class CodexLabTest(unittest.TestCase):
+    def test_reuse_is_optional_bounded_and_stops_on_cold_followups(self):
+        with closing(training.StudyWindow(str(uuid4()))) as window:
+            empty = dict(remaining=6, last=None)
+            self.assertTrue(window.eligible(empty))
+            for field in ("text", "links", "result", "results", "matches"):
+                self.assertFalse(window.eligible(dict(remaining=6, last={field: "body"})))
+            self.assertFalse(window.eligible(dict(empty, _jpeg="image")))
+            self.assertFalse(window.eligible(dict(empty, _fresh=True)))
+            self.assertFalse(window.eligible({"readings": []}))
+            metered = dict(input_tokens=1100, output_tokens=20,
+                           usage_summary=dict(cache_reported=1, cache_read_tokens=0))
+            for reply in (dict(metered, input_tokens=981), dict(metered, output_tokens=513),
+                          dict(metered, usage_summary={})):
+                with patch.object(window, "close") as close:
+                    window.observe(reply, False)
+                    close.assert_called_once()
+            window.observe(metered, True)
+            self.assertTrue(window.eligible(empty))
+            window.observe(dict(metered, usage_summary={"cache_read_tokens": 990}), True)
+            self.assertEqual(window.misses, 0)
+            window.observe(metered, True)
+            window.observe(metered, True)
+            self.assertFalse(window.eligible(empty))
+
     def test_codex_does_not_require_gateway(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(room, "load_hhh_key", side_effect=AssertionError):
             lab = room.Lab()
@@ -120,7 +147,7 @@ stream_max_retries = 0
                 lab = room.Lab()
                 modes = set()
 
-                def train(exe, env, stop, instruction, material):
+                def train(exe, env, stop, instruction, material, **options):
                     modes.add(env["RUNTIME_HARNESS"])
                     return lesson(exe, env, stop, instruction, material)
 
@@ -154,6 +181,7 @@ stream_max_retries = 0
                                                  threading.Event(), "测试培训", {"sample": "local"})
                     self.assertEqual(answer["answer"]["progress"], "Codex fixture")
                     self.assertEqual((answer["input_tokens"], answer["output_tokens"]), (12, 3))
+                    self._check_study_windows(lab, server)
                     lab.command("/employee-harness", dict(candidate=lab.staffing[1]["id"], harness="dsh"))
                     with patch.object(training, "model_turn", train):
                         with room.LOCK:
@@ -186,3 +214,31 @@ stream_max_retries = 0
                         lab.command("/employee-harness", dict(employee=lead, harness="fake"))
                 finally:
                     lab.close()
+
+    def _check_study_windows(self, lab, server):
+        start = len(server.calls)
+        server.input_tokens = 1280
+        env = dict(lab.onboarding.env, RUNTIME_HARNESS="codex", RUNTIME_MODEL_URL="")
+        with closing(training.StudyWindow(str(uuid4()))) as window:
+            for i in range(4):
+                material = dict(role={"title":"role_marker"}, tools={}, remaining=5-i,
+                                last={"value":f"state_marker_{i}"}, _fresh=i == 3)
+                reply = training.model_turn(lab.server_exe, env, threading.Event(), "学习",
+                                            material, window=window)
+                self.assertEqual((reply["input_tokens"], reply["output_tokens"]), (1280, 3))
+                self.assertEqual(reply["usage_summary"]["events"], 1)
+        calls = server.calls[start:]
+        server.input_tokens = 12
+        self.assertEqual(len(calls), 4)
+        keys = [r["prompt_cache_key"] for r in calls]
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(set(keys)), 3)
+        self.assertTrue(all(not c.get("tools") for c in calls))
+        second = json.dumps(calls[1]["input"])
+        self.assertEqual(second.count("role_marker"), 1)
+        self.assertIn("state_marker_1", second)
+        for i in (2, 3):
+            new = json.dumps(calls[i]["input"])
+            self.assertNotIn(f"state_marker_{i-1}", new)
+            self.assertNotIn("_fresh", new)
+            self.assertIn(f"state_marker_{i}", new)

@@ -41,7 +41,7 @@ pub(super) fn prompts(job: &Job) -> (String, String) {
     let data = job.coordination.as_ref().unwrap_or(&Value::Null);
     let input = serde_json::json!({"employee":job.name,"position":job.position,"purpose":"agenda","assignment":job.prompt,
         "my_profile":data["my_profile"],"library":data["project"]["library"]});
-    (instructions, input.to_string())
+    (instructions, super::prompt_json(&input))
 }
 
 pub(super) fn parse(job: &Job, content: &str, input_tokens: i64, output_tokens: i64) -> Step {

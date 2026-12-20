@@ -3,7 +3,7 @@ use super::*;
 
 /// Retain only counters before the ephemeral training session is destroyed.
 #[derive(Default)]
-struct Usage {
+pub(crate) struct Usage {
     events: u64,
     missing: u64,
     input_total: u64,
@@ -12,14 +12,14 @@ struct Usage {
 }
 
 impl Usage {
-    fn observe(&mut self, u: &RuntimeStepUsage) {
+    pub(crate) fn observe(&mut self, u: &RuntimeStepUsage) {
         if u.usage_kind == Some("unreported") {
             self.missing += 1;
             return;
         }
         self.events += 1;
         self.input_total += u.input_tokens;
-        let inclusive = matches!(u.usage_kind, Some("codex" | "direct"));
+        let inclusive = matches!(u.usage_kind, Some("codex" | "codex_vision" | "direct"));
         if let Some(hit) = u
             .cache_read_tokens
             .filter(|n| !inclusive || *n <= u.input_tokens)
@@ -32,7 +32,7 @@ impl Usage {
         }
     }
 
-    fn summary(&self) -> Value {
+    pub(crate) fn summary(&self) -> Value {
         json!({"events":self.events, "missing":self.missing + u64::from(self.events==0 && self.missing==0),
                "input_total":self.input_total,"cache_reported":self.cache_reported,
                "cache_read_tokens":self.cache_read_tokens})
@@ -40,7 +40,7 @@ impl Usage {
 }
 
 impl Settings {
-    /// A fresh, tool-free session for each learning or assessment turn.
+    /// Single-turn learning, handbook writing and self-checks always start fresh.
     pub(crate) async fn assess(
         &self,
         job: Option<&Job>,
@@ -236,6 +236,7 @@ mod tests {
         for (kind, input, hit) in [
             ("assistant", 20, Some(80)),
             ("codex", 100, Some(30)),
+            ("codex_vision", 50, Some(40)),
             ("summary", 55, None),
             ("unreported", 0, None),
             ("direct", 10, Some(0)),
@@ -250,8 +251,8 @@ mod tests {
         }
         assert_eq!(
             usage.summary(),
-            json!({"events":4,"missing":1,"input_total":265,
-                                          "cache_reported":3,"cache_read_tokens":110})
+            json!({"events":5,"missing":1,"input_total":315,
+                                          "cache_reported":4,"cache_read_tokens":150})
         );
     }
 

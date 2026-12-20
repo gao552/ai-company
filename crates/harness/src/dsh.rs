@@ -11,7 +11,7 @@
 //! - [`CapabilityTier::WorkspaceExec`] (`execute`): isolated `dsh --profile headless
 //!   --json` execution with strictly disjoint `TEMP`/`TMP` redirection, Windows ACL
 //!   directory preparation, Job Object process-tree cleanup, and workspace collection.
-mod isolated;
+pub(crate) mod isolated;
 mod usage_reader;
 
 use crate::{

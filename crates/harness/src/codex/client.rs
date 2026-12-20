@@ -1,8 +1,8 @@
-//! A single child owns exactly one turn. Dropping a scheduled turn closes its
-//! Job Object, including command processes, without touching other employees.
+//! A child owns a single turn or one employee's two-turn study window. Dropping
+//! the client closes its Job Object without touching other employees.
 use super::*;
 use crate::process_guard::ProcessTreeGuard;
-use std::process::Stdio;
+use std::{collections::HashSet, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -12,8 +12,168 @@ pub(super) struct Client {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next_id: u64,
+    pub(super) study: bool,
+    previous_usage: Option<Value>,
     _tree: ProcessTreeGuard,
     _child: Child,
+}
+
+/// An optional observation can recover from an unsuccessful model response.
+/// Never apply this marker to a protocol, permission or isolation failure.
+#[derive(Debug)]
+pub(super) struct TurnFailed(&'static str);
+
+impl std::fmt::Display for TurnFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TurnFailed {}
+
+fn recoverable_service_error(error: &Value) -> bool {
+    let info = &error["codexErrorInfo"];
+    if error.is_null()
+        || matches!(
+            info.as_str(),
+            Some(
+                "contextWindowExceeded"
+                    | "rateLimitExceeded"
+                    | "flexUnavailable"
+                    | "serverOverloaded"
+                    | "internalServerError"
+            )
+        )
+    {
+        return true;
+    }
+    // Unknown errors, authorization failures and sandbox denials must stop
+    // the turn even when the model was only asked for an optional observation.
+    [
+        "httpConnectionFailed",
+        "responseStreamConnectionFailed",
+        "responseStreamDisconnected",
+        "responseTooManyFailedAttempts",
+    ]
+    .iter()
+    .any(|&key| {
+        info[key].is_object() && {
+            let code = &info[key]["httpStatusCode"];
+            code.is_null() || matches!(code.as_u64(), Some(408 | 429 | 500..=599))
+        }
+    })
+}
+
+struct TurnUsage {
+    since: Instant,
+    seen_totals: HashSet<u64>,
+    reported: bool,
+    input: u64,
+    output: u64,
+}
+
+fn counts(usage: &Value) -> Option<(u64, u64)> {
+    Some((
+        usage["inputTokens"].as_u64()?,
+        usage["outputTokens"].as_u64()?,
+    ))
+}
+
+// On a continued thread the CLI may replay the prior counters under the
+// new turn ID when no fresh usage was received. Compare only native resumes
+// and consecutive calls within a private study window.
+fn resumed_replay(
+    access: &Access<'_>,
+    study: bool,
+    previous: Option<&Value>,
+    current: &Value,
+) -> bool {
+    (matches!(access, Access::Native) || (study && matches!(access, Access::None)))
+        && previous.is_some_and(|old| {
+            old["threadId"] == current["threadId"]
+                && old["turnId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && id != current["turnId"])
+                && counts(&old["tokenUsage"]["total"]).is_some()
+                && old["tokenUsage"]["total"] == current["tokenUsage"]["total"]
+                && old["tokenUsage"]["last"] == current["tokenUsage"]["last"]
+        })
+}
+
+impl TurnUsage {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            seen_totals: HashSet::new(),
+            reported: false,
+            input: 0,
+            output: 0,
+        }
+    }
+
+    fn observe(&mut self, usage: &Value, emit: EventCallback<'_>) {
+        // A resumed thread's cumulative total includes previous turns. Use it
+        // only to identify replays. Two real calls can have identical "last".
+        let total = &usage["total"];
+        let marker = counts(total)
+            .and_then(|(input, output)| input.checked_add(output))
+            .or_else(|| total["totalTokens"].as_u64());
+        if marker.is_some_and(|n| n > 0 && !self.seen_totals.insert(n)) {
+            return;
+        }
+        self.reported = true;
+        let mut event = RuntimeStepUsage {
+            step: 1,
+            elapsed_ms: self.since.elapsed().as_millis(),
+            usage_kind: Some("unreported"),
+            ..Default::default()
+        };
+        self.since = Instant::now();
+        let last = &usage["last"];
+        if let Some((input, output)) = counts(last) {
+            self.input = self.input.saturating_add(input);
+            self.output = self.output.saturating_add(output);
+            event.usage_kind = Some("codex");
+            event.input_tokens = input;
+            event.output_tokens = output;
+            event.reasoning_tokens = last["reasoningOutputTokens"]
+                .as_u64()
+                .filter(|&n| n <= output);
+            event.cache_read_tokens = last["cachedInputTokens"].as_u64().filter(|&n| n <= input);
+        }
+        // Keep reporting coverage per call, including missing vs explicit zero.
+        emit(RuntimeEvent::StepUsage(event));
+    }
+
+    fn finish(
+        mut self,
+        turn: &Value,
+        answer: String,
+        emit: EventCallback<'_>,
+    ) -> Result<RuntimeOutcome> {
+        if !self.reported {
+            self.observe(&Value::Null, emit);
+        }
+        match turn["status"].as_str() {
+            Some("completed") if turn["error"].is_null() => {}
+            Some("failed" | "interrupted") if recoverable_service_error(&turn["error"]) => {
+                return Err(
+                    TurnFailed("Codex 未完成本轮工作，请检查登录、模型可用性和沙箱设置").into(),
+                )
+            }
+            _ => anyhow::bail!("Codex 未正常完成本轮，请检查协议、账号和隔离环境"),
+        }
+        ensure!(
+            !answer.trim().is_empty(),
+            TurnFailed("Codex 未返回最终答复")
+        );
+        Ok(RuntimeOutcome {
+            text: answer,
+            completed: true,
+            input_tokens: self.input.try_into()?,
+            output_tokens: self.output.try_into()?,
+        })
+    }
 }
 
 fn company_home(home: &Path, workspace: &Path) -> Result<PathBuf> {
@@ -44,6 +204,20 @@ impl Client {
         cwd: &Path,
         team: Option<&Path>,
         exec: bool,
+    ) -> Result<Self> {
+        Self::launch(runtime, cwd, team, exec, false).await
+    }
+
+    pub(super) async fn start_study(runtime: &CodexRuntime, cwd: &Path) -> Result<Self> {
+        Self::launch(runtime, cwd, None, false, true).await
+    }
+
+    async fn launch(
+        runtime: &CodexRuntime,
+        cwd: &Path,
+        team: Option<&Path>,
+        exec: bool,
+        study: bool,
     ) -> Result<Self> {
         let mut cmd = Command::new(&runtime.exe);
         cmd.args(["app-server", "--stdio"])
@@ -88,7 +262,7 @@ impl Client {
             }
         }
         let home = env::var_os("RUNTIME_CODEX_HOME").filter(|v| !v.is_empty());
-        if isolated::enabled() {
+        if study || isolated::enabled() {
             ensure!(!exec && team.is_none(), "隔离公司不允许 Codex 启用宿主工具");
             let home = home.context("隔离公司需要独立 RUNTIME_CODEX_HOME")?;
             cmd.env(
@@ -137,6 +311,8 @@ impl Client {
             input: child.stdin.take().context("missing Codex stdin")?,
             output: BufReader::new(child.stdout.take().context("missing Codex stdout")?),
             next_id: 0,
+            study,
+            previous_usage: None,
             _child: child,
             _tree: tree,
         };
@@ -183,6 +359,13 @@ impl Client {
         loop {
             let mut msg = self.read().await?;
             if msg.get("id").is_none() {
+                if !self.study
+                    && matches!(method, "thread/resume" | "turn/start")
+                    && msg["method"] == "thread/tokenUsage/updated"
+                    && msg["params"]["threadId"] == params["threadId"]
+                {
+                    self.previous_usage = Some(msg["params"].take());
+                }
                 continue;
             }
             ensure!(
@@ -203,20 +386,16 @@ impl Client {
         &mut self,
         thread: &str,
         params: Value,
-        access: Access<'_>,
+        mut access: Access<'_>,
         emit: EventCallback<'_>,
     ) -> Result<RuntimeOutcome> {
-        let started = Instant::now();
+        let mut usage = TurnUsage::new();
         let started_turn = self.request("turn/start", params).await?;
+        let previous = self.previous_usage.take();
         let turn = started_turn["turn"]["id"]
             .as_str()
             .context("missing Codex turn id")?;
         let mut answer = String::new();
-        let mut usage = RuntimeStepUsage {
-            usage_kind: Some("codex"),
-            step: 1,
-            ..Default::default()
-        };
         loop {
             let msg = self.read().await?;
             let p = &msg["params"];
@@ -226,7 +405,10 @@ impl Client {
                     method == "item/tool/call" && p["threadId"] == thread && p["turnId"] == turn,
                     "Codex 请求了未经授权的操作，已终止本轮"
                 );
+                let started = Instant::now();
                 let result = access.call(p, emit).await?;
+                // Exclude time in brokered tools, including independent vision.
+                usage.since += started.elapsed();
                 self.send(json!({"id":id,"result":result})).await?;
                 continue;
             }
@@ -234,11 +416,7 @@ impl Client {
                 continue;
             }
             if method == "turn/completed" && p["turn"]["id"] == turn {
-                ensure!(
-                    p["turn"]["status"] == "completed",
-                    "Codex 未完成本轮工作，请检查登录、模型可用性和沙箱设置"
-                );
-                break;
+                return usage.finish(&p["turn"], answer, emit);
             }
             if p["turnId"] != turn {
                 continue;
@@ -271,31 +449,163 @@ impl Client {
                 {
                     answer = item["text"].as_str().unwrap_or_default().to_owned();
                 }
-                "thread/tokenUsage/updated" => {
-                    let last = &p["tokenUsage"]["last"];
-                    usage.input_tokens += last["inputTokens"].as_u64().unwrap_or_default();
-                    usage.output_tokens += last["outputTokens"].as_u64().unwrap_or_default();
-                    for (field, key) in [
-                        (&mut usage.reasoning_tokens, "reasoningOutputTokens"),
-                        (&mut usage.cache_read_tokens, "cachedInputTokens"),
-                    ] {
-                        if let Some(n) = last[key].as_u64() {
-                            *field.get_or_insert(0) += n;
-                        }
+                "thread/tokenUsage/updated"
+                    if !resumed_replay(&access, self.study, previous.as_ref(), p) =>
+                {
+                    usage.observe(&p["tokenUsage"], emit);
+                    if self.study {
+                        self.previous_usage = Some(p.clone());
                     }
                 }
                 _ => {}
             }
         }
-        ensure!(!answer.trim().is_empty(), "Codex 未返回最终答复");
-        usage.elapsed_ms = started.elapsed().as_millis();
-        let outcome = RuntimeOutcome {
-            text: answer,
-            completed: true,
-            input_tokens: usage.input_tokens.try_into()?,
-            output_tokens: usage.output_tokens.try_into()?,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn replay(
+        updates: &[Value],
+        status: &str,
+        answer: &str,
+    ) -> (Result<RuntimeOutcome>, Vec<RuntimeStepUsage>) {
+        let records = Mutex::new(Vec::new());
+        let emit = |e| {
+            if let RuntimeEvent::StepUsage(u) = e {
+                records.lock().unwrap().push(u);
+            }
         };
-        emit(RuntimeEvent::StepUsage(usage));
-        Ok(outcome)
+        let mut usage = TurnUsage::new();
+        for u in updates {
+            usage.observe(u, &emit);
+        }
+        let result = usage.finish(&json!({"status":status}), answer.into(), &emit);
+        (result, records.into_inner().unwrap())
+    }
+
+    #[test]
+    fn cumulative_counters_identify_replays_but_never_enter_this_turns_cost() {
+        let update = |total| {
+            json!({
+                "total":{"inputTokens":total,"outputTokens":540},
+                "last":{"inputTokens":100,"cachedInputTokens":80,"outputTokens":9,"reasoningOutputTokens":4}
+            })
+        };
+        let (result, events) = replay(
+            &[update(9100), update(9100), update(9200), update(9100)],
+            "completed",
+            "ok",
+        );
+        let outcome = result.unwrap();
+        assert_eq!((outcome.input_tokens, outcome.output_tokens), (200, 18));
+        assert_eq!(events.len(), 2);
+        for e in events {
+            assert_eq!(e.usage_kind, Some("codex"));
+            assert_eq!((e.input_tokens, e.cache_read_tokens), (100, Some(80)));
+            assert_eq!((e.output_tokens, e.reasoning_tokens), (9, Some(4)));
+        }
+    }
+
+    #[test]
+    fn resume_and_study_filter_only_an_exact_replay_from_the_previous_turn() {
+        let record = |thread, turn, total| {
+            json!({
+                "threadId":thread, "turnId":turn,
+                "tokenUsage":{"last":{"inputTokens":1000,"outputTokens":3,"cachedInputTokens":256},
+                              "total":{"inputTokens":total,"outputTokens":9}}
+            })
+        };
+        let old = record("a", "one", 3000);
+        let repeated = record("a", "two", 3000);
+        for (access, study) in [(Access::Native, false), (Access::None, true)] {
+            let is_replay = |curr: &Value| resumed_replay(&access, study, Some(&old), curr);
+            assert!(is_replay(&repeated));
+            assert!(!is_replay(&old));
+            assert!(!is_replay(&record("a", "two", 4000)));
+            assert!(!is_replay(&record("b", "two", 3000)));
+            assert!(!resumed_replay(&access, study, None, &repeated));
+        }
+        assert!(!resumed_replay(&Access::None, false, Some(&old), &repeated));
+    }
+
+    #[test]
+    fn missing_invalid_and_zero_cache_remain_distinct_across_equal_size_calls() {
+        let last = json!({"inputTokens":12,"outputTokens":4});
+        let update =
+            |cache| json!({"last":{"inputTokens":12,"outputTokens":4,"cachedInputTokens":cache}});
+        let (outcome, events) = replay(
+            &[
+                json!({"last":last}),
+                update(0),
+                update(0),
+                update(13),
+                update(9),
+            ],
+            "completed",
+            "ok",
+        );
+        assert_eq!(outcome.unwrap().input_tokens, 60);
+        assert_eq!(
+            events
+                .iter()
+                .map(|u| u.cache_read_tokens)
+                .collect::<Vec<_>>(),
+            [None, Some(0), Some(0), None, Some(9)]
+        );
+        assert!(events.iter().all(|u| u.reasoning_tokens.is_none()));
+    }
+
+    #[test]
+    fn no_receipt_or_only_thread_total_is_unreported() {
+        for updates in [
+            vec![],
+            vec![json!({"total":{"inputTokens":123,"outputTokens":45}})],
+        ] {
+            let (outcome, events) = replay(&updates, "completed", "ok");
+            assert_eq!(outcome.unwrap().input_tokens, 0);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].usage_kind, Some("unreported"));
+            assert_eq!(events[0].cache_read_tokens, None);
+        }
+    }
+
+    #[test]
+    fn failed_observation_keeps_reported_usage_and_protocol_errors_propagate() {
+        let updates = [json!({"last":{"inputTokens":40,"outputTokens":3}})];
+        for status in ["failed", "interrupted", "completed"] {
+            let (result, events) = replay(&updates, status, "");
+            assert!(result.unwrap_err().is::<TurnFailed>());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].input_tokens, 40);
+        }
+        assert!(!replay(&updates, "unknown", "")
+            .0
+            .unwrap_err()
+            .is::<TurnFailed>());
+    }
+
+    #[test]
+    fn only_known_service_errors_can_fall_back_from_an_observation() {
+        let recoverable = |info: Value| {
+            let turn = json!({"status":"failed","error":{"codexErrorInfo":info}});
+            TurnUsage::new()
+                .finish(&turn, String::new(), &|_| {})
+                .unwrap_err()
+                .is::<TurnFailed>()
+        };
+        assert!(recoverable(json!("serverOverloaded")));
+        assert!(recoverable(
+            json!({"httpConnectionFailed":{"httpStatusCode":503}})
+        ));
+        assert!(!recoverable(
+            json!({"httpConnectionFailed":{"httpStatusCode":403}})
+        ));
+        for info in ["sandboxError", "unauthorized", "badRequest", "other"] {
+            assert!(!recoverable(json!(info)));
+        }
     }
 }

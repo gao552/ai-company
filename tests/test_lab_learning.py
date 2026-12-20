@@ -268,6 +268,74 @@ class GraphTests(unittest.TestCase):
             resumed.apply(dict(action="fetch", search=1, rank=1))
         download.assert_not_called()
 
+    def test_reading_progress_survives_resume_without_hiding_gaps_or_explicit_rereads(self):
+        study = self.open()
+        url = "https://ref.test/long"
+        doc = research.Download(url, "text/plain", ("甲"*5000+"乙"*5000+"丙"*20).encode())
+        with patch.object(research, "download", return_value=doc) as download:
+            first = study.apply(dict(action="fetch", url=url))
+            self.assertEqual(first["next_offset"], 5000)
+            self.assertEqual(first["text"], "甲"*5000)
+            tail = study.apply(dict(action="read", source=1, offset=10000))
+            self.assertEqual(tail["text"], "丙"*20)
+            self.assertEqual(tail["next_offset"], 5000)
+            study.checkpoint("续读")
+            study = self.open()
+            cursor = study.context()["sources"][0]["next_offset"]
+            self.assertEqual(cursor, 5000)
+            repeated = study.apply(dict(action="fetch", url=url))
+            self.assertNotIn("text", repeated)
+            self.assertEqual(study.apply(repeated["read"])["text"], first["text"])
+            self.assertEqual(study.apply(dict(action="fetch", url=url, offset=0))["text"], first["text"])
+            middle = study.apply(dict(action="read", source=1, offset=cursor))
+            self.assertEqual(middle["text"], "乙"*5000)
+            self.assertIsNone(middle["next_offset"])
+            self.assertEqual(study.sources[0]["shown"], [[0, 10020]])
+            self.assertEqual(download.call_count, 1)
+            for offset in (None, -1, False, "0"):
+                with self.assertRaises(learning.InvalidAction):
+                    study.apply(dict(action="read", source=1, offset=offset))
+
+    def test_optional_notes_and_separate_link_pages_do_not_replace_evidence(self):
+        study = self.open(3)
+        url = "https://ref.test/links"
+        html = "内容" + "".join(f'<a href="/{i}">参考{i}</a>' for i in range(12))
+        doc = research.Download(url, "text/html", html.encode())
+        steps = iter([dict(action="fetch", url=url),
+                      dict(action="read", source=1, offset=0, memo="有待核对原文。"),
+                      dict(action="read", source=1, link_offset=10, memo="太长"*100)])
+        with patch.object(research, "download", return_value=doc), self.assertRaises(learning.TurnLimit):
+            study.run(lambda *_: next(steps))
+        study = self.open(6)
+        self.assertEqual(study.context()["sources"][0]["memo"], "有待核对原文。")
+        self.assertNotIn("text", study.state["last"])
+        self.assertEqual(len(study.state["last"]["links"]), 2)
+        text = study.apply(dict(action="read", source=1, offset=0))
+        self.assertNotIn("links", text)
+        both = study.apply(dict(action="read", source=1, offset=0, link_offset=0))
+        self.assertEqual(text["text"], both["text"])
+        self.assertEqual(len(both["links"]), 10)
+        self.assertEqual(study.readings(), [])
+        self.assertEqual(self.open(key=str(uuid4())).context()["sources"], [])
+        # Old archives contain no page ranges. Do not invent one on resume.
+        del study.sources[0]["shown"]
+        self.assertNotIn("next_offset", study.context()["sources"][0])
+        self.assertEqual(study.apply(dict(action="fetch", url=url))["text"], text["text"])
+
+    def test_learner_can_request_a_fresh_turn_without_bypassing_repetition_checks(self):
+        study = self.open(4)
+        study.env.update(RUNTIME_HARNESS="codex", RUNTIME_CODEX_HOME="company")
+        seen = []
+
+        def ask(instructions, material):
+            self.assertIn("fresh:true", instructions)
+            seen.append(material.get("_fresh"))
+            return dict(action="catalog", fresh=len(seen) == 1, memo=str(len(seen)))
+
+        with self.assertRaisesRegex(learning.Paused, "重复"):
+            study.run(ask)
+        self.assertEqual(seen, [None, True, None])
+
     def test_prompt_history_omits_internal_fields_without_weakening_gates(self):
         session = self.open(2)
         self.assertNotIn("finish_requires", session.context())

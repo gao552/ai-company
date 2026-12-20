@@ -31,6 +31,18 @@ test('DSH input excludes cache reads while Codex input includes them', () => {
   assert.equal(result.cacheCoverage, '缓存已报 2 / 2 次');
 });
 
+test('Codex visual questions include cached input and count as independent observations', () => {
+  const result = draw([
+    {usage_kind: 'codex_vision', input_tokens: 100, cache_read_tokens: 75, output_tokens: 2},
+    {usage_kind: 'vision', input_tokens: 75, cache_read_tokens: 25, output_tokens: 3},
+  ]);
+  assert.equal(result.chit, '50.00%');
+  assert.equal(result.tcache, '100');
+  assert.match(result.visionUsage, /2 次.*缓存 100.*输出 5/);
+  assert.match(result.calls, /Codex 独立读图/);
+  assert.match(draw([{usage_kind:'codex_vision',input_tokens:2,cache_read_tokens:5}]).chit,/—/);
+});
+
 test('missing cache is a lower bound, zero is reported, fallback and legacy are excluded', () => {
   const result = draw([
     {usage_kind: 'assistant', input_tokens: 1, cache_read_tokens: 2},

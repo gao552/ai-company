@@ -71,11 +71,18 @@ fn paths(request: &Value) -> Option<Vec<&str>> {
 }
 
 #[derive(Default)]
-pub(super) struct Viewer {
+pub(crate) struct Observation {
+    pub(crate) answer: Option<String>,
+    pub(crate) input: i64,
+    pub(crate) output: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct Viewer {
     // Local to one isolated_run, never persisted or shared with another employee.
     answers: BTreeMap<[u8; 32], String>,
-    pub(super) input: i64,
-    pub(super) output: i64,
+    pub(crate) input: i64,
+    pub(crate) output: i64,
 }
 
 impl Viewer {
@@ -97,8 +104,28 @@ impl Viewer {
         seq: &mut u64,
         on_event: EventCallback<'_>,
     ) -> Result<(String, Vec<RuntimeImage>)> {
+        let (data, images) = self
+            .read_images(tools, request, |prompt, images| async move {
+                match Self::observe(pool, &prompt, &images, seq, on_event).await {
+                    Err(error) if error.is::<AcpServiceError>() => Ok(Observation::default()),
+                    other => other,
+                }
+            })
+            .await?;
+        Ok((tool_feedback(data).0, images))
+    }
+
+    // Shared by both isolated backends. Only the selected files and the
+    // employee's question cross the boundary to a backend-specific observer.
+    pub(crate) async fn read_images<F: std::future::Future<Output = Result<Observation>>>(
+        &mut self,
+        tools: &Tools,
+        request: &Value,
+        observe: impl FnOnce(String, Vec<RuntimeImage>) -> F,
+    ) -> Result<(Value, Vec<RuntimeImage>)> {
+        let failure = |error| (error, Vec::new());
         let Some(paths) = paths(request) else {
-            return Ok(tool_feedback(
+            return Ok(failure(
                 json!({"error":"请给出 path 或 1 至 6 项的 paths，二者任选其一"}),
             ));
         };
@@ -108,7 +135,7 @@ impl Viewer {
                 Some(q.as_str())
             }
             _ => {
-                return Ok(tool_feedback(
+                return Ok(failure(
                     json!({"error":"视觉问题应为 1 至 4000 字，不带 question 可直接读图"}),
                 ))
             }
@@ -117,20 +144,17 @@ impl Viewer {
         for (i, path) in paths.iter().enumerate() {
             let reply = tools.call("read_image", &json!({"path":path})).await?;
             let Some(image) = extract_image(&reply) else {
-                return Ok(tool_feedback(
-                    json!({"failed_item":i+1,"error":reply.get("error")
-                    .and_then(Value::as_str).unwrap_or("图片不可用，未发送本批图片")}),
-                ));
+                return Ok(failure(json!({"failed_item":i+1,"error":reply.get("error")
+                    .and_then(Value::as_str).unwrap_or("图片不可用，未发送本批图片")})));
             };
             if !batch.add(image) {
-                return Ok(tool_feedback(
+                return Ok(failure(
                     json!({"error":"本批图片合计超过 12 MiB，请分批读取。未缩小或发送本批图片。"}),
                 ));
             }
         }
         let Some(question) = question else {
-            let (text, _) = tool_feedback(json!({"各请求项对应附图编号":batch.indices}));
-            return Ok((text, batch.images));
+            return Ok((json!({"各请求项对应附图编号":batch.indices}), batch.images));
         };
 
         let prompt = batch.prompt(question);
@@ -138,11 +162,11 @@ impl Viewer {
         if let Some(answer) = self.cached(&key, request["refresh"] == true) {
             return Ok(feedback(answer, true, &batch.indices));
         }
-        let result = self
-            .observe(pool, &prompt, &batch.images, seq, on_event)
-            .await;
-        let Some(answer) = observation_text(result)? else {
-            return Ok(tool_feedback(
+        let result = observe(prompt, batch.images).await?;
+        self.input += result.input;
+        self.output += result.output;
+        let Some(answer) = result.answer else {
+            return Ok(failure(
                 json!({"error":"独立看图未完成，可重试或不带 question 直接 read_image 查看原图"}),
             ));
         };
@@ -153,13 +177,12 @@ impl Viewer {
     }
 
     async fn observe(
-        &mut self,
         pool: &AcpTierPool,
         prompt: &str,
         images: &[RuntimeImage],
         seq: &mut u64,
         on_event: EventCallback<'_>,
-    ) -> Result<AcpPromptResult> {
+    ) -> Result<Observation> {
         // Use a separate connection. A failed observation or a close cannot
         // switch or truncate the employee's main thread.
         let mut conn = pool.pool.checkout().await?;
@@ -184,14 +207,17 @@ impl Viewer {
                 on_event(event);
             },
         );
-        self.input += input;
-        self.output += output;
         // Count any recorded usage, then drop a failed connection without
         // returning it to the pool or replaying the images on the main thread.
-        let res = response?;
-        conn.close_session(&sid).await;
-        pool.pool.checkin(conn).await;
-        Ok(res)
+        if response.is_ok() {
+            conn.close_session(&sid).await;
+            pool.pool.checkin(conn).await;
+        }
+        Ok(Observation {
+            answer: observation_text(response)?,
+            input,
+            output,
+        })
     }
 }
 
@@ -212,9 +238,10 @@ pub(super) fn extract_image(reply: &Value) -> Option<RuntimeImage> {
     })
 }
 
-fn feedback(text: &str, reused: bool, indices: &[usize]) -> (String, Vec<RuntimeImage>) {
-    tool_feedback(
+fn feedback(text: &str, reused: bool, indices: &[usize]) -> (Value, Vec<RuntimeImage>) {
+    (
         json!({"视觉观察（仅供参考，可直接读图核实）":text,"reused":reused,"各请求项对应附图编号":indices}),
+        Vec::new(),
     )
 }
 
@@ -260,7 +287,8 @@ mod tests {
         assert_ne!(key, make_key(&["v2", "v1"], "compare"));
         assert_ne!(key, make_key(&["v1", "v2", "v2"], "compare"));
         for reused in [true, false] {
-            let (text, images) = feedback(r#"{"action":"done"}"#, reused, &[1, 1, 2]);
+            let (reply, images) = feedback(r#"{"action":"done"}"#, reused, &[1, 1, 2]);
+            let (text, _) = tool_feedback(reply);
             assert!(images.is_empty());
             assert!(text.starts_with("平台工具结果"));
             let data: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();

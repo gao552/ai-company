@@ -31,14 +31,14 @@ pub(super) fn coordination(
 }
 
 #[derive(Default)]
-pub(super) struct Outputs {
+pub(crate) struct Outputs {
     saved: BTreeMap<String, String>,
     order: Vec<String>,
     bytes: usize,
 }
 
 impl Outputs {
-    pub(super) fn preview(&mut self, mut reply: Value, request: &Value) -> Value {
+    pub(crate) fn preview(&mut self, mut reply: Value, request: &Value) -> Value {
         let Some(output) = reply["output"].as_str() else {
             return reply;
         };
@@ -75,7 +75,7 @@ impl Outputs {
         reply
     }
 
-    pub(super) fn page(&self, request: &Value) -> Value {
+    pub(crate) fn page(&self, request: &Value) -> Value {
         let saved = request["result_id"]
             .as_str()
             .and_then(|id| self.saved.get(id));
@@ -87,7 +87,7 @@ impl Outputs {
 
     // Return exactly the active job's authorized data. Never recover discarded
     // transcripts, a previous job's access grants or hidden server instructions.
-    pub(super) fn recall(&self, request: &Value, task: &str, followup: Option<&str>) -> Value {
+    pub(crate) fn recall(&self, request: &Value, task: &str, followup: Option<&str>) -> Value {
         match request["section"].as_str().unwrap_or("task") {
             "task" => Self::text_page(task, request),
             "progress" => Self::text_page(followup.unwrap_or_default(), request),
