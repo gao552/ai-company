@@ -73,6 +73,7 @@ async fn run(root: &std::path::Path) -> Result<()> {
         system_prompt: "private_marker",
         user_prompt: &format!("任务\n协作信息（仅供参考）：{data}"),
         followup_prompt: None,
+        saved_progress: None,
         coordination: Some(&data),
         workspace_dir: None,
         team_dir: None,
@@ -95,6 +96,7 @@ async fn run(root: &std::path::Path) -> Result<()> {
             &mut session,
             RuntimeRequest {
                 followup_prompt: Some(&follow),
+                saved_progress: Some("resume_marker"),
                 ..req
             },
             &emit,

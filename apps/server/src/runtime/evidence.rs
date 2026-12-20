@@ -8,11 +8,13 @@
 //! - Multi-format visual previews (SVG renders + PNG/JPEG previews & image artifacts)
 use super::*;
 use ai_company_harness::vision;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 const MAX_INLINE_VALUE_CHARS: usize = 1024;
 const MAX_INLINE_TOTAL_CHARS: usize = 6144;
+const PAGE_CHARS: usize = 16_384;
 const MAX_DIFF_PATCH_BYTES: usize = 4096;
 const MAX_LOG_EXCERPT_CHARS: usize = 2048;
 const MAX_EVIDENCE_IMAGES: usize = 4;
@@ -25,9 +27,65 @@ pub(super) struct EvidenceBundle {
     pub written_files: Vec<String>,
     pub preview_files: Vec<String>,
     pub is_engineering_delivery: bool,
+    // Private to a single assessment. Never serialize the underlying texts,
+    // file store, or paths into the assessment or the external review.
+    texts: BTreeMap<String, TextSource>,
+    pub(super) read_rounds: usize,
+}
+
+enum TextSource {
+    Inline(String),
+    Artifact(ArtifactStore, ArtifactRef),
+}
+
+impl TextSource {
+    fn read(&self) -> Result<Cow<'_, str>> {
+        match self {
+            Self::Inline(text) => Ok(Cow::Borrowed(text)),
+            Self::Artifact(store, reference) => {
+                // Only a previously verified output can supply a digest.
+                // Recheck the bytes on every read, never the current workspace.
+                let bytes = store.read_blob_bytes(&reference.sha256)?;
+                ensure!(bytes.len() as u64 == reference.size_bytes);
+                Ok(Cow::Owned(String::from_utf8(bytes)?))
+            }
+        }
+    }
 }
 
 impl EvidenceBundle {
+    /// A request can name only outputs captured for this assessment. A path,
+    /// hash, or arbitrary reference in the answer never grants access.
+    pub(super) fn pages(&self, request: &Value) -> Result<Vec<Value>> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Range {
+            key: String,
+            #[serde(default)]
+            offset: usize,
+            limit: Option<usize>,
+        }
+        let items = request.as_array().context("pages 应为数组")?;
+        ensure!((1..=8).contains(&items.len()), "每次可查看 1 至 8 段正文");
+        let share = PAGE_CHARS / items.len();
+        items
+            .iter()
+            .map(|item| {
+                let Range { key, offset, limit } = serde_json::from_value(item.clone())
+                    .context("请使用交付项名称和非负整数偏移")?;
+                let source = self.texts.get(&key).context("该交付项没有可核验的正文")?;
+                let text = source.read().context("未能核验本次提交的正文")?;
+                let total = text.chars().count();
+                ensure!(offset < total && limit != Some(0), "偏移超出正文或长度为零");
+                let count = limit.unwrap_or(share).min(share).min(total - offset);
+                let end = offset + count;
+                Ok(json!({"key":key, "offset":offset, "total_chars":total,
+                "text":text.chars().skip(offset).take(count).collect::<String>(),
+                "next_offset":(end < total).then_some(end)}))
+            })
+            .collect()
+    }
+
     pub(super) fn summary_json(&self) -> Value {
         json!({
             "is_engineering_delivery": self.is_engineering_delivery,
@@ -89,6 +147,8 @@ async fn build(
     let mut written_files = Vec::new();
     let mut preview_files = Vec::new();
     let mut inline_chars = 0usize;
+    let mut texts = BTreeMap::new();
+    let mut lengths = Vec::new();
     let mut is_engineering_delivery = false;
 
     for (idx, (key, value)) in outputs.iter().enumerate() {
@@ -272,19 +332,23 @@ async fn build(
                 if store.materialize_artifact_to_path(&aref, &dst).is_ok() {
                     written_files
                         .push(format!("submitted/{safe_name} ({} bytes)", aref.size_bytes));
-                    // Count text files against the same budget as inline text. Only
-                    // read the verified snapshot, never the author's working copy.
+                    // A submitted media_type can be missing or inaccurate.
+                    // Use the store's own metadata and the verified snapshot.
                     if self_check
-                        && inline_chars < MAX_INLINE_TOTAL_CHARS
                         && aref.size_bytes <= 8 * 1024 * 1024
-                        && aref
-                            .media_type
-                            .as_deref()
-                            .is_some_and(|m| m.starts_with("text/") || m == "application/json")
+                        && store.load_artifact(&aref.artifact_id).is_ok_and(|a| {
+                            a.is_utf8
+                                && (a.media_type.starts_with("text/")
+                                    || a.media_type == "application/json")
+                        })
                     {
                         if let Ok(text) = std::fs::read_to_string(&dst) {
                             if !text.contains('\0') {
-                                summary["text_excerpt"] = text_excerpt(&text, &mut inline_chars);
+                                lengths.push((text.chars().count(), key));
+                                texts.insert(
+                                    key.clone(),
+                                    TextSource::Artifact(store.clone(), aref.clone()),
+                                );
                             }
                         }
                     }
@@ -339,7 +403,21 @@ async fn build(
             }
         }
 
-        // Compact bounded summary so huge inline files never overflow review/assessment prompts.
+        // Delay allocation until all direct texts and verified attachments are
+        // known. Inline reports already get a tail here, not a second log copy.
+        if self_check && value.is_string() {
+            lengths.push((text.chars().count(), key));
+            outputs_summary.insert(
+                key.clone(),
+                json!({
+                    "ref_type":"inline_summary","size_bytes":text.len(),"is_svg":is_svg
+                }),
+            );
+            texts.insert(key.clone(), TextSource::Inline(text));
+            continue;
+        }
+
+        // External reviewers can open the full file in the review snapshot.
         let compact = if value.is_i64() || value.is_boolean() {
             value.clone()
         } else if let Some(s) = value.as_str() {
@@ -357,13 +435,9 @@ async fn build(
                         "tail": tail_chars(s, MAX_LOG_EXCERPT_CHARS),
                     }));
                 }
-                let mut summary = if self_check {
-                    text_excerpt(s, &mut inline_chars)
-                } else {
-                    let preview: String = s.chars().take(240).collect();
-                    let omitted = s.len() - preview.len();
-                    json!({"preview":if omitted > 0 { format!("{preview}...") } else { preview }, "omitted_bytes":omitted})
-                };
+                let preview: String = s.chars().take(240).collect();
+                let omitted = s.len() - preview.len();
+                let mut summary = json!({"preview":if omitted > 0 { format!("{preview}...") } else { preview }, "omitted_bytes":omitted});
                 summary["ref_type"] = json!("inline_summary");
                 summary["snapshot_path"] = json!(format!("submitted/{safe_name}"));
                 summary["size_bytes"] = json!(s.len());
@@ -385,7 +459,41 @@ async fn build(
         outputs_summary.insert(key.clone(), compact);
     }
 
+    // Satisfy short items first. Redistribute each unused share among the
+    // remaining texts, regardless of output order or storage format.
+    lengths.sort_unstable();
+    let mut remaining = MAX_INLINE_TOTAL_CHARS;
+    let mut read_rounds = 0;
+    let count = lengths.len();
+    for (index, (length, key)) in lengths.into_iter().enumerate() {
+        let share = length.min(remaining / (count - index));
+        remaining -= share;
+        if length > share {
+            // Enough full pages to inspect every omitted text, plus room to
+            // correct a request or compare passages without an infinite loop.
+            read_rounds += length.div_ceil(PAGE_CHARS);
+        }
+        let source = &texts[key];
+        let text = source.read()?;
+        let summary = &mut outputs_summary[key];
+        match source {
+            TextSource::Artifact(..) => {
+                summary["text_excerpt"] = text_excerpt(&text, length, share);
+            }
+            TextSource::Inline(_) if length == share && length <= MAX_INLINE_VALUE_CHARS => {
+                *summary = json!(text);
+            }
+            TextSource::Inline(_) => {
+                let Value::Object(fields) = text_excerpt(&text, length, share) else {
+                    unreachable!()
+                };
+                summary.as_object_mut().unwrap().extend(fields);
+            }
+        }
+    }
     Ok(EvidenceBundle {
+        texts,
+        read_rounds: if read_rounds > 0 { read_rounds + 2 } else { 0 },
         outputs_summary,
         test_logs,
         images,
@@ -536,16 +644,14 @@ fn collect_log_files_from_dir(dir: &Path, test_logs: &mut Vec<Value>) {
     }
 }
 
-fn text_excerpt(text: &str, used: &mut usize) -> Value {
-    let limit = MAX_INLINE_TOTAL_CHARS.saturating_sub(*used);
-    let count = text.chars().count();
-    *used += count.min(limit);
+fn text_excerpt(text: &str, count: usize, limit: usize) -> Value {
     if count <= limit {
         return json!({"preview":text, "omitted_bytes":0});
     }
     let head: String = text.chars().take(limit.div_ceil(2)).collect();
     let tail: String = text.chars().skip(count - limit / 2).collect();
-    json!({"preview":head, "tail":tail, "omitted_bytes":text.len()-head.len()-tail.len()})
+    json!({"preview":head, "tail":tail, "omitted_bytes":text.len()-head.len()-tail.len(),
+        "total_chars":count, "next_offset":limit.div_ceil(2), "tail_offset":count-limit/2})
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
@@ -570,6 +676,8 @@ mod tests {
         let mut wrong = file.clone();
         wrong.sha256 = "0".repeat(64);
         let mut outputs = json!({"a":"一行","b":wrong,"c":file,"d":text});
+        // Media metadata is optional on the wire. Only the store is trusted.
+        outputs["c"].as_object_mut().unwrap().remove("media_type");
         outputs["b"]["text_excerpt"] = json!("未经验证的内容");
         let bundle = assessment_bundle(outputs.as_object().unwrap(), Some(&store), None)
             .await
@@ -579,8 +687,15 @@ mod tests {
         let excerpt = &summary["c"]["text_excerpt"];
         assert!(excerpt["preview"].as_str().unwrap().starts_with("目标"));
         assert!(excerpt["tail"].as_str().unwrap().ends_with("尚未实测"));
-        assert_eq!(excerpt["omitted_bytes"], 24);
-        assert_eq!(summary["d"]["omitted_bytes"], text.len());
+        let share = (MAX_INLINE_TOTAL_CHARS - 2) / 2;
+        assert_eq!(excerpt["omitted_bytes"], text.len() - share * 3);
+        assert_eq!(summary["d"]["omitted_bytes"], excerpt["omitted_bytes"]);
+        assert_eq!(summary["d"]["preview"], excerpt["preview"]);
+        assert_eq!(summary["d"]["tail"], excerpt["tail"]);
+        assert!(bundle.pages(&json!([{"key":"b"}])).is_err());
+        let pages = bundle.pages(&json!([{"key":"c"},{"key":"d"}])).unwrap();
+        assert_eq!(pages[0]["text"], text);
+        assert_eq!(pages[1]["text"], text);
         let review = build_evidence_bundle(outputs.as_object().unwrap(), Some(&store), None, None)
             .await
             .unwrap();
@@ -589,5 +704,81 @@ mod tests {
             review.outputs_summary["d"]["omitted_bytes"],
             text.len() - 240 * 3
         );
+        assert!(review.pages(&json!([{"key":"c"}])).is_err());
+    }
+
+    #[tokio::test]
+    async fn writer_and_timeline_share_the_preview_and_can_be_read_together_in_either_order() {
+        let script = format!("{}转折{}", "景".repeat(2870), "尾".repeat(2869));
+        let timeline = format!("{}🪟{}", "帧".repeat(3116), "秒".repeat(3116));
+        for (first, second) in [(&script, &timeline), (&timeline, &script)] {
+            let outputs = json!({"a":first, "b":second});
+            let bundle = assessment_bundle(outputs.as_object().unwrap(), None, None)
+                .await
+                .unwrap();
+            assert!(bundle.read_rounds > 0);
+            let summary = bundle.summary_json().to_string();
+            assert!(!summary.contains("转折") && !summary.contains('🪟'));
+            let pages = bundle.pages(&json!([{"key":"a"},{"key":"b"}])).unwrap();
+            for (index, key, original) in [(0, "a", first), (1, "b", second)] {
+                let item = &bundle.outputs_summary[key];
+                assert_eq!(item["next_offset"], 1536);
+                assert_eq!(item["tail_offset"], original.chars().count() - 1536);
+                assert_eq!(pages[index]["text"], *original);
+                assert!(pages[index]["next_offset"].is_null());
+                let middle = bundle
+                    .pages(&json!([{"key":key, "offset":item["next_offset"],
+                    "limit":original.chars().count() - 3072}]))
+                    .unwrap();
+                assert_eq!(middle[0]["next_offset"], item["tail_offset"]);
+                let recovered = format!(
+                    "{}{}{}",
+                    item["preview"].as_str().unwrap(),
+                    middle[0]["text"].as_str().unwrap(),
+                    item["tail"].as_str().unwrap()
+                );
+                assert_eq!(recovered, *original);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_are_bounded_and_use_only_exact_verified_output_keys() {
+        let guard = TempDirGuard(env::temp_dir().join(format!("read-{}", uuid::Uuid::new_v4())));
+        let store = ArtifactStore::new(guard.0.clone()).unwrap();
+        let first = store.capture_bytes("a.txt", "甲🪟乙".as_bytes()).unwrap();
+        let second = store.capture_bytes("b.txt", "另一版".as_bytes()).unwrap();
+        let outputs = json!({"a/同名":first,"b/同名":second,"log":"序".repeat(PAGE_CHARS+3)});
+        let bundle = assessment_bundle(outputs.as_object().unwrap(), Some(&store), None)
+            .await
+            .unwrap();
+        assert!(bundle.test_logs.is_empty());
+        let pages = bundle
+            .pages(&json!([{"key":"a/同名","offset":1,"limit":1},{"key":"b/同名"}]))
+            .unwrap();
+        assert_eq!(pages[0]["text"], "🪟");
+        assert_eq!(pages[0]["next_offset"], 2);
+        assert_eq!(pages[1]["text"], "另一版");
+        let page = bundle
+            .pages(&json!([{"key":"log","limit":999999}]))
+            .unwrap();
+        assert_eq!(page[0]["next_offset"], PAGE_CHARS);
+        let tail = bundle
+            .pages(&json!([{"key":"log","offset":PAGE_CHARS}]))
+            .unwrap();
+        assert_eq!(tail[0]["text"], "序序序");
+        for invalid in [
+            json!([]),
+            json!([{"key":"同名"}]),
+            json!([{"key":"../a.txt"}]),
+            json!([{"key":"log","path":"a.txt"}]),
+            json!([{"key":"log","limit":0}]),
+            json!([{"key":"log","offset":true}]),
+            json!([{"key":"log","offset":-1}]),
+            json!([{"key":"a/同名","offset":3}]),
+            json!([{"key":"log","offset":u64::MAX}]),
+        ] {
+            assert!(bundle.pages(&invalid).is_err());
+        }
     }
 }

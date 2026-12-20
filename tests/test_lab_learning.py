@@ -160,8 +160,16 @@ class GraphTests(unittest.TestCase):
                 self.assertTrue(resumed.apply(dict(action="fetch", url=url))["reused"])
             self.assertEqual(fetches, ["https://ref.test/a", "https://ref.test/b"])
             self.assertEqual(len(resumed.sources), 1)
-            result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[1]))
-            self.assertEqual(result[0]["notes"][1]["conclusion"], "可复用的结论")
+            with self.assertRaisesRegex(learning.InvalidAction, "两份"):
+                resumed.apply(dict(action="finish", conclusion="同一资料", sources=[1, 1]))
+            self.assertFalse(resumed.state["finished"])
+            self.assertFalse(resumed.state["revisions"])
+            with patch.object(research, "download", fixture_doc):
+                resumed.apply(dict(action="fetch", url="https://example.org/2"))
+            result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[2]))
+            self.assertEqual(result["goals"][1]["conclusion"], "可复用的结论")
+            self.assertEqual(result["goals"][1]["sources"], [1])
+            self.assertEqual([s["id"] for s in result["sources"]], [2, 1])
             self.assertEqual(self.open().run(lambda *_: self.fail("replayed")), result)
             self.assertEqual(self.open().apply(dict(action="catalog"))["counts"]["goals"], 3)
             next((resumed.root/"materials").glob("*.bin")).write_bytes(b"tampered")
@@ -315,7 +323,7 @@ class GraphTests(unittest.TestCase):
         both = study.apply(dict(action="read", source=1, offset=0, link_offset=0))
         self.assertEqual(text["text"], both["text"])
         self.assertEqual(len(both["links"]), 10)
-        self.assertEqual(study.readings(), [])
+        self.assertEqual(study.readings(), dict(goals=[], sources=[]))
         self.assertEqual(self.open(key=str(uuid4())).context()["sources"], [])
         # Old archives contain no page ranges. Do not invent one on resume.
         del study.sources[0]["shown"]
@@ -335,6 +343,85 @@ class GraphTests(unittest.TestCase):
         with self.assertRaisesRegex(learning.Paused, "重复"):
             study.run(ask)
         self.assertEqual(seen, [None, True, None])
+
+    def test_handbook_has_one_full_note_per_goal_and_only_cited_material(self):
+        study = self.open()
+        ending = "未做工具实践，尚未在真实项目中验证。"
+        conclusion = "论" * 1_050 + ending
+        with patch.object(research, "download", fixture_doc):
+            for suffix in "1234":
+                study.apply(dict(action="fetch", url="https://example.org/" + suffix))
+        study.sources[0]["memo"] = "个人摘记，仍需核对"
+        study.sources[3]["memo"] = "未引用的摘记"
+        for i in range(4):
+            study.apply(dict(action="discover", title=f"目标{i}", relation="同一依据"))
+            study.apply(dict(action="note", goal=i+2, conclusion=f"结论{i}", sources=[2], complete=i > 0))
+        with patch.object(learning, "practice", return_value=({}, {"content":"练习私有输出"})):
+            study.apply(dict(action="practice", tool="list_files", purpose="检索练习"))
+        result = study.run(lambda *_: dict(action="finish", sources=[1, 2, 3],
+                                          conclusion=conclusion, practices=[1]))
+        data = json.dumps(result, ensure_ascii=False)
+        self.assertEqual(data.count(conclusion), 1)
+        self.assertEqual(len(result["goals"]), 5)
+        self.assertFalse(result["goals"][1]["complete"])
+        self.assertEqual(result["goals"][0]["practices"], [1])
+        self.assertEqual(result["goals"][0]["sources"], [1, 2, 3])
+        self.assertEqual(result["sources"][0]["memo"], "个人摘记，仍需核对")
+        self.assertEqual(len(result["sources"]), 3)
+        for private in ("未引用的摘记", "岗位说明和练习案例", "练习私有输出", "https://"):
+            self.assertNotIn(private, data)
+        self.assertEqual(self.open().readings(), result)
+
+    def test_incomplete_finish_can_be_revised_in_budget_and_old_archive_reopens(self):
+        study = self.open(4)
+        with patch.object(research, "download", fixture_doc):
+            study.apply(dict(action="fetch", url="https://example.org/1"))
+            study.apply(dict(action="note", goal=1, conclusion="旧结论", sources=[1], complete=False))
+            study.apply(dict(action="fetch", url="https://example.org/2"))
+        steps = iter([dict(action="finish", conclusion="暂缺", sources=[2]),
+                      dict(action="finish", conclusion="已补齐", sources=[1, 2])])
+        seen = []
+
+        def ask(_, material):
+            seen.append(material)
+            return next(steps)
+
+        result = study.run(ask)
+        self.assertIn("两份", seen[1]["last"]["error"])
+        self.assertEqual(seen[1]["goals"][0]["conclusion"], "旧结论")
+        self.assertEqual(result["goals"][0]["conclusion"], "已补齐")
+        self.assertEqual(len(study.state["revisions"]), 1)
+        self.assertEqual(study.state["used"], 2)
+        study.state.pop("handbook_goals", None)
+        study.goals[0]["sources"] = [1]
+        study.checkpoint("旧档误记为已完成")
+        resumed = self.open()
+        with self.assertRaisesRegex(learning.Paused, "待补充"):
+            resumed.run(lambda *_: dict(action="pause", reason="待补充"))
+        self.assertFalse(self.open().state["finished"])
+        self.assertEqual(self.open().goals[0]["conclusion"], "已补齐")
+
+    def test_long_handoff_can_select_complete_goals_without_truncating_or_losing_records(self):
+        study = self.open()
+        with patch.object(research, "download", fixture_doc):
+            for suffix in "123":
+                study.apply(dict(action="fetch", url="https://example.org/" + suffix))
+        study.apply(dict(action="discover", title="长记录", relation="补充"))
+        study.apply(dict(action="note", goal=2, conclusion="长"*3000, sources=[3], complete=True))
+        study.apply(dict(action="discover", title="短记录", relation="补充"))
+        study.apply(dict(action="note", goal=3, conclusion="短结论", sources=[2], complete=True))
+        action = dict(action="finish", conclusion="总述", sources=[1])
+        with patch.object(learning, "MAX_READINGS_CHARS", 1024):
+            with self.assertRaisesRegex(learning.InvalidAction, "include_goals"):
+                study.apply(action)
+            with self.assertRaisesRegex(learning.InvalidAction, "两份"):
+                study.apply(dict(action, include_goals=[]))
+            self.assertFalse(study.state["finished"])
+            result = study.run(lambda *_: dict(action, include_goals=[3]))
+        self.assertEqual([g["id"] for g in result["goals"]], [1, 3])
+        self.assertEqual([s["id"] for s in result["sources"]], [1, 2])
+        self.assertEqual(self.open().readings(), result)
+        self.assertEqual(self.open().goals[1]["conclusion"], "长"*3000)
 
     def test_prompt_history_omits_internal_fields_without_weakening_gates(self):
         session = self.open(2)

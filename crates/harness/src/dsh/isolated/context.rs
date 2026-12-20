@@ -87,10 +87,10 @@ impl Outputs {
 
     // Return exactly the active job's authorized data. Never recover discarded
     // transcripts, a previous job's access grants or hidden server instructions.
-    pub(crate) fn recall(&self, request: &Value, task: &str, followup: Option<&str>) -> Value {
+    pub(crate) fn recall(&self, request: &Value, task: &str, progress: Option<&str>) -> Value {
         match request["section"].as_str().unwrap_or("task") {
             "task" => Self::text_page(task, request),
-            "progress" => Self::text_page(followup.unwrap_or_default(), request),
+            "progress" => Self::text_page(progress.unwrap_or_default(), request),
             "results" => {
                 let index: Vec<_> = self
                     .order

@@ -60,6 +60,9 @@ function decide(text,images) {
       return {action:'done',progress:'first_ok'};
     case 11:
       assert.deepEqual(reply().coordination.colleagues,['roster_marker']);
+      return {action:'tool',tool:'read_context',section:'progress'};
+    case 12:
+      assert.equal(reply().output,'resume_marker');
       return {action:'done',progress:'resume_ok'};
     default: throw Error('Unexpected transition');
   }

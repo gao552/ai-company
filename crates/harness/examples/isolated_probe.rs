@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
             "这是与生产完全分开的连通性验证。仅使用平台提供的工具，不要访问其他路径。最终回复仅返回约定的 JSON 对象。",
         user_prompt: r#"请通过一次 shell 工具调用，在当前目录执行 cat _inputs/reference_0/file_nonce.txt | tee receipt.txt。再返回 {"action":"done","progress":"读到的完整随机字符串"}，不要猜测。"#,
         followup_prompt: None,
+        saved_progress: None,
         coordination: None,
         workspace_dir: None,
         team_dir: None,

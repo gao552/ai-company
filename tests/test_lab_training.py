@@ -83,7 +83,9 @@ class TrainingTest(unittest.TestCase):
     def test_handbook_needs_only_the_readings_and_valid_sources(self):
         record = {}
         role = {"title":"原画师"}
-        docs = [{"id":1, "title":"结构分析"}, {"id":2, "title":"表达"}]
+        docs = dict(sources=[{"id":1, "title":"结构分析"}, {"id":2, "title":"表达"}],
+                    goals=[dict(id=1, title="岗位", conclusion="尚未实践", complete=True,
+                                sources=[1, 2], practices=[])])
         book = dict(purpose="专业岗位", concepts="岗位知识", standards=[
             dict(name=f"维度{i}", good="优点", bad="缺陷", check="检查方法", source=1+i%2)
             for i in range(3)])
@@ -98,6 +100,9 @@ class TrainingTest(unittest.TestCase):
         self.assertEqual(result, book)
         self.assertEqual(record["handbook"], book)
         self.assertFalse({"exam", "score"}.intersection(record))
+        with self.assertRaisesRegex(training.TrainingError, "两份"):
+            training.build_handbook(role, dict(docs, sources=docs["sources"][:1]), ask, {}.update)
+        self.assertEqual(len(requests), 1)
         book["standards"][0]["source"] = 99
         with self.assertRaises(training.TrainingError):
             training.build_handbook(role, docs, ask, {}.update)
@@ -114,11 +119,15 @@ class TrainingTest(unittest.TestCase):
                 executions.append(text)
                 if len(executions) == 1:
                     return {"action": "request_help", "request": "请在浏览器确认登录", "progress": "协助前私有记录"}
-                return {"progress": "完成", "outputs": {"answer": "示例结果"},
+                draft = "甲"*4000 + "待补说明" + "乙"*4000 if len(executions) == 2 else "示例结果"
+                return {"progress": "完成", "outputs": {"answer": draft},
                         "verification": dict(method="抽查", outcome="passed", evidence="抽查内容完整")}
             if "standards" in x:
                 reviews.append(x)
                 if len(reviews) == 1:
+                    return {"decision":"read", "pages":[{"key":"answer", "offset":4000, "limit":4}],
+                            "note":"核实原文中段"}
+                if len(reviews) == 2:
                     return {"decision":"revise", "task":"需补充方案说明"}
                 return {"decision":"submit", "task":"已核对方案", "role":"实测留到实施阶段"}
             if "readings" in x:
@@ -247,14 +256,21 @@ class TrainingTest(unittest.TestCase):
             for m in members.values():
                 if m["reports_to"]:
                     self.assertEqual(m["department_id"], members[m["reports_to"]]["department_id"])
-            self.assertEqual(reviews[0]["evidence"]["outputs_summary"],{"answer":"示例结果"})
+            self.assertNotIn("待补说明", json.dumps(reviews[0], ensure_ascii=False))
+            self.assertGreater(reviews[0]["evidence"]["outputs_summary"]["answer"]["omitted_bytes"], 0)
+            self.assertEqual(reviews[1]["pages"][0]["text"], "待补说明")
+            self.assertEqual(reviews[1]["note"], "核实原文中段")
+            self.assertEqual(reviews[1]["requirements"], reviews[0]["requirements"])
+            self.assertEqual(reviews[2]["evidence"]["outputs_summary"], {"answer":"示例结果"})
+            self.assertNotIn("pages", reviews[2])
+            self.assertNotIn("note", reviews[2])
             self.assertEqual(reviews[0]["deliverables"], ["answer"])
             self.assertIn("给出方案", reviews[0]["requirements"])
             self.assertNotIn("验收条件：", reviews[0]["requirements"])
             reviewed = next(j for j in state["jobs"] if j["self_review"])
             self.assertEqual(reviewed["task_review"], "已核对方案")
             self.assertEqual(reviewed["self_review"], ["实测留到实施阶段"])
-            self.assertEqual(len(reviews), 2)
+            self.assertEqual(len(reviews), 3)
             self.assertIn("所有者已确认完成", executions[1])
             self.assertIn("需补充方案说明", executions[2])
             self.assertEqual(len(executions), 3)

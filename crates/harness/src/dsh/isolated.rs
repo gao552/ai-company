@@ -36,7 +36,7 @@ const INTRO: &str = r#"
 {"action":"tool","tool":"list","path":"."}
 {"action":"tool","tool":"read","path":"文件相对路径","offset":0}
 {"action":"tool","tool":"read_context","section":"task","offset":0}
-read_context 可在历史压缩后按需回读当前任务原文 task、续接信息 progress 或本轮长输出编号 results。文本支持 offset 和 limit。
+read_context 可按需回读当前任务原文 task、已保存进度 progress 或本轮长输出编号 results。文本支持 offset 和 limit。
 {"action":"tool","tool":"read_image","path":"PNG 或 JPEG 相对路径"}
 路径相对当前任务目录。read 和 list 可用 offset、limit 分页，按 next_offset 继续，默认 6000 字符或 60 项，最多 48000 字符或 160 项。不能访问其他任务、平台、数据库或宿主路径。
 read_image 默认直接查看原图，也可用 paths 数组代替 path 同时看 1 至 6 张。若只需核实具体细节，可附 question，让同一模型用独立短会话仅看所选图片并返回观察，不把图片加入当前历史。本轮相同图片与问题可复用，refresh 为 true 时重新观察。你可以随时直接查看原图并自行判断。
@@ -194,7 +194,7 @@ impl DshHarness {
                 "read_image" => viewer.read(&tools, &obj, pool, &mut seq, on_event).await?,
                 "result" if !readonly => tool_feedback(outputs.page(&obj)),
                 "read_context" => {
-                    tool_feedback(outputs.recall(&obj, req.user_prompt, req.followup_prompt))
+                    tool_feedback(outputs.recall(&obj, req.user_prompt, req.saved_progress))
                 }
                 "coordination" => tool_feedback(match req.coordination {
                     Some(data) => json!({"coordination": data}),
@@ -210,7 +210,7 @@ impl DshHarness {
                 }
             };
             if compacted.into_inner() {
-                text.insert_str(0, "历史已压缩。可按需调用 {\"action\":\"tool\",\"tool\":\"read_context\",\"section\":\"task\"} 回读任务，progress 查续接信息，results 查本轮长输出编号。");
+                text.insert_str(0, "历史已压缩。可按需调用 {\"action\":\"tool\",\"tool\":\"read_context\",\"section\":\"task\"} 回读任务，progress 查已保存进度，results 查本轮长输出编号。");
             }
         };
         if req.close_session_on_finish || readonly {

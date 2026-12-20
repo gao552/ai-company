@@ -198,10 +198,8 @@ def field(obj, key, limit=400):
 
 def build_handbook(role, docs, ask, update):
     update(stage="整理岗位手册")
-    ids = {d["id"] for d in docs}
-    if len(ids) < 2:
-        raise TrainingError("岗位手册需要两项不同的学习依据，请继续研究并注明引用")
-    result = ask("""依据本人学习记录归纳岗位知识和三个可验证的质量标准。同一场景对比正反例，标注对应的资料编号 source，覆盖至少两份。不要虚构引用。
+    ids = Learning.handbook_sources(docs)
+    result = ask("""依据 readings.goals 的结论归纳岗位知识和三个可验证的质量标准。每项结论的 sources 对应 readings.sources 中的资料编号，memo 是个人摘记。保留适用范围、未决问题和实践局限，不把未验证的建议写成已实践的结论。同一场景对比正反例，标注对应的资料编号 source，覆盖至少两份。不要虚构引用。
 返回 {"purpose":"岗位定位","concepts":"核心概念与联系","standards":[{"name":"维度","good":"好例与原因","bad":"差例与原因","check":"检查方法","source":1}]}。""",
                  {"role": role, "readings": docs})
     standards = []

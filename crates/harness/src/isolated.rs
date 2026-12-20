@@ -599,6 +599,7 @@ mod tests {
             system_prompt: "",
             user_prompt: "",
             followup_prompt: None,
+            saved_progress: None,
             coordination: None,
             workspace_dir: None,
             team_dir: None,

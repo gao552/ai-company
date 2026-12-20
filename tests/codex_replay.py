@@ -45,7 +45,7 @@ class Replay(BaseHTTPRequestHandler):
             if step == 0:
                 return tool("read_context", section="progress")
             if step == 1:
-                assert "progress_marker" in last and "private_marker" not in last, last
+                assert "progress_marker" in last and "private_marker" not in last and "roster_marker" not in last, last
                 return tool("coordination")
             if step == 2:
                 assert "roster_marker" in last, last

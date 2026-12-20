@@ -1051,6 +1051,12 @@ minutes 是启动会记录，原任务约定和权限不变。
                     system_prompt: &system_prompt,
                     user_prompt: &user_prompt,
                     followup_prompt: followup,
+                    // scope_checkpoint already discarded progress outside this
+                    // execution epoch. No backend session or transcript needed.
+                    saved_progress: (!independent
+                        && tier != CapabilityTier::NoTools
+                        && !job.progress.trim().is_empty())
+                    .then_some(job.progress.as_str()),
                     coordination: job.coordination.as_ref().filter(|_| !independent),
                     workspace_dir: scratch
                         .as_ref()
@@ -3216,6 +3222,108 @@ mod context_tests {
         )
     }
     #[tokio::test]
+    async fn reopened_job_exposes_only_current_progress_without_an_external_session() {
+        use ai_company_harness::runtime::{EventCallback, RuntimeOutcome};
+        struct Observer(Option<&'static str>);
+        #[async_trait::async_trait]
+        impl AgentRuntime for Observer {
+            fn backend_id(&self) -> &'static str {
+                "codex"
+            }
+            fn timeout_for(&self, _: CapabilityTier) -> Option<Duration> {
+                None
+            }
+            async fn run(
+                &self,
+                session: &mut RuntimeSession,
+                req: RuntimeRequest<'_>,
+                _: EventCallback<'_>,
+            ) -> Result<RuntimeOutcome> {
+                assert_eq!(req.tier, CapabilityTier::WorkspaceExec);
+                assert!(session.external_session_id.is_none());
+                assert!(req.followup_prompt.is_none());
+                assert_eq!(req.saved_progress, self.0);
+                assert_eq!(req.user_prompt.contains(PROGRESS), self.0.is_some());
+                Ok(RuntimeOutcome {
+                    text: "完成".into(),
+                    completed: true,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                })
+            }
+        }
+        const PROGRESS: &str = "已核对第一段，尚待确认第二段。";
+        let (db, schema, human, _, employee, agent, source) =
+            fixture(&env::var("TEST_DATABASE_URL").unwrap()).await;
+        let task = TaskService::new(&db, Human(human))
+            .propose_brief(
+                None,
+                Proposal {
+                    parent: None,
+                    candidate: employee,
+                    objective: "制作文本".into(),
+                    criteria: "检查段落".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: Some(source),
+                    refs: vec!["a".into()],
+                    outputs: vec!["demo.txt".into()],
+                    checks: vec![],
+                    spec_refs: vec![],
+                }),
+            )
+            .await
+            .unwrap();
+        TaskService::new(&db, Employee(employee))
+            .change(task.id, 1, Action::Accept)
+            .await
+            .unwrap();
+        let id = db.enqueue(employee, Work::Execute(task.id)).await.unwrap();
+        let job = db.next_job(agent).await.unwrap().unwrap();
+        let session = RuntimeSession {
+            backend: "codex".into(),
+            execution_epoch: Some("current".into()),
+            ..RuntimeSession::default()
+        };
+        let pause = Step {
+            outcome: Outcome::Wait,
+            progress: PROGRESS.into(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        db.checkpoint_session(&job, &pause, Some(&serde_json::to_vec(&session).unwrap()))
+            .await
+            .unwrap();
+        db.resume_execution(employee, id).await.unwrap();
+        for (epoch, expected) in [("current", Some(PROGRESS)), ("replaced", None)] {
+            let mut job = db.next_job(agent).await.unwrap().unwrap();
+            let saved = db.tool_session(&job).await.unwrap();
+            let checkpoint = scope_checkpoint(&mut job, saved, Some(epoch));
+            let settings = Settings {
+                execution_epoch: Some(epoch.into()),
+                endpoint: None,
+                model: "offline".into(),
+                harness: None,
+                key: None,
+                thinking: None,
+                effort: None,
+                slots: 1,
+                slice: Duration::from_secs(1),
+                timeout: Duration::from_secs(3),
+            };
+            settings
+                .runtime_turn(&db, &job, &Observer(expected), checkpoint.as_deref())
+                .await
+                .unwrap();
+        }
+        db.pool()
+            .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn no_tools_runtime_gets_meeting_images_without_a_workspace() {
         use ai_company_harness::runtime::{EventCallback, RuntimeOutcome};
         struct Observer;
@@ -3234,6 +3342,7 @@ mod context_tests {
                 _: EventCallback<'_>,
             ) -> Result<RuntimeOutcome> {
                 assert_eq!(req.tier, CapabilityTier::NoTools);
+                assert!(req.saved_progress.is_none());
                 assert!(
                     req.workspace_dir.is_none()
                         && req.input_mounts.is_empty()
@@ -3327,6 +3436,7 @@ mod context_tests {
                 assert!(session.latest_manifest_id.is_none() && session.git_slot_id.is_none());
                 assert!(req.shared_files.is_empty() && req.input_mounts.is_empty());
                 assert!(!req.user_prompt.contains("私人记录"));
+                assert!(req.saved_progress.is_none() && req.followup_prompt.is_none());
                 assert!(req.expect_json_object);
                 std::fs::write(dir.join("private.txt"), "草稿")?;
                 Ok(RuntimeOutcome {

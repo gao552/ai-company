@@ -274,7 +274,10 @@ pub struct RuntimeRequest<'a> {
     pub tier: CapabilityTier,
     pub system_prompt: &'a str,
     pub user_prompt: &'a str,
+    /// Backend continuation only. Can include collaboration and plan-repair hints.
     pub followup_prompt: Option<&'a str>,
+    /// Current job's scoped progress for read_context, even in a fresh thread.
+    pub saved_progress: Option<&'a str>,
     /// Current, permission-scoped collaboration data, for on-demand rereads.
     pub coordination: Option<&'a Value>,
     pub workspace_dir: Option<&'a Path>,
@@ -473,6 +476,7 @@ mod tests {
             system_prompt: "system",
             user_prompt: "first",
             followup_prompt: Some("continue"),
+            saved_progress: None,
             coordination: None,
             workspace_dir: None,
             team_dir: None,

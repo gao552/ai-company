@@ -53,7 +53,7 @@ pub(super) fn container_specs(write: bool, coordination: bool) -> Vec<Value> {
         ),
         function(
             "read_context",
-            "按需回读当前授权的任务原文 task、续接信息 progress 或本轮长输出编号 results，文本按字符分页。",
+            "按需回读当前授权的任务原文 task、已保存进度 progress 或本轮长输出编号 results，文本按字符分页。",
             json!({"section":{"type":"string","enum":["task","progress","results"]},"offset":offset,"limit":limit}),
             &[],
         ),
@@ -140,7 +140,7 @@ impl Access<'_> {
                     "read_context" => {
                         cache
                             .outputs
-                            .recall(args, req.user_prompt, req.followup_prompt)
+                            .recall(args, req.user_prompt, req.saved_progress)
                     }
                     "result" => cache.outputs.page(args),
                     "coordination" => json!({"coordination":req.coordination}),
