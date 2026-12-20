@@ -42,6 +42,8 @@ SELECT json_build_object(
  ELSE left(r.progress,4000) END AS progress,
  CASE WHEN r.purpose='execute' AND r.state='done' AND r.progress IS JSON OBJECT
       THEN r.progress::jsonb->'self_review' END AS self_review,
+ CASE WHEN r.purpose='execute' AND r.state='done' AND r.progress IS JSON OBJECT
+      THEN r.progress::jsonb->'task_review' END AS task_review,
  EXISTS(SELECT 1 FROM scoped_runtime_jobs s WHERE s.id=r.id) AS current
  FROM selected_jobs r) j),
  'tasks',(SELECT coalesce(json_agg(json_build_object('id',id,'parent',parent_id,'actor',coalesce(assignee,candidate),

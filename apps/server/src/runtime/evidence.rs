@@ -45,6 +45,25 @@ pub(super) async fn build_evidence_bundle(
     git_repo: Option<&ProjectGitRepo>,
     snapshot_root: Option<&Path>,
 ) -> Result<EvidenceBundle> {
+    build(outputs, artifact_store, git_repo, snapshot_root, false).await
+}
+
+/// Unlike a reviewer, the self-check has no tools to inspect a snapshot.
+pub(super) async fn assessment_bundle(
+    outputs: &serde_json::Map<String, Value>,
+    artifact_store: Option<&ArtifactStore>,
+    git_repo: Option<&ProjectGitRepo>,
+) -> Result<EvidenceBundle> {
+    build(outputs, artifact_store, git_repo, None, true).await
+}
+
+async fn build(
+    outputs: &serde_json::Map<String, Value>,
+    artifact_store: Option<&ArtifactStore>,
+    git_repo: Option<&ProjectGitRepo>,
+    snapshot_root: Option<&Path>,
+    self_check: bool,
+) -> Result<EvidenceBundle> {
     let ephemeral_guard = if snapshot_root.is_none() {
         let dir = env::temp_dir().join(format!(
             "ai-company-evidence-{}",
@@ -213,6 +232,11 @@ pub(super) async fn build_evidence_bundle(
         // 3. Single binary/file artifact reference
         if matches_kind(value, "artifact") {
             is_engineering_delivery = true;
+            let mut summary = value.clone();
+            // Only the verified snapshot can supply an excerpt.
+            if let Some(fields) = summary.as_object_mut() {
+                fields.remove("text_excerpt");
+            }
             let meta_name = format!("{safe_name}.artifact.json");
             let _ = std::fs::write(
                 submitted_dir.join(&meta_name),
@@ -227,6 +251,22 @@ pub(super) async fn build_evidence_bundle(
                 if store.materialize_artifact_to_path(&aref, &dst).is_ok() {
                     written_files
                         .push(format!("submitted/{safe_name} ({} bytes)", aref.size_bytes));
+                    // Count text files against the same budget as inline text. Only
+                    // read the verified snapshot, never the author's working copy.
+                    if self_check
+                        && inline_chars < MAX_INLINE_TOTAL_CHARS
+                        && aref.size_bytes <= 8 * 1024 * 1024
+                        && aref
+                            .media_type
+                            .as_deref()
+                            .is_some_and(|m| m.starts_with("text/") || m == "application/json")
+                    {
+                        if let Ok(text) = std::fs::read_to_string(&dst) {
+                            if !text.contains('\0') {
+                                summary["text_excerpt"] = text_excerpt(&text, &mut inline_chars);
+                            }
+                        }
+                    }
                     let is_img = matches!(
                         aref.media_type.as_deref(),
                         Some("image/png" | "image/jpeg" | "image/webp")
@@ -248,7 +288,7 @@ pub(super) async fn build_evidence_bundle(
                     }
                 }
             }
-            outputs_summary.insert(key.clone(), value.clone());
+            outputs_summary.insert(key.clone(), summary);
             continue;
         }
 
@@ -287,8 +327,6 @@ pub(super) async fn build_evidence_bundle(
                 inline_chars += chars;
                 Value::String(s.to_owned())
             } else {
-                let preview: String = s.chars().take(240).collect();
-                let omitted = s.len().saturating_sub(preview.len());
                 if key.to_ascii_lowercase().contains("log")
                     || key.to_ascii_lowercase().contains("report")
                 {
@@ -298,14 +336,18 @@ pub(super) async fn build_evidence_bundle(
                         "tail": tail_chars(s, MAX_LOG_EXCERPT_CHARS),
                     }));
                 }
-                json!({
-                    "ref_type": "inline_summary",
-                    "snapshot_path": format!("submitted/{safe_name}"),
-                    "size_bytes": s.len(),
-                    "omitted_bytes": omitted,
-                    "is_svg": is_svg,
-                    "preview": if omitted > 0 { format!("{preview}...") } else { preview },
-                })
+                let mut summary = if self_check {
+                    text_excerpt(s, &mut inline_chars)
+                } else {
+                    let preview: String = s.chars().take(240).collect();
+                    let omitted = s.len() - preview.len();
+                    json!({"preview":if omitted > 0 { format!("{preview}...") } else { preview }, "omitted_bytes":omitted})
+                };
+                summary["ref_type"] = json!("inline_summary");
+                summary["snapshot_path"] = json!(format!("submitted/{safe_name}"));
+                summary["size_bytes"] = json!(s.len());
+                summary["is_svg"] = json!(is_svg);
+                summary
             }
         } else {
             let serialized = value.to_string();
@@ -473,6 +515,18 @@ fn collect_log_files_from_dir(dir: &Path, test_logs: &mut Vec<Value>) {
     }
 }
 
+fn text_excerpt(text: &str, used: &mut usize) -> Value {
+    let limit = MAX_INLINE_TOTAL_CHARS.saturating_sub(*used);
+    let count = text.chars().count();
+    *used += count.min(limit);
+    if count <= limit {
+        return json!({"preview":text, "omitted_bytes":0});
+    }
+    let head: String = text.chars().take(limit.div_ceil(2)).collect();
+    let tail: String = text.chars().skip(count - limit / 2).collect();
+    json!({"preview":head, "tail":tail, "omitted_bytes":text.len()-head.len()-tail.len()})
+}
+
 fn tail_chars(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     let count = trimmed.chars().count();
@@ -480,4 +534,39 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
         return trimmed.to_owned();
     }
     trimmed.chars().skip(count - max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn text_evidence_uses_verified_bytes_and_a_shared_character_budget() {
+        let guard = TempDirGuard(env::temp_dir().join(format!("check-{}", uuid::Uuid::new_v4())));
+        let store = ArtifactStore::new(guard.0.clone()).unwrap();
+        let text = format!("目标{}尚未实测", "文".repeat(MAX_INLINE_TOTAL_CHARS));
+        let file = store.capture_bytes("plan.md", text.as_bytes()).unwrap();
+        let mut wrong = file.clone();
+        wrong.sha256 = "0".repeat(64);
+        let mut outputs = json!({"a":"一行","b":wrong,"c":file,"d":text});
+        outputs["b"]["text_excerpt"] = json!("未经验证的内容");
+        let bundle = assessment_bundle(outputs.as_object().unwrap(), Some(&store), None)
+            .await
+            .unwrap();
+        let summary = &bundle.outputs_summary;
+        assert!(summary["b"].get("text_excerpt").is_none());
+        let excerpt = &summary["c"]["text_excerpt"];
+        assert!(excerpt["preview"].as_str().unwrap().starts_with("目标"));
+        assert!(excerpt["tail"].as_str().unwrap().ends_with("尚未实测"));
+        assert_eq!(excerpt["omitted_bytes"], 24);
+        assert_eq!(summary["d"]["omitted_bytes"], text.len());
+        let review = build_evidence_bundle(outputs.as_object().unwrap(), Some(&store), None, None)
+            .await
+            .unwrap();
+        assert!(review.outputs_summary["c"].get("text_excerpt").is_none());
+        assert_eq!(
+            review.outputs_summary["d"]["omitted_bytes"],
+            text.len() - 240 * 3
+        );
+    }
 }

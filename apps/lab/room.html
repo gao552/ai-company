@@ -289,9 +289,11 @@ function drawTraining(records,jobs){
   const sources=(t.sources||[]).map(d=>!d.url?info(d.id+'　'+d.title+'（自主归纳）'):'<p><a target="_blank" rel="noreferrer noopener" href="'+esc(d.url)+'">'+esc(d.id)+'　'+esc(d.title)+'</a></p>').join('');
   const exam=(t.exam||[]).map((q,i)=>'<div class="task"><b>案例 '+(i+1)+' · '+(q.choice===q.expected?'正确':'待纠正')+'</b>'+
    info('A　'+q.A+'\nB　'+q.B+'\n选择 '+q.choice+'　参考 '+q.expected+'\n判断　'+q.reason+'\n改法　'+q.fix+'\n参考　'+q.reference)+'</div>').join('');
+  const reviewItem=(title,v)=>'<div class="task"><b>'+esc(title)+' · '+esc(v.grade)+'</b>'+info(v.evidence+'\n改进　'+v.improvement)+'</div>';
   const reviews=active?jobs.filter(j=>j.employment_id===t.employment&&j.self_review).map(j=>
-   '<details data-key="'+j.id+'"><summary>交付自评 · '+stamp(j.updated_at)+'</summary>'+j.self_review.map((v,i)=>
-   '<div class="task"><b>'+esc(book?.standards[i]?.name)+' · '+esc(v.grade)+'</b>'+info(v.evidence+'\n改进　'+v.improvement)+'</div>').join('')+'</details>').join(''):'';
+   '<details data-key="'+j.id+'"><summary>交付自评 · '+stamp(j.updated_at)+'</summary>'+
+   (j.task_review?reviewItem('本次任务',j.task_review):'')+
+   j.self_review.map((v,i)=>reviewItem(book?.standards[i]?.name,v)).join('')+'</details>').join(''):'';
   return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
    (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'所有者')+'正在等待到岗'))+
    (resumable?runtimePicker(t.id,t.title,true):'')+

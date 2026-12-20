@@ -55,7 +55,9 @@ class TrainingTest(unittest.TestCase):
             if "standards" in x:
                 reviews.append(x)
                 grade = "未达标" if len(reviews) == 1 else "达标"
-                return {"items": [dict(grade=grade, evidence="检查实际成果", improvement="可进一步优化") for _ in range(3)]}
+                return {"task": dict(grade=grade, evidence="按本次交付条件核对结果", improvement="可补充方案说明"),
+                        "items": [dict(grade="不适用", evidence="本次只要求提出方案，尚未实施",
+                                       improvement="实施时再核查") for _ in x["standards"]]}
             if "readings" in x:
                 return dict(purpose="专业岗位", concepts="核心知识", standards=[
                     dict(name=f"维度{i}", good="正例", bad="反例", check="可观察检查", source=1+i%2) for i in range(3)])
@@ -186,6 +188,11 @@ class TrainingTest(unittest.TestCase):
                 if m["reports_to"]:
                     self.assertEqual(m["department_id"], members[m["reports_to"]]["department_id"])
             self.assertEqual(reviews[0]["evidence"]["outputs_summary"],{"answer":"示例结果"})
+            self.assertEqual(reviews[0]["deliverables"], ["answer"])
+            self.assertIn("明确", reviews[0]["requirements"])
+            reviewed = next(j for j in state["jobs"] if j["self_review"])
+            self.assertEqual(reviewed["task_review"]["grade"], "达标")
+            self.assertEqual([v["grade"] for v in reviewed["self_review"]], ["不适用"] * 3)
             self.assertEqual(len(reviews), 2)
             self.assertIn("所有者已确认完成", executions[1])
             self.assertIn("岗位自评未通过", executions[2])

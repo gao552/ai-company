@@ -44,6 +44,8 @@ use tokio::{
 pub use crate::workspace::collect_workspace_files;
 use crate::workspace::WorkspaceStore;
 
+pub mod tool_request;
+
 #[derive(Clone, Debug)]
 pub struct DshConfig {
     pub exe: PathBuf,
