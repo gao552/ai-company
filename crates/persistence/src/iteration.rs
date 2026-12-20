@@ -71,7 +71,6 @@ async fn append(
     work: ExtraWork,
 ) -> Result<Value> {
     required(&work.objective)?;
-    required(&work.criteria)?;
     let base = load_brief(tx, parent).await?;
     let brief = child_brief(base.as_ref(), Some(&work.brief))
         .map_err(|_| Error::Invalid)?
@@ -329,7 +328,6 @@ pub(super) async fn apply(
                 return Err(Error::Forbidden);
             }
             required(&objective)?;
-            required(&criteria)?;
             required(&reason)?;
             if !requirement.valid() || brief.source.is_some() {
                 return Err(Error::Invalid);

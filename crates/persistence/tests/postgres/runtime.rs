@@ -373,8 +373,8 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
         };
         let document = || {
             serde_json::from_value::<Requirement>(json!({
-            "content":"画鹈鹕骑车。计算糖果，苹果 7、桃子 9。会议私有备注。",
-            "fragments":[{"key":"scene","text":"画鹈鹕骑车。"},{"key":"math","text":"计算糖果，苹果 7、桃子 9。"}]
+            "content":"画鹈鹕骑车。计算糖果，苹果 7、桃子 9。由上级决定整合办法。会议私有备注。",
+            "fragments":[{"key":"scene","text":"画鹈鹕骑车。"},{"key":"math","text":"计算糖果，苹果 7、桃子 9。"},{"key":"final","text":"由上级决定整合办法。"}]
         })).unwrap()
         };
         db.publish_requirement(owner, source.clone(), document())
@@ -417,7 +417,7 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
                 },
                 Some(TaskBrief {
                     source: Some(source),
-                    refs: vec!["math".into(), "scene".into()],
+                    refs: vec!["math".into(), "scene".into(), "final".into()],
                     outputs: vec!["成品".into()],
                     checks: vec![],
                     spec_refs: vec![],
@@ -435,7 +435,9 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
                 "brief":{"refs":[key],"outputs":[output],"checks":[{"origin":"manager","level":"preferred","text":"可选建议"}]}
             })
         };
-        let scene = split(art, "scene", "创作插画", "result.svg");
+        let mut scene = split(art, "scene", "创作插画", "result.svg");
+        scene.as_object_mut().unwrap().remove("criteria");
+        scene["brief"]["checks"] = json!(["保留原稿", "由上级决定色彩"]);
         let calc = split(math, "math", "独立求解", "整数");
         let run = async |packages: serde_json::Value| {
             let id = db.enqueue(boss, Work::Plan(root.id)).await.unwrap();
@@ -454,15 +456,19 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
             .unwrap();
             db.status(boss, id).await.unwrap().unwrap().state
         };
-        assert_eq!(run(json!([scene])).await, "failed");
-        assert_eq!(run(json!([scene, calc, calc])).await, "failed");
+        let mut unauthorized = calc.clone();
+        unauthorized["brief"]["refs"] = json!(["unavailable"]);
+        assert_eq!(run(json!([scene, unauthorized])).await, "failed");
+        let mut conflict = calc.clone();
+        conflict["depends_on"] = json!([1]);
+        assert_eq!(run(json!([scene, conflict])).await, "failed");
         assert_eq!(lead.tasks().await.unwrap().len(), 1);
         assert_eq!(run(json!([scene, calc])).await, "done");
         for (emp, agent, expected) in [
             (
                 art,
                 art_agent.id,
-                "创作插画\n\n画鹈鹕骑车。\n\n交付要求：result.svg\n\n验收条件：自检",
+                "创作插画\n\n画鹈鹕骑车。\n\n交付要求：result.svg\n\n补充说明：保留原稿\n\n补充说明：由上级决定色彩",
             ),
             (
                 math,
@@ -500,6 +506,13 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
             assert!(reflection.prompt.contains("正式成果"));
             assert!(!reflection.prompt.contains("会议私有备注"));
         }
+        let parent = db
+            .task_brief(Employee(boss), root.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parent.inputs.len(), 3);
+        assert_eq!(parent.inputs[2].key, "final");
         lead.change(root.id, 3, Submit("合并".into()))
             .await
             .unwrap();

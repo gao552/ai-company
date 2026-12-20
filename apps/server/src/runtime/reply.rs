@@ -47,6 +47,9 @@ fn classify(job: &Job, text: &str) -> Result<(Outcome, String), &'static str> {
         return action::decision(job, &value.to_string())
             .ok_or("请核对可选的协作操作、接收人和必填字段，协作请求不能附带成果。");
     }
+    if job.purpose == "review" && action == Some("approve") && fields.len() == 1 {
+        return Ok((Outcome::Done, value.to_string()));
+    }
     let progress = value["progress"]
         .as_str()
         .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
@@ -183,6 +186,14 @@ mod tests {
             Outcome::Wait
         );
         job.purpose = "review".into();
+        assert_eq!(
+            parse(&job, r#"{"action":"approve"}"#, 0, 0).outcome,
+            Outcome::Done
+        );
+        assert_ne!(
+            parse(&job, r#"{"action":"return"}"#, 0, 0).outcome,
+            Outcome::Done
+        );
         assert_eq!(
             parse(&job, r#"{"action":"approve","progress":"已复验"}"#, 0, 0).outcome,
             Outcome::Done

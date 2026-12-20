@@ -138,9 +138,9 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <label id="changeLabel" hidden>变更原因<input id="changeReason" maxlength="4000"></label>
 <label for="goal">任务名称</label><input id="goal" placeholder="例如：制作一张精细的 SVG 插画">
 <label for="req">最终需求与会议结论</label><textarea rows="7" id="req"></textarea>
-<label for="outputs">交付项 · 多项用逗号分隔</label><input id="outputs" value="成果">
+<label for="outputs">交付项 · 一个名称可代表整个目录，多项用逗号分隔</label><input id="outputs" value="成果">
 <div id="bindingPanel" hidden><label>绑定项目资料版本</label><small>勾选后作为任务输入。下级员工领取时仍须有相应阅读权限。</small><div id="bindingPicker" class="teamChoices"></div></div>
-<label for="criteria">验收条件</label><input id="criteria" value="满足原始需求，交付内容完整可用">
+<label for="criteria">验收约定（选填）</label><textarea id="criteria" rows="3" placeholder="可直接写明约定，或引用已授权的验收说明"></textarea>
 <div class="actions"><button onclick="this.closest('dialog').close()">取消</button><button id="confirm" class="primary">确认下达</button></div></dialog>
 <dialog id="workStyle">
 <div class="between"><h2 id="workName">工作安排</h2><button class="bare" onclick="this.closest('dialog').close()">关闭 ✕</button></div>
@@ -189,7 +189,7 @@ async function act(action,payload={}){
   if(['consult','speak','archive'].includes(action)){selectedMaterials.clear();$('allowSharing').checked=false}
   if(action=='project-member'&&payload.action==='access')$('accessDialog').close();
   if(action=='speak'||action=='consult')$('text').value='';
-  if(action=='archive'){for(const id of ['text','projectId','req','goal'])$(id).value='';$('outputs').value='成果';$('criteria').value='满足原始需求，交付内容完整可用'}
+  if(action=='archive'){for(const id of ['text','projectId','req','goal','criteria'])$(id).value='';$('outputs').value='成果'}
   if(['release','revision'].includes(action))$('form').close();
   if(action=='publish-material'){for(const id of ['docTitle','category','libraryFile','docPicker'])$(id).value='';$('docAudience').value='team'}
   if(action=='project-member')$('support').value='';
@@ -289,11 +289,12 @@ function drawTraining(records,jobs){
   const sources=(t.sources||[]).map(d=>!d.url?info(d.id+'　'+d.title+'（自主归纳）'):'<p><a target="_blank" rel="noreferrer noopener" href="'+esc(d.url)+'">'+esc(d.id)+'　'+esc(d.title)+'</a></p>').join('');
   const exam=(t.exam||[]).map((q,i)=>'<div class="task"><b>案例 '+(i+1)+' · '+(q.choice===q.expected?'正确':'待纠正')+'</b>'+
    info('A　'+q.A+'\nB　'+q.B+'\n选择 '+q.choice+'　参考 '+q.expected+'\n判断　'+q.reason+'\n改法　'+q.fix+'\n参考　'+q.reference)+'</div>').join('');
-  const reviewItem=(title,v)=>'<div class="task"><b>'+esc(title)+' · '+esc(v.grade)+'</b>'+info(v.evidence+'\n改进　'+v.improvement)+'</div>';
-  const reviews=active?jobs.filter(j=>j.employment_id===t.employment&&j.self_review).map(j=>
+  const reviewItem=(title,v)=>'<div class="task"><b>'+esc(title)+(v?.grade?' · '+esc(v.grade):'')+'</b>'+
+   info(typeof v==='string'?v:[v?.evidence,v?.improvement?'改进　'+v.improvement:''].filter(Boolean).join('\n'))+'</div>';
+  const reviews=active?jobs.filter(j=>j.employment_id===t.employment&&(j.task_review||j.self_review?.length)).map(j=>
    '<details data-key="'+j.id+'"><summary>交付自评 · '+stamp(j.updated_at)+'</summary>'+
    (j.task_review?reviewItem('本次任务',j.task_review):'')+
-   j.self_review.map((v,i)=>reviewItem(book?.standards[i]?.name,v)).join('')+'</details>').join(''):'';
+   (j.self_review||[]).map((v,i)=>reviewItem(typeof v==='string'?'岗位参考':book?.standards[i]?.name,v)).join('')+'</details>').join(''):'';
   return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
    (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'所有者')+'正在等待到岗'))+
    (resumable?runtimePicker(t.id,t.title,true):'')+

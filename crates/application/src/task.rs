@@ -125,7 +125,8 @@ impl<'a> TaskService<'a> {
             return Err(TaskError::Invalid);
         }
         if p.objective.trim().is_empty()
-            || p.criteria.trim().is_empty()
+            || p.objective.contains('\0')
+            || p.criteria.contains('\0')
             || self.actor == Participant::Employee(p.candidate)
             || (p.parent.is_none() && !p.dependencies.is_empty())
         {

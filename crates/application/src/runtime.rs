@@ -25,6 +25,7 @@ pub struct Package {
     #[serde(default)]
     pub bindings: Vec<PackageBinding>,
     pub objective: String,
+    #[serde(default)]
     pub criteria: String,
     #[serde(default)]
     pub brief: Option<TaskBrief>,
@@ -77,16 +78,16 @@ impl Delegation {
         else {
             return;
         };
-        if !package.is_object() {
+        // One package with its own handoff is still a scoped assignment.
+        // Never overwrite the chosen scope or mask an unauthorized reference.
+        if !package.is_object() || package.get("brief").is_some() {
             return;
         }
         let b = &context["brief"];
-        let refs: Vec<_> = b["inputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| &f["key"])
-            .collect();
+        let Some(inputs) = b["inputs"].as_array() else {
+            return;
+        };
+        let refs: Vec<_> = inputs.iter().map(|f| &f["key"]).collect();
         package["objective"] = context["objective"].clone();
         package["criteria"] = context["criteria"].clone();
         let mut child =
@@ -101,30 +102,44 @@ impl Delegation {
         value: serde_json::Value,
         manager: EmploymentId,
         reports: &[Uuid],
-    ) -> Result<Self, &'static str> {
-        let plan: Self = serde_json::from_value(value)
-            .map_err(|_| "请只返回约定的 packages 对象，每项明确指定一个 report 或 vacancy。")?;
+    ) -> Result<Self, String> {
+        let plan: Self = serde_path_to_error::deserialize(value).map_err(|error| {
+            let path = error.path().to_string();
+            let detail = error.inner().to_string();
+            let hint = if detail.starts_with("missing field") || detail.starts_with("checks[") {
+                detail
+            } else if path.contains(".owner") {
+                "请指定一个获授权的 report 或 vacancy。".into()
+            } else {
+                "请核对该字段的交接格式。".into()
+            };
+            format!("{path} {hint}")
+        })?;
         if plan.follow_up.as_ref().is_some_and(|f| !f.valid(true)) {
-            return Err("个人计划须提供标题和有效的延时或事件。");
+            return Err("follow_up 需要标题和有效的延时或事件。".into());
         }
         if plan.packages.is_empty() {
-            return Err("必须提出至少一个可独立交付的工作包。");
+            return Err("packages 没有可派发的任务。".into());
         }
         let mut vacancies = std::collections::HashMap::new();
         let mut kinds = std::collections::HashMap::new();
         for (index, work) in plan.packages.iter().enumerate() {
+            let at = |field: &str, reason: &str| format!("packages[{index}].{field} {reason}");
             let mut seen = HashSet::new();
             if work
                 .depends_on
                 .iter()
                 .any(|&n| n >= index || !seen.insert(n))
             {
-                return Err("depends_on 只能引用前面工作包的索引，从 0 开始且不可重复。");
+                return Err(at(
+                    "depends_on",
+                    "只能引用前面工作包的索引，从 0 开始且不可重复。",
+                ));
             }
             let mut inputs = HashSet::new();
             for b in &work.bindings {
                 crate::delivery::validate_fields(&b.input, &b.output, &b.kind, &b.required_at)
-                    .map_err(|_| "bindings 的字段名、类型或阶段无效。")?;
+                    .map_err(|_| at("bindings", "请核对字段名、类型和阶段。"))?;
                 if work.brief.is_none()
                     || b.source >= index
                     || !plan.packages[b.source]
@@ -132,29 +147,38 @@ impl Delegation {
                         .as_ref()
                         .is_some_and(|s| s.outputs.contains(&b.output))
                 {
-                    return Err("绑定须有 brief，且 source 只能引用前面工作包已声明的输出。");
+                    return Err(at(
+                        "bindings",
+                        "绑定须有 brief，且 source 只能引用前面工作包已声明的输出。",
+                    ));
                 }
                 if !inputs.insert(&b.input)
                     || kinds
                         .insert((b.source, &b.output), &b.kind)
                         .is_some_and(|k| k != &b.kind)
                 {
-                    return Err("同一工作包的输入名不能重复，同一输出的绑定类型必须一致。");
+                    return Err(at(
+                        "bindings",
+                        "同一工作包的输入名不能重复，同一输出的绑定类型必须一致。",
+                    ));
                 }
             }
-            if work.objective.trim().is_empty() || work.criteria.trim().is_empty() {
-                return Err("每项须提供独立目标与验收条件。");
+            if work.objective.trim().is_empty() || work.objective.contains('\0') {
+                return Err(at("objective", "请说明工作目标。"));
+            }
+            if work.criteria.contains('\0') {
+                return Err(at("criteria", "不能含空字符。"));
             }
             match &work.owner{
                 Target::Report(id) if *id==manager.into_uuid() || !reports.contains(id)=>
-                    return Err("只能委派 direct_reports 中的任职 ID，不能分给自己。无人可用时填写 vacancy。"),
+                    return Err(at("owner.report", "只能委派 direct_reports 中的任职 ID，不能分给自己。无人可用时填写 vacancy。")),
                 Target::Vacancy(role) => {
                     if role.title().is_empty() || role.title().contains('\0')
                        || matches!(role, Vacancy::Defined(def) if !def.valid()) {
-                        return Err("请完整说明待招岗位、职责、能力要求和原因。");
+                        return Err(at("owner.vacancy", "请核对待招岗位信息。"));
                     }
                     if vacancies.insert(role.title(),role).is_some_and(|prev|prev!=role) {
-                        return Err("同名空缺的岗位说明须一致。");
+                        return Err(at("owner.vacancy", "同名空缺的岗位说明须一致。"));
                     }
                 }
                 _=>{}
@@ -166,28 +190,18 @@ impl Delegation {
     pub fn resolve_briefs(
         &self,
         parent: Option<&ResolvedBrief>,
-    ) -> Result<Vec<Option<ResolvedBrief>>, &'static str> {
-        let mut covered = HashSet::new();
-        let mut packages = HashSet::new();
+    ) -> Result<Vec<Option<ResolvedBrief>>, String> {
+        // A manager may retain inputs for integration or ask several people
+        // to do the same work independently. Validate each handoff in isolation.
         let mut result = Vec::new();
-        for package in &self.packages {
-            let brief = child_brief(parent, package.brief.as_ref())?;
-            if let Some(b) = &brief {
-                b.validate_scope(
-                    &package.objective,
-                    &package.criteria,
-                    &parent.ok_or("缺少上级任务说明")?.inputs,
-                )?;
-                let keys: Vec<_> = b.inputs.iter().map(|f| f.key.clone()).collect();
-                covered.extend(keys.iter().cloned());
-                if !packages.insert((package.objective.trim(), keys, b.outputs.clone())) {
-                    return Err("不能重复分派相同工作包。");
-                }
+        for (index, package) in self.packages.iter().enumerate() {
+            let at = |reason: &str| format!("packages[{index}].brief {reason}");
+            let brief = child_brief(parent, package.brief.as_ref()).map_err(at)?;
+            if let (Some(b), Some(parent)) = (&brief, parent) {
+                b.validate_scope(&package.objective, &package.criteria, &parent.inputs)
+                    .map_err(at)?;
             }
             result.push(brief);
-        }
-        if parent.is_some_and(|b| b.inputs.iter().any(|f| !covered.contains(&f.key))) {
-            return Err("分工遗漏了当前任务的需求片段。");
         }
         Ok(result)
     }
@@ -356,6 +370,57 @@ mod tests {
         assert!(!check(json!({"report":report})).unwrap().vacancies());
         assert!(check(json!({"vacancy":"算法工程师"})).unwrap().vacancies());
     }
+    #[test]
+    fn parallel_and_partial_assignments_preserve_the_authors_notes() {
+        use serde_json::json;
+        let manager = EmploymentId::generate();
+        let reports = [Uuid::new_v4(), Uuid::new_v4()];
+        let parent: ResolvedBrief = serde_json::from_value(json!({
+            "source":{"id":Uuid::new_v4(),"version":1},
+            "inputs":[{"key":"a","text":"原始记录"},{"key":"b","text":"上级留用"}],
+            "outputs":["定稿"],"checks":[]
+        }))
+        .unwrap();
+        let packages:Vec<_>=(0..13).map(|index|json!({
+            "owner":{"report":reports[index%2]},"objective":"独立核对相同材料",
+            "brief":{"refs":["a"],"outputs":["核对结果"],"checks":["说明背景","写下依据","说明差异","记录限制"]}
+        })).collect();
+        let validate =
+            |packages| Delegation::validate(json!({"packages":packages}), manager, &reports);
+        let plan = validate(json!(packages)).unwrap();
+        let resolved = plan.resolve_briefs(Some(&parent)).unwrap();
+        assert_eq!(
+            resolved
+                .iter()
+                .flatten()
+                .map(|b| b.checks.len())
+                .sum::<usize>(),
+            52
+        );
+        for b in resolved.iter().flatten() {
+            assert_eq!(b.inputs, parent.inputs[..1]);
+            assert_eq!(b.checks[3].text, "记录限制");
+        }
+        let mut custom = json!({"packages":[packages[0]]});
+        let context = json!({"brief":parent,"delivery_keys":["定稿"],"objective":"总目标","criteria":"最终要求"});
+        Delegation::inherit_whole(&mut custom, &context);
+        assert_eq!(custom["packages"][0], packages[0]);
+        custom["packages"][0]["brief"]["refs"] = json!(["outside"]);
+        Delegation::inherit_whole(&mut custom, &context);
+        let error = validate(custom["packages"].clone())
+            .unwrap()
+            .resolve_briefs(Some(&parent))
+            .unwrap_err();
+        assert!(error.contains("packages[0].brief"));
+        let mut invalid = packages;
+        invalid[4]["brief"]["checks"] = json!(["有效",{"wrong":"缺少说明"}]);
+        let error = validate(json!(invalid)).unwrap_err();
+        assert!(
+            error.contains("packages[4].brief.checks") && !error.contains("report"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn employees_share_slots_not_jobs() {
         let mut q = Rotation::default();

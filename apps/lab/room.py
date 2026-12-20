@@ -657,14 +657,13 @@ class Lab(CompanyLifecycle):
         self.check_dsh_gateway([self.project_lead or self.director])
         goal, requirements = b["goal"].strip(), b["requirement"].strip()
         outputs = [s.strip() for s in b["outputs"].replace("，", ",").split(",") if s.strip()]
-        if not goal or not outputs or not requirements or not b["criteria"].strip():
-            raise ValueError("请补全任务、交付项和验收条件")
+        criteria = b.get("criteria", "")
+        if not goal or not outputs or not requirements:
+            raise ValueError("请补全任务、需求和交付项")
         if len(set(outputs)) != len(outputs):
             raise ValueError("交付项不可重复。")
-        if len(goal) + len(b["criteria"]) > 2048:
-            raise ValueError("任务名称与基础验收条件合计最多 2048 字，工程细则请拆入需求正文或交付项。")
-        if len(outputs) > 256 or sum(map(len, outputs)) > 16384:
-            raise ValueError("交付项数量最多 256 项且合计最多 16384 字，大型工程请改用目录清单交付。")
+        if len(outputs) > 256 or len(goal) + len(criteria) + sum(map(len, outputs)) > 18432:
+            raise ValueError("交付项最多 256 项，连同任务名称和验收约定合计最多 18432 字。可按目录交接。")
         fragments = [{"key": f"part{i}", "text": s.strip()} for i, s in enumerate(requirements.splitlines()) if s.strip()]
         library = (self.team() or {}).get("library", [])
         bound = materials.select_materials(b.get("materials", []), library)
@@ -675,7 +674,7 @@ class Lab(CompanyLifecycle):
                   "label": m["title"][:180] + " v" + str(m["revision"])} for m in bound]
         if revision:
             result = self.api(self.team_path() + "/iterations", dict(action="revision", root=self.root,
-                expected=b["expected"], objective=goal, criteria=b["criteria"], reason=b["reason"],
+                expected=b["expected"], objective=goal, criteria=criteria, reason=b["reason"],
                 requirement=dict(content=requirements, fragments=fragments),
                 brief=dict(outputs=outputs, spec_refs=specs, refs=[f["key"] for f in fragments])))
             self.root, self.requirement = result["id"], requirements
@@ -685,7 +684,7 @@ class Lab(CompanyLifecycle):
         self.api(f"/owner/v1/requirements/{source['id']}/versions/1",
                  {"content": requirements, "fragments": fragments}, "PUT")
         self.root = self.api("/owner/v1/tasks", {"candidate": lead, "autonomous": True,
-            "objective": goal, "criteria": b["criteria"], "brief": {"source": source, "outputs": outputs, "spec_refs": specs,
+            "objective": goal, "criteria": criteria, "brief": {"source": source, "outputs": outputs, "spec_refs": specs,
             "refs": [f["key"] for f in fragments]}})["id"]
         self.requirement = requirements
         self.phase = "running"

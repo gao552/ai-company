@@ -131,7 +131,8 @@ impl Task {
                         && self.assignee == Some(candidate)
                         && self.candidate.is_none()))
                 && !objective.trim().is_empty()
-                && !criteria.trim().is_empty()
+                && !objective.contains('\0')
+                && !criteria.contains('\0')
                 && self.reviewer != Participant::Employee(candidate) =>
             {
                 if active {

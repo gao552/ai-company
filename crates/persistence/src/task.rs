@@ -541,23 +541,6 @@ impl TaskStore for Database {
         }
         if submitting {
             crate::delivery::validate_submission(&mut tx, id.into_uuid(), &outputs).await?;
-
-            // Manual delegation is incremental. Check coverage once all
-            // children have been accepted, before committing parent delivery.
-            let missing: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                SELECT 1 FROM tasks p, jsonb_array_elements(p.brief->'inputs') f
-                WHERE p.id=$1 AND EXISTS (SELECT 1 FROM tasks WHERE parent_id=p.id)
-                AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id=p.id
-                    AND (c.brief->'inputs') @> jsonb_build_array(f)))",
-            )
-            .bind(id.into_uuid())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_error)?;
-            if missing {
-                return Err(TaskError::Unfinished);
-            }
         }
         if let Some(next) = task
             .candidate

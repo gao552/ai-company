@@ -9,6 +9,7 @@ thiserror.workspace = true
 ai-company-domain = { path = "../domain" }
 uuid = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
+serde_path_to_error = "0.1"
 chrono = { workspace = true, features = ["serde"] }
 serde.workspace = true
 base64 = "0.22"

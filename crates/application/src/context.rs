@@ -6,13 +6,10 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-/// Tier 1: concise narrative summary (`objective` + `criteria`).
-pub const CORE_BRIEF_CHAR_LIMIT: usize = 2048;
-/// Tier 2: structured engineering deliverables (`outputs`) and technical checks (`checks`).
-pub const STRUCTURED_BRIEF_CHAR_LIMIT: usize = 16_384;
+/// One transport budget, independent of how the author divides up their notes.
+pub const BRIEF_CHAR_LIMIT: usize = 2_048 + 16_384;
 pub const MAX_BRIEF_OUTPUTS: usize = 256;
-pub const MAX_BRIEF_CHECKS: usize = 128;
-/// Tier 3: external typed engineering references (`spec_refs`), outside Tier 1/2 char limits.
+/// External references are validated independently of the text budget.
 pub const MAX_BRIEF_SPEC_REFS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,17 +53,21 @@ impl Requirement {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
+    #[default]
+    Unspecified,
     Technical,
     Meeting,
     Manager,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
+    #[default]
+    Unspecified,
     Required,
     Preferred,
 }
@@ -75,8 +76,37 @@ pub enum Level {
 #[serde(deny_unknown_fields)]
 pub struct Criterion {
     pub text: String,
+    #[serde(default)]
     pub origin: Origin,
+    #[serde(default)]
     pub level: Level,
+}
+
+// Keep existing structured records readable. Plain notes carry neither a
+// fabricated author nor an implicit mandatory/optional ranking.
+fn notes<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Criterion>, D::Error> {
+    let raw = Value::deserialize(de)?;
+    let values = match raw {
+        Value::Array(items) => items,
+        Value::Null => return Ok(Vec::new()),
+        item => vec![item],
+    };
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| match value {
+            Value::String(text) => Ok(Criterion {
+                text,
+                origin: Origin::Unspecified,
+                level: Level::Unspecified,
+            }),
+            other => serde_json::from_value(other).map_err(|_| {
+                serde::de::Error::custom(format!(
+                    "checks[{index}] 请直接填写文字，或沿用带 text 的检查项。"
+                ))
+            }),
+        })
+        .collect()
 }
 
 /// Compact typed reference attached to an engineering `brief` (Tier 3) so large
@@ -124,9 +154,10 @@ impl BriefRef {
 pub struct TaskBrief {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    #[serde(default)]
     pub refs: Vec<String>,
     pub outputs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "notes")]
     pub checks: Vec<Criterion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_refs: Vec<BriefRef>,
@@ -143,11 +174,6 @@ pub struct ResolvedBrief {
 }
 
 impl ResolvedBrief {
-    // Tiered scope validation:
-    // - Tier 1 (`objective` + `criteria`): concise summary <= 2048 chars.
-    // - Tier 2 (`outputs` + `checks`): structured engineering list <= 16384 chars.
-    // - Tier 3 (`spec_refs`): external artifact/manifest/git_ref/file references
-    //   (never consume Tier 1/2 char limits).
     // Original requirement fragments (`inputs`) never count against any allowance
     // and are never truncated; excluded fragments must never be copied verbatim.
     pub fn validate_scope(
@@ -156,21 +182,23 @@ impl ResolvedBrief {
         criteria: &str,
         available: &[Fragment],
     ) -> Result<(), &'static str> {
-        let core_chars = objective.chars().count() + criteria.chars().count();
-        if core_chars > CORE_BRIEF_CHAR_LIMIT {
-            return Err("目标与基础验收条件合计不能超过 2048 个字符，请精简摘要并将工程细则拆入交付项、补充检查或 spec_refs 引用。");
+        if self.outputs.len() > MAX_BRIEF_OUTPUTS {
+            return Err("交付项数量超出上限，可按目录交接。");
         }
-        if self.outputs.len() > MAX_BRIEF_OUTPUTS || self.checks.len() > MAX_BRIEF_CHECKS {
-            return Err("交付项或补充验收条件数量超出上限，请使用目录清单或 spec_refs 引用。");
-        }
-        let structured_chars: usize = self
-            .outputs
-            .iter()
-            .map(|s| s.chars().count())
-            .chain(self.checks.iter().map(|c| c.text.chars().count()))
-            .sum();
-        if structured_chars > STRUCTURED_BRIEF_CHAR_LIMIT {
-            return Err("交付项与补充验收条件合计不能超过 16384 个字符，大型工程规范请改用 spec_refs 引用。");
+        let size = objective.chars().count()
+            + criteria.chars().count()
+            + self
+                .outputs
+                .iter()
+                .map(|s| s.chars().count())
+                .sum::<usize>()
+            + self
+                .checks
+                .iter()
+                .map(|c| c.text.chars().count())
+                .sum::<usize>();
+        if size > BRIEF_CHAR_LIMIT {
+            return Err("工作说明与交付项合计超过 18432 字，可引用已授权的资料。");
         }
         if self.spec_refs.len() > MAX_BRIEF_SPEC_REFS || !valid_spec_refs(&self.spec_refs) {
             return Err("spec_refs 引用格式无效、重复或超过数量上限。");
@@ -182,6 +210,9 @@ impl ResolvedBrief {
             .chain(self.checks.iter().map(|c| c.text.as_str()))
             .chain(self.spec_refs.iter().filter_map(|r| r.label.as_deref()))
             .collect();
+        if additions.iter().any(|s| s.contains('\0')) {
+            return Err("工作说明与交付项不能含空字符。");
+        }
         for f in available {
             if !self.inputs.contains(f) && additions.iter().any(|s| s.contains(&f.text)) {
                 return Err("不能在工作说明中复制未选择的需求片段。");
@@ -211,15 +242,25 @@ impl TaskBrief {
         source: &Source,
         available: &[Fragment],
     ) -> Result<ResolvedBrief, &'static str> {
-        if !distinct(&self.refs)
-            || !distinct(&self.outputs)
-            || self.outputs.len() > MAX_BRIEF_OUTPUTS
-            || self.checks.len() > MAX_BRIEF_CHECKS
-            || self.checks.iter().any(|c| c.text.trim().is_empty())
-            || self.spec_refs.len() > MAX_BRIEF_SPEC_REFS
-            || !valid_spec_refs(&self.spec_refs)
-        {
-            return Err("需求引用、交付项、补充检查或 spec_refs 无效、重复或超限。");
+        if self.refs.is_empty() {
+            return Err("请指定根任务的需求片段。");
+        }
+        self.resolve_selected(source, available)
+    }
+
+    fn resolve_selected(
+        &self,
+        source: &Source,
+        available: &[Fragment],
+    ) -> Result<ResolvedBrief, &'static str> {
+        if !self.refs.is_empty() && !distinct(&self.refs) {
+            return Err("refs 中不能有空白或重复的片段键。");
+        }
+        if !distinct(&self.outputs) || self.outputs.len() > MAX_BRIEF_OUTPUTS {
+            return Err("outputs 需要可区分的交付项名称，可用一个名称交接整个目录。");
+        }
+        if self.spec_refs.len() > MAX_BRIEF_SPEC_REFS || !valid_spec_refs(&self.spec_refs) {
+            return Err("spec_refs 引用无效、重复或超限。");
         }
         let keys: HashSet<_> = self.refs.iter().collect();
         let inputs: Vec<_> = available
@@ -234,7 +275,12 @@ impl TaskBrief {
             source: source.clone(),
             inputs,
             outputs: self.outputs.clone(),
-            checks: self.checks.clone(),
+            checks: self
+                .checks
+                .iter()
+                .filter(|c| !c.text.trim().is_empty())
+                .cloned()
+                .collect(),
             spec_refs: self.spec_refs.clone(),
         })
     }
@@ -247,7 +293,7 @@ pub fn child_brief(
     match (parent, child) {
         (None, None) => Ok(None),
         (Some(p), Some(c)) if c.source.is_none() => {
-            let mut resolved = c.resolve(&p.source, &p.inputs)?;
+            let mut resolved = c.resolve_selected(&p.source, &p.inputs)?;
             let mut selected = Vec::new();
             for r in &resolved.spec_refs {
                 if r.kind == "project_material" {
@@ -259,8 +305,9 @@ pub fn child_brief(
                     selected.push(original.clone());
                 }
             }
-            // Omission inherits the pinned set. A package may explicitly narrow it.
-            if selected.is_empty() {
+            // Preserve pinned materials for delegated fragments. A package
+            // without fragments gets only explicitly selected materials.
+            if selected.is_empty() && !c.refs.is_empty() {
                 selected.extend(
                     p.spec_refs
                         .iter()
@@ -300,10 +347,14 @@ impl ContextBuilder {
         let mut lines = vec![objective.to_owned()];
         lines.extend(brief.inputs.iter().map(|f| f.text.clone()));
         lines.push(format!("交付要求：{}", brief.outputs.join("、")));
-        lines.push(format!("验收条件：{criteria}"));
+        if !criteria.trim().is_empty() {
+            lines.push(format!("验收条件：{criteria}"));
+        }
         for check in &brief.checks {
-            if matches!(check.level, Level::Required) {
-                lines.push(check.text.clone());
+            match check.level {
+                Level::Required => lines.push(check.text.clone()),
+                Level::Unspecified => lines.push(format!("补充说明：{}", check.text)),
+                Level::Preferred => {}
             }
         }
         if !brief.spec_refs.is_empty() {
@@ -394,7 +445,7 @@ impl ContextBuilder {
         }
         Some(ModelInput {
             system: if snapshot.delivery_keys.is_some() {
-                r#"独立完成任务并自检。交付文件用交付项原名作为相对路径，系统仅提交同名文件（二进制、大文件或目录清单由系统自动转为带校验值的制品/清单引用，无需内联二进制正文）。所有非文件交付项都必须在最终 JSON 的 outputs 中按原名填写文本、整数或约定引用对象，包括要求交付的说明。progress 只写进度摘要，不能替代交付项。返回格式 {"progress":"已完成","outputs":{"交付项原名":"实际内容"}}，草稿不用提交。确实缺少必要输入且无法继续时，返回 {"action":"block","progress":"需要负责人解决的具体问题"}，无需轮询。"#
+                r#"自主选择工作和自检方法。按约定的交付项原名交接，交付项可代表整个目录。若环境提供工作区提交方式，按该方式指定文件或目录路径。自动提取文件时使用交付项同名的相对路径。其他交付项在最终 JSON 的 outputs 中按原名填写文本、整数或约定的引用对象。progress 只写进度摘要，不能替代交付项。返回格式 {"progress":"已完成","outputs":{"交付项原名":"实际内容"}}，草稿不用提交。确实缺少必要输入且无法继续时，返回 {"action":"block","progress":"需要负责人解决的具体问题"}，无需轮询。"#
             } else {
                 "独立完成以下任务，自主选择方法并自检。不得声称执行未提供的工具。"
             },
@@ -440,6 +491,9 @@ mod tests {
             .is_err());
         assert!(child
             .validate_scope("画图", &"文".repeat(2048), &full.inputs)
+            .is_ok());
+        assert!(child
+            .validate_scope("画图", &"文".repeat(BRIEF_CHAR_LIMIT), &full.inputs)
             .is_err());
     }
 
@@ -529,10 +583,44 @@ mod tests {
             .validate_scope("完成关卡", "通过校验", &original)
             .is_err());
 
-        // Tier 1 core summary > 2048 MUST still be blocked!
+        // Long natural-language notes may use the same space as structured notes.
         assert!(resolved
             .validate_scope(&"摘".repeat(1500), &"验".repeat(600), &original)
-            .is_err());
+            .is_ok());
+    }
+
+    #[test]
+    fn free_form_checks_are_scoped_and_round_trip_without_an_invented_rank() {
+        let parent = ResolvedBrief {
+            source: Source::initial(),
+            inputs: vec![Fragment {
+                key: "internal".into(),
+                text: "上级留用的原文".into(),
+            }],
+            outputs: vec!["整合版".into()],
+            spec_refs: vec![BriefRef {
+                kind: "project_material".into(),
+                id: Uuid::new_v4().to_string(),
+                label: None,
+                sha256: None,
+            }],
+            checks: vec![],
+        };
+        let parse = |notes: Value| {
+            let child: TaskBrief =
+                serde_json::from_value(json!({"outputs":["资料目录"],"checks":notes})).unwrap();
+            child_brief(Some(&parent), Some(&child)).unwrap().unwrap()
+        };
+        let free = parse(json!(["沿用双方约定",{"text":"附原始说明"}]));
+        assert!(free.inputs.is_empty() && free.spec_refs.is_empty());
+        assert!(matches!(free.checks[0].level, Level::Unspecified));
+        assert!(matches!(free.checks[0].origin, Origin::Unspecified));
+        let saved: ResolvedBrief = serde_json::from_value(json!(free)).unwrap();
+        let prompt = ContextBuilder::execution("整理", "", &saved);
+        assert!(prompt.contains("附原始说明") && prompt.contains("沿用双方约定"));
+        assert!(!prompt.contains("验收条件") && !prompt.contains("上级留用"));
+        let leaked = parse(json!("逐字复制上级留用的原文"));
+        assert!(leaked.validate_scope("整理", "", &parent.inputs).is_err());
     }
 
     #[test]

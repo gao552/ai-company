@@ -54,10 +54,9 @@ class TrainingTest(unittest.TestCase):
                         "verification": dict(method="抽查", outcome="passed", evidence="抽查内容完整")}
             if "standards" in x:
                 reviews.append(x)
-                grade = "未达标" if len(reviews) == 1 else "达标"
-                return {"task": dict(grade=grade, evidence="按本次交付条件核对结果", improvement="可补充方案说明"),
-                        "items": [dict(grade="不适用", evidence="本次只要求提出方案，尚未实施",
-                                       improvement="实施时再核查") for _ in x["standards"]]}
+                if len(reviews) == 1:
+                    return {"decision":"revise", "task":"需补充方案说明"}
+                return {"decision":"submit", "task":"已核对方案", "role":"实测留到实施阶段"}
             if "readings" in x:
                 return dict(purpose="专业岗位", concepts="核心知识", standards=[
                     dict(name=f"维度{i}", good="正例", bad="反例", check="可观察检查", source=1+i%2) for i in range(3)])
@@ -75,7 +74,7 @@ class TrainingTest(unittest.TestCase):
                 owner = {"report": reports[0]["id"]} if reports else {"vacancy": "概念设计师"}
                 return {"packages": [{"owner": owner}]}
             if x["purpose"] == "review":
-                return {"action":"approve", "progress":"验收通过"}
+                return {"action":"approve"}
             return {"action":"done", "progress":"讨论完成"}
 
         class Gateway(BaseHTTPRequestHandler):
@@ -122,7 +121,7 @@ class TrainingTest(unittest.TestCase):
             reference=lab.upload(room.materials.prepare("通用参考.md","可交接资料".encode(),lab.projects_root()))
             library=lab.command("/publish-material",dict(title="规范",category="参考",material=reference["id"]))
             self.assertEqual(library["team"]["library"][0]["revision"],1)
-            lab.release(dict(goal="设计", requirement="给出方案", outputs="answer", criteria="明确",
+            lab.release(dict(goal="设计", requirement="给出方案", outputs="answer",
                              materials=[reference["id"]]))
             req = wait_for(lambda s: s["requests"])["requests"][0]
             approve = dict(id=req["id"],action="fulfill")
@@ -189,13 +188,14 @@ class TrainingTest(unittest.TestCase):
                     self.assertEqual(m["department_id"], members[m["reports_to"]]["department_id"])
             self.assertEqual(reviews[0]["evidence"]["outputs_summary"],{"answer":"示例结果"})
             self.assertEqual(reviews[0]["deliverables"], ["answer"])
-            self.assertIn("明确", reviews[0]["requirements"])
+            self.assertIn("给出方案", reviews[0]["requirements"])
+            self.assertNotIn("验收条件：", reviews[0]["requirements"])
             reviewed = next(j for j in state["jobs"] if j["self_review"])
-            self.assertEqual(reviewed["task_review"]["grade"], "达标")
-            self.assertEqual([v["grade"] for v in reviewed["self_review"]], ["不适用"] * 3)
+            self.assertEqual(reviewed["task_review"], "已核对方案")
+            self.assertEqual(reviewed["self_review"], ["实测留到实施阶段"])
             self.assertEqual(len(reviews), 2)
             self.assertIn("所有者已确认完成", executions[1])
-            self.assertIn("岗位自评未通过", executions[2])
+            self.assertIn("需补充方案说明", executions[2])
             self.assertEqual(len(executions), 3)
             # Finishing the first project must leave the company and the new hire intact.
             state = wait_for(lambda s:any(t["id"]==lab.root and t["state"]=="submitted" for t in s["tasks"]))

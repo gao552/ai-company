@@ -216,7 +216,7 @@ impl Settings {
                 system.push_str(r#" 可用 {"action":"report_issue","description":"本任务发现的问题","progress":"当前进度"} 登记问题。"#);
             }
             if actions.contains(&"append_task") {
-                system.push_str(r#" 需要追加直属工作时可用 {"action":"append_task","work":{"employee":"direct_reports 中的任职 UUID","objective":"目标","criteria":"标准","brief":{"refs":["本任务的片段键"],"outputs":["交付项"]},"dependencies":[]},"progress":"当前进度"}。dependencies 只能列出已存在的同级任务 UUID。可在 work 中加 bindings 引用已验收的同级成果，每项含 expected（从 1 按顺序递增）、source（任务 UUID）、output、input、kind、required_at。"#);
+                system.push_str(r#" 需要追加直属工作时可用 {"action":"append_task","work":{"employee":"direct_reports 中的任职 UUID","objective":"目标","brief":{"outputs":["交付项"]}},"progress":"当前进度"}。可在 work 中写自由文本 criteria、同级前置任务 UUID 数组 dependencies，在 brief.refs 中选择要交给对方的需求片段键。可加 bindings 引用已验收的同级成果，每项含 expected（从 1 按顺序递增）、source（任务 UUID）、output、input、kind、required_at。"#);
             }
             if actions.contains(&"request_support") {
                 system.push_str(r#" 可向一人或多人请求限时协助 {"action":"request_support","recipients":["同事任职 UUID"],"topic":"对方可见的具体问题","minutes":30,"progress":"本人私有进度"}。minutes 为自行确定的等待分钟数，可附本人有权分享的 materials。回复、婉拒或到期后恢复，结果见 support。协助不改变任务归属。"#);
@@ -299,11 +299,11 @@ minutes 是启动会记录，原任务约定和权限不变。
 每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":{"role_title":"岗位名","responsibilities":"主要职责","skills_required":"能力要求","reason":"招聘原因"}}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
 有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序，不传值，不妨碍提前规划和招聘。
 有 brief 且跨包需要传值时，在下游包写 "bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]。source 是前面包的索引，output 必须列在该包 brief.outputs 中，input 只用英文字母、数字、下划线。kind 支持 integer、text、artifact（单文件/二进制制品引用）、git_ref（分支提交引用）或 manifest（完整目录快照引用）。执行必须拿到值用 execute，整合才需要用 integrate（整数可先留 {{number}} 并行制作），仅传值无需另加 depends_on。下游只引用自身工作所需的原文。
-若 assignment 中有 brief，文件交付项必须沿用需求中的完整文件名（含扩展名），不得把文件名改成字段别名。每包还须包含 "brief":{"refs":["当前 inputs 的 key"],"outputs":["交付项"],"checks":[]}。只引用本包必要的原文，合起来覆盖全部输入，不指定 source。目标与 criteria 应在授权范围内。无 brief 时不添加该字段。
-返回示例（无 brief） {"packages":[{"owner":{"vacancy":{"role_title":"岗位名","responsibilities":"主要职责","skills_required":"能力要求","reason":"招聘原因"}},"objective":"独立交付目标及接口","criteria":"验收条件"}]}，不要输出 action、progress、额外说明或代码围栏。"#,
+分工方式和验收办法由你与团队决定。可以自行保留部分要求用于整合，也可以让多人独立完成相同目标。父任务的要求仍须履行。每包写 owner 和 objective。criteria 可选，可用自然语言说明验收约定。
+若 assignment 有 brief，按需分派的示例为 {"packages":[{"owner":{"report":"任职 UUID"},"objective":"工作目标","brief":{"outputs":["成果"]}}]}。交付项可代表整个目录，实际路径在交付时指定。要传递原文时用 brief.refs 列出当前 inputs 中的键，省略则不传原文。不能指定 source 或复制未选原文。brief.checks 可省略，也可用文字或文字列表说明。无 brief 时不添加该字段。只返回单个分工对象。"#,
             "execute"=>"你负责执行已接受的任务。等待输入可用 wait。",
             "unblock"=>"你是直接负责人，当前处理下属上报的阻塞。",
-            "review"=>"你是本项交付的直接验收人，按交付约定验收。验收阶段只读。",
+            "review"=>"你是本项交付的直接验收人。依据任务约定，自主决定检查方法、判断证据并作出验收决定。验收阶段只读。",
             "reflect"=>"仅总结本人已验收工作的可复用经验，避免复述交付全文，不修改交付物。",
             "integrate"=>"你负责整合已验收成果，提交范围以任务约定为准。",
             _=>anyhow::bail!("unknown work scope"),
@@ -320,7 +320,7 @@ minutes 是启动会记录，原任务约定和权限不变。
         } else if job.purpose == "unblock" {
             r#"返回 {"action":"resolve","progress":"具体答复"} 或 {"action":"wait","progress":"待解决事项"}。"#
         } else if autonomous && job.purpose == "review" {
-            r#"可用的验收材料包括变更、清单、日志与预览。整合阶段的预留字段由系统填入。仅返回 {"action":"approve","progress":"验收依据"} 或 {"action":"return","progress":"具体整改要求"}。"#
+            r#"整合阶段的预留字段由系统填入。接受时返回 {"action":"approve"}，可附 progress 记录依据。退回时返回 {"action":"return","progress":"交给对方的反馈"}。"#
         } else if autonomous && job.purpose == "integrate" && eng_integrate {
             r#"可以在工作区检查已验收的各项输入，自行整合、处理冲突并按任务约定验证成果。按 delivery_keys 提交最终引用对象（git_ref/manifest/artifact）或文本/整数：仅返回 {"action":"done","progress":"整合与校验说明","outputs":{"交付项":...}}；若存在无法自动消解的冲突或交付缺陷，返回 {"action":"wait","progress":"需退回修复的具体冲突或缺陷"}。"#
         } else if autonomous && job.purpose == "integrate" {
@@ -692,7 +692,7 @@ minutes 是启动会记录，原任务约定和权限不变。
         if !bundle.preview_files.is_empty() {
             note.push_str("\n已附带预览图（同时保存在 ");
             note.push_str(&bundle.preview_files.join("、"));
-            note.push_str("），请结合提交 diff、目录清单、已提交的验证记录与预览核对验收条件，仅因影响交付的具体缺陷退回。");
+            note.push_str("）。请根据本次约定自行选择核对方法和所需证据。");
         } else if bundle.is_engineering_delivery {
             note.push_str("\n请依据已有材料核对任务约定，未提供的验证记录不能视为已通过。");
         }
@@ -1868,7 +1868,7 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
                 step.progress = value.to_string();
             }
             Err(reason) => {
-                if job.steps == 0 {
+                if !job.progress.starts_with("分工方案未通过校验。") {
                     step.outcome = Outcome::Continue;
                 }
                 step.progress = format!("分工方案未通过校验。{reason}");

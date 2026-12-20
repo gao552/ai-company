@@ -83,11 +83,17 @@ async fn migration_is_repeatable_and_enforces_constraints() {
     async fn check(db: &Database) {
         db.migrate(MIGRATIONS).await.unwrap();
         let pool = db.pool();
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
-            .fetch_one(pool)
+        let applied: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM _sqlx_migrations WHERE success ORDER BY version",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let migrations = sqlx::migrate::Migrator::new(std::path::Path::new(MIGRATIONS))
             .await
             .unwrap();
-        assert_eq!(count, 38);
+        let expected: Vec<_> = migrations.iter().map(|m| m.version).collect();
+        assert_eq!(applied, expected);
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_tables
             WHERE schemaname=current_schema() AND tablename <> '_sqlx_migrations'",

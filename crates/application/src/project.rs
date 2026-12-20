@@ -126,6 +126,7 @@ impl Publication {
 pub struct ExtraWork {
     pub employee: Uuid,
     pub objective: String,
+    #[serde(default)]
     pub criteria: String,
     pub brief: crate::context::TaskBrief,
     #[serde(default)]

@@ -91,7 +91,11 @@ async fn delegate(
                     .entry(role.title())
                     .or_insert_with(|| (role, Vec::new()))
                     .1
-                    .push(format!("{} — {}", package.objective, package.criteria));
+                    .push(if package.criteria.trim().is_empty() {
+                        package.objective.clone()
+                    } else {
+                        format!("{} — {}", package.objective, package.criteria)
+                    });
             }
         }
         for (role, (vacancy, work)) in roles {

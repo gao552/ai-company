@@ -470,6 +470,7 @@ struct SubtaskBody {
     brief: Option<TaskBrief>,
     candidate: Uuid,
     objective: String,
+    #[serde(default)]
     criteria: String,
     #[serde(default)]
     dependencies: Vec<Uuid>,
@@ -1424,6 +1425,7 @@ struct OwnerProposeBody {
     brief: Option<TaskBrief>,
     candidate: Uuid,
     objective: String,
+    #[serde(default)]
     criteria: String,
 }
 

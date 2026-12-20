@@ -175,19 +175,27 @@ impl Database {
                 let summary = data["progress"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or(TaskError::Invalid)?
-                    .to_owned();
+                    .map(str::to_owned)
+                    .ok_or(TaskError::Invalid);
                 if purpose == "unblock" && data["action"] == "resolve" {
-                    Action::Resolve(summary)
+                    Action::Resolve(summary?)
                 } else if purpose == "execute" && data["action"] == "block" {
-                    Action::Block(summary)
+                    Action::Block(summary?)
                 } else if purpose == "review" {
+                    if !data.as_object().is_some_and(|fields| {
+                        fields.keys().all(|k| matches!(k.as_str(), "action" | "progress"))
+                    }) {
+                        return Err(TaskError::Invalid);
+                    }
                     match data["action"].as_str() {
-                        Some("approve") => Action::Approve,
-                        Some("return") => Action::Return(summary),
+                        Some("approve") if data.get("progress").is_none() || summary.is_ok() => {
+                            Action::Approve
+                        }
+                        Some("return") => Action::Return(summary?),
                         _ => return Err(TaskError::Invalid),
                     }
                 } else {
+                    let summary = summary?;
                     if purpose=="execute" && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM resolved_inputs WHERE target=$1 AND value IS NULL)")
                         .bind(id.into_uuid()).fetch_one(self.pool()).await.map_err(db_error)? {
                         return Ok(());
