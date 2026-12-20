@@ -698,6 +698,93 @@ async fn immutable_requirement_versions_and_manual_brief_scope() {
 }
 
 #[tokio::test]
+async fn introduction_is_self_authored_and_follows_the_person() {
+    use super::employees::{profile, setup};
+    use ai_company_application::{
+        employee::{EmployeeCredentialStore, EmployeeToolError},
+        organization::Assignment,
+        work_profile::ProfileStore,
+    };
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let assignment = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (agent, first) = org.hire(profile("张三"), assignment).await.unwrap();
+        let id = first.snapshot().id;
+        let owner = org.company().await.unwrap().owner_id;
+        let me = Client {
+            app: ai_company_api::employee_tools(Arc::new(db.clone())),
+            token: db.issue_employee_token(owner, id, 3600).await.unwrap(),
+        };
+        let path = "/employee/v1/me/introduction";
+        let update = async |body, status| me.request("PUT", path, "", None, body, status).await;
+        let initial = me.get("/employee/v1/me").await;
+        assert_eq!(initial["introduction_version"], 0);
+        assert_eq!(initial["introduction"], "");
+        let draft = json!({"expected":0, "introduction":"  Blender 建模  "});
+        let mut forged = draft.clone();
+        forged["employment_id"] = json!(boss.into_uuid());
+        update(forged, 422).await;
+        update(json!({"expected":0,"introduction":"灯".repeat(321)}), 422).await;
+        update(json!({"expected":1,"introduction":"提前覆盖"}), 409).await;
+        assert_eq!(update(draft.clone(), 200).await["introduction_version"], 1);
+        update(draft, 409).await;
+        assert_eq!(
+            me.get("/employee/v1/me").await["introduction"],
+            "Blender 建模"
+        );
+        assert_eq!(db.work_profile(boss).await.unwrap()["introduction"], "");
+        assert_eq!(org.employee(agent.id).await.unwrap().agent, agent);
+
+        org.end_employment(id, 1).await.unwrap();
+        let current = org
+            .rehire(agent.id, assignment)
+            .await
+            .unwrap()
+            .snapshot()
+            .id;
+        update(json!({"expected":1,"introduction":"旧凭证"}), 401).await;
+        assert!(db.update_introduction(id, 1, "旧任职").await.is_err());
+        assert_eq!(
+            db.work_profile(current).await.unwrap()["introduction"],
+            "Blender 建模"
+        );
+        let revisions = tokio::join!(
+            db.update_introduction(current, 1, "灯光"),
+            db.update_introduction(current, 1, "外观")
+        );
+        assert!(matches!(
+            revisions,
+            (Ok(2), Err(EmployeeToolError::Conflict)) | (Err(EmployeeToolError::Conflict), Ok(2))
+        ));
+        assert_eq!(db.update_introduction(current, 2, "").await.unwrap(), 3);
+        assert!(db.update_introduction(current, 0, "旧草稿").await.is_err());
+        let cleared = db.work_profile(current).await.unwrap();
+        assert_eq!(cleared["introduction_version"], 3);
+        assert_eq!(cleared["introduction"], "");
+        let audit: Vec<Value> = sqlx::query_scalar(
+            "SELECT after FROM audit_records WHERE action='introduction.update'
+             AND actor_agent_id=$1 AND target_id=$1 ORDER BY (after->>'version')::int",
+        )
+        .bind(agent.id.into_uuid())
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            audit,
+            [
+                json!({"version":1}),
+                json!({"version":2}),
+                json!({"version":3})
+            ]
+        );
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn duties_and_initiative_use_different_scopes() {
     async fn check(db: &Database) {
         let store = Arc::new(db.clone());

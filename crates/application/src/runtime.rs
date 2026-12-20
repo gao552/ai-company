@@ -253,7 +253,7 @@ impl Work<'_> {
 
 pub struct Job {
     pub images: Vec<crate::material::Preview>,
-    /// Public directory and project-scoped decisions. Never a source of file permissions.
+    /// Employee-only context, including any personal notes. Never a source of permissions.
     pub coordination: Option<serde_json::Value>,
     pub id: Uuid,
     pub employment: EmploymentId,
@@ -263,6 +263,81 @@ pub struct Job {
     pub progress: String,
     pub purpose: String,
     pub steps: i64,
+}
+
+impl Job {
+    /// The directory is for contacting people, including those who cannot be assigned
+    /// work. Page it independently so it cannot reintroduce the full staff list.
+    pub fn attach_team(&mut self, team: serde_json::Value) {
+        use serde_json::{json, Value};
+        const PAGE: usize = 6;
+        let Some(data) = &mut self.coordination else {
+            return;
+        };
+        let query = team["query"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let offset = team["offset"].as_u64().unwrap_or_default() as usize;
+        if let Some(people) = data["colleagues"].as_array_mut() {
+            let mut matches = people.iter().filter(|person| {
+                if team["employee"].is_string() {
+                    return person["id"] == team["employee"];
+                }
+                query.is_empty()
+                    || ["name", "position", "department"].iter().any(|key| {
+                        person[*key]
+                            .as_str()
+                            .is_some_and(|s| s.to_lowercase().contains(&query))
+                    })
+            });
+            let page: Vec<_> = matches.by_ref().skip(offset).take(PAGE).cloned().collect();
+            let more = matches.next().is_some();
+            *people = page;
+            data["directory"] = json!({"offset":offset, "has_more":more});
+        }
+        if data["project"]["members"]
+            .as_array()
+            .is_some_and(|v| v.len() > PAGE)
+        {
+            let mut visible = vec![json!(self.employment.into_uuid())];
+            for list in [&data["colleagues"], &team["members"]] {
+                visible.extend(
+                    list.as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|person| person["id"].clone()),
+                );
+            }
+            if let Some(ids) = data["project"]["members"].as_array_mut() {
+                let count = ids.len();
+                ids.retain(|id| visible.contains(id));
+                data["project"]["member_count"] = Value::from(count);
+            }
+        }
+        data["team"] = team;
+    }
+
+    /// Keep the complete roster for validating a plan assembled across pages.
+    /// Only the current page travels with a model prompt or employee API response.
+    pub fn assignment_for_employee(&self) -> std::borrow::Cow<'_, str> {
+        let Some(page) = self
+            .coordination
+            .as_ref()
+            .and_then(|c| c["team"]["members"].as_array())
+        else {
+            return self.prompt.as_str().into();
+        };
+        let Ok(mut assignment) = serde_json::from_str::<serde_json::Value>(&self.prompt) else {
+            return self.prompt.as_str().into();
+        };
+        if let Some(reports) = assignment["direct_reports"].as_array_mut() {
+            reports.retain(|r| page.iter().any(|person| person["id"] == r["id"]));
+            return assignment.to_string().into();
+        }
+        self.prompt.as_str().into()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

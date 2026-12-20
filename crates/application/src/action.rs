@@ -65,6 +65,25 @@ pub enum GoalSource {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
+    UpdateIntroduction {
+        introduction: String,
+        expected: i32,
+        progress: String,
+    },
+    RecallTeam {
+        #[serde(default)]
+        query: String,
+        employee: Option<Uuid>,
+        #[serde(default)]
+        offset: u32,
+        progress: String,
+    },
+    RememberColleague {
+        employee: Uuid,
+        expected: i32,
+        note: String,
+        progress: String,
+    },
     RequestHire {
         role: crate::employee::RoleDefinition,
     },
@@ -135,6 +154,23 @@ pub enum Coordination {
     },
 }
 
+pub fn valid_team_query(query: &str) -> bool {
+    !query.contains('\0') && query.trim().chars().count() <= 120
+}
+
+pub fn valid_colleague_note(expected: i32, note: &str) -> bool {
+    (0..i32::MAX).contains(&expected) && !note.contains('\0') && note.trim().chars().count() <= 480
+}
+
+fn team_purpose(purpose: &str) -> bool {
+    matches!(purpose, "plan" | "review" | "integrate" | "unblock")
+}
+
+const UPDATE_INTRODUCTION: &str = "update_introduction";
+const RECALL_TEAM: &str = "recall_team";
+const REMEMBER_COLLEAGUE: &str = "remember_colleague";
+pub const PEOPLE_ACTIONS: [&str; 3] = [UPDATE_INTRODUCTION, RECALL_TEAM, REMEMBER_COLLEAGUE];
+
 impl Coordination {
     pub fn parse(raw: &str, purpose: &str, host: Uuid) -> Option<Self> {
         let command: Self = serde_json::from_str(raw).ok()?;
@@ -149,6 +185,41 @@ impl Coordination {
             return None;
         }
         match &command {
+            Self::UpdateIntroduction {
+                introduction,
+                expected,
+                progress,
+            } if purpose != "agenda"
+                && crate::work_profile::valid_introduction(*expected, introduction)
+                && valid(progress) =>
+            {
+                Some(command)
+            }
+            Self::RecallTeam {
+                query,
+                employee,
+                progress,
+                ..
+            } if team_purpose(purpose)
+                && !employee.is_some_and(|id| id == host || id.is_nil())
+                && valid_team_query(query)
+                && valid(progress) =>
+            {
+                Some(command)
+            }
+            Self::RememberColleague {
+                employee,
+                expected,
+                note,
+                progress,
+            } if team_purpose(purpose)
+                && *employee != host
+                && !employee.is_nil()
+                && valid_colleague_note(*expected, note)
+                && valid(progress) =>
+            {
+                Some(command)
+            }
             Self::InviteProject {
                 employee,
                 support_minutes,
@@ -269,6 +340,12 @@ pub fn available(job: &Job) -> Vec<&'static str> {
             }
             return actions;
         }
+        if job.purpose == "execute" || team_purpose(&job.purpose) {
+            result.push(UPDATE_INTRODUCTION);
+            if team_purpose(&job.purpose) && data["team"].is_object() {
+                result.extend([RECALL_TEAM, REMEMBER_COLLEAGUE]);
+            }
+        }
         if data["project"].is_object() {
             if job.purpose != "agenda" {
                 result.extend(["request_support", "report_issue"]);
@@ -316,6 +393,19 @@ fn assignment(job: &Job) -> Value {
     serde_json::from_str(&job.prompt).unwrap_or_default()
 }
 
+pub fn people_guide(actions: &[&str]) -> String {
+    if !actions.contains(&UPDATE_INTRODUCTION) {
+        return String::new();
+    }
+    let mut guide = String::from(
+        r#" 可自主更新本人专业介绍 {"action":"update_introduction","introduction":"专长，最多320字，空串清除","expected":0,"progress":"公开进度"}，expected 填 my_profile.introduction_version。"#,
+    );
+    if actions.contains(&RECALL_TEAM) {
+        guide.push_str(r#" team.members 是可派工名单的一页，空页可换词或翻页，先前查到且仍获授权的任职 UUID 仍可用。按需查 {"action":"recall_team","query":"关键词","offset":0,"progress":"公开进度"}，query 最多120字，留空浏览，offset 为跳过人数。大通讯录也按此查找，能联系不代表能派工。指定 employee 为任职 UUID 可读完整自述、本人私有合作记忆 note 和获准的工作记录。可单独用 {"action":"remember_colleague","employee":"任职 UUID","expected":0,"note":"完整经验，最多480字，空串清除","progress":"公开进度"} 替换笔记，expected 填该成员的 version，注意 note_truncated 表示仅见摘要。派工和验收均无需先查询或写记忆。勿对外披露私人信息。"#);
+    }
+    guide
+}
+
 pub fn is_coordination(job: &Job, raw: &str) -> bool {
     (job.coordination.is_some() || job.purpose == "meeting")
         && matches!(
@@ -325,6 +415,9 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                 .and_then(|v| v["action"].as_str()),
             Some(
                 "request_hire"
+                    | UPDATE_INTRODUCTION
+                    | RECALL_TEAM
+                    | REMEMBER_COLLEAGUE
                     | "accept_project"
                     | "decline_project"
                     | "invite_project"

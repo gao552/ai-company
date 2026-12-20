@@ -674,7 +674,7 @@ impl RuntimeStore for Database {
             Outcome::Failed => "failed",
         };
         sqlx::query(
-            "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,
+            "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,team_lookup=NULL,
             input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session),
             reviewed_conditions=$9
             FROM scoped_runtime_jobs s WHERE s.id=j.id
@@ -745,7 +745,7 @@ impl Database {
                        AND NOT EXISTS (SELECT FROM opening_turns prev WHERE prev.project=prep.consultation::text
                            AND prev.state='done' AND (prev.chair OR prev.employment_id=e.id))
                      ),'{}'::jsonb))::text
-            WHEN j.purpose IN ('plan','integrate') AND EXISTS (SELECT FROM tasks WHERE id=j.task_id AND project_id IS NOT NULL)
+            WHEN j.purpose IN ('plan','integrate') AND EXISTS (SELECT FROM tasks WHERE id=j.task_id AND (project_id IS NOT NULL OR autonomous))
             THEN (j.assignment::jsonb || jsonb_build_object('direct_reports',coalesce((
               SELECT jsonb_agg(jsonb_build_object('id',r.id,'name',n.name,'position',pos.title,
                 'department',dept.name,'scope',CASE WHEN r.department_id=e.department_id THEN 'team' ELSE 'department' END) ORDER BY r.id)
@@ -847,7 +847,7 @@ impl Database {
                 ORDER BY d.closed_at DESC LIMIT 8) recent),'[]')
             ) END AS coordination
             FROM ready_runtime_jobs j JOIN employments e ON e.id=j.employment_id
-            JOIN employee_work_profiles wp ON wp.employment_id=e.id
+            JOIN employee_professional_profiles wp ON wp.employment_id=e.id
             LEFT JOIN current_handbooks h ON h.employment_id=e.id
             JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
             WHERE e.agent_id=$1 AND e.status='active'
@@ -898,6 +898,9 @@ impl Database {
             purpose: r.get("purpose"),
             steps: r.get("steps"),
         };
+        if let Some(team) = crate::team_memory::context(self, &job).await? {
+            job.attach_team(team);
+        }
         if matches!(job.purpose.as_str(), "meeting" | "kickoff" | "agenda")
             || job.prompt.contains("project_material")
             || job

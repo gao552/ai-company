@@ -276,6 +276,7 @@ impl Settings {
                 system.push_str(&format!(r#" 本组共享工作目录为 {}，个人任务资料另存。协作工具、版本约定和整合方法由团队决定。提交共享文件或目录可在 outputs 对应字段填写 {{"workspace":"相对路径"}}，根目录用 "."。使用 Git 时可交付完整提交哈希。"#,path.display()));
             }
             let actions = ai_company_application::action::available(job);
+            system.push_str(&ai_company_application::action::people_guide(&actions));
             system.push_str(&format!(
                 " my_profile 是你的任职、岗位职责和个人工作偏好，均不改变授权。可选操作 {}。",
                 actions.join("、")
@@ -370,7 +371,7 @@ impl Settings {
             "meeting"=>"可讨论创意、方案、分工、依赖、验收和交接，回应已有观点。会议不直接派单或交付。本次发言结束用 done。",
             "plan"=>r#"你是交付负责人，负责分工、协调接口、验收和整合。
 minutes 是启动会记录，原任务约定和权限不变。
-每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":{"role_title":"岗位名","responsibilities":"主要职责","skills_required":"能力要求","reason":"招聘原因"}}。相同待招岗位可承担多个包。空团队必须全部填 vacancy。不得宣称已经招聘或审批。
+每项 owner 二选一。有合适直属员工填 {"report":"direct_reports 中的 id"}，缺人填 {"vacancy":{"role_title":"岗位名","responsibilities":"主要职责","skills_required":"能力要求","reason":"招聘原因"}}。相同待招岗位可承担多个包。确认无人可派时全部填 vacancy，单页为空不代表无人。不得宣称已经招聘或审批。
 有前置依赖时用 depends_on 数组引用前面工作包从 0 开始的索引，仅控制执行顺序，不传值，不妨碍提前规划和招聘。
 有 brief 且跨包需要传值时，在下游包写 "bindings":[{"source":0,"output":"answer","input":"number","kind":"integer","required_at":"integrate"}]。source 是前面包的索引，output 必须列在该包 brief.outputs 中，input 只用英文字母、数字、下划线。kind 支持 integer、text、artifact（单文件/二进制制品引用）、git_ref（分支提交引用）或 manifest（完整目录快照引用）。执行必须拿到值用 execute，整合才需要用 integrate（整数可先留 {{number}} 并行制作），仅传值无需另加 depends_on。下游只引用自身工作所需的原文。
 分工方式和验收办法由你与团队决定。可以自行保留部分要求用于整合，也可以让多人独立完成相同目标。父任务的要求仍须履行。每包写 owner 和 objective。criteria 可选，可用自然语言说明验收约定。
@@ -420,7 +421,7 @@ minutes 是启动会记录，原任务约定和权限不变。
                 prompt_json(&json!({
                     "employee": job.name,
                     "position": job.position,
-                    "assignment": job.prompt,
+                    "assignment": job.assignment_for_employee(),
                     "checkpoint": job.progress,
                     "purpose": job.purpose
                 })),
@@ -649,6 +650,10 @@ minutes 是启动会记录，原任务约定和权限不变。
             Ok(Turn::Finished(text)) => {
                 if reply::applies(job) {
                     step = reply::parse(job, &text, step.input_tokens, step.output_tokens);
+                } else if let Some(parsed) =
+                    reply::people_step(job, &text, step.input_tokens, step.output_tokens)
+                {
+                    step = parsed;
                 } else {
                     step.outcome = Outcome::Done;
                     step.progress = text;
@@ -1117,6 +1122,10 @@ minutes 是启动会记录，原任务约定和权限不变。
         } else if tier == CapabilityTier::WorkspaceExec {
             let mut s = if reply::applies(job) {
                 reply::parse(job, &output.text, output.input_tokens, output.output_tokens)
+            } else if let Some(parsed) =
+                reply::people_step(job, &output.text, output.input_tokens, output.output_tokens)
+            {
+                parsed
             } else {
                 Step {
                     outcome: Outcome::Done,
@@ -2034,6 +2043,9 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
             };
             finish_delivery(job, &mut step, &ctx);
         }
+        return step;
+    }
+    if let Some(step) = reply::people_step(job, content, input_tokens, output_tokens) {
         return step;
     }
     let mut step = Step {

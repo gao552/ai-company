@@ -1,4 +1,4 @@
-//! Public company duties and individual initiative are independent schedules.
+//! Employee introductions are independent of company duties and personal schedules.
 use crate::employee::Result;
 use ai_company_domain::{EmploymentId, HumanId};
 use async_trait::async_trait;
@@ -6,6 +6,13 @@ use chrono::NaiveTime;
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
+
+/// Empty text withdraws a previously shared self-description.
+pub fn valid_introduction(expected: i32, introduction: &str) -> bool {
+    (0..i32::MAX).contains(&expected)
+        && !introduction.contains('\0')
+        && introduction.trim().chars().count() <= 320
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +51,12 @@ pub struct ProfileUpdate {
 #[async_trait]
 pub trait ProfileStore: Send + Sync {
     async fn work_profile(&self, actor: EmploymentId) -> Result<Value>;
+    async fn update_introduction(
+        &self,
+        actor: EmploymentId,
+        expected: i32,
+        introduction: &str,
+    ) -> Result<i32>;
     async fn update_work_profile(
         &self,
         owner: HumanId,

@@ -1,8 +1,8 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
     employee::{EmployeeToolError as Error, Result},
-    ports::StoreResult,
-    work_profile::{ProfileStore, ProfileUpdate},
+    ports::{StoreError, StoreResult},
+    work_profile::{valid_introduction, ProfileStore, ProfileUpdate},
 };
 use ai_company_domain::{EmploymentId, HumanId};
 use async_trait::async_trait;
@@ -11,13 +11,64 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+pub(super) async fn set_introduction(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: EmploymentId,
+    expected: i32,
+    introduction: &str,
+) -> StoreResult<i32> {
+    if !valid_introduction(expected, introduction) {
+        return Err(StoreError::Constraint("invalid introduction".into()));
+    }
+    let agent: Uuid = sqlx::query_scalar(
+        "SELECT agent_id FROM employments WHERE id=$1 AND status='active' FOR SHARE",
+    )
+    .bind(actor.into_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(StoreError::StaleVersion)?;
+    let write = if expected == 0 {
+        sqlx::query_scalar(
+            "INSERT INTO professional_introductions(agent_id,introduction)
+             VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING version",
+        )
+        .bind(agent)
+        .bind(introduction.trim())
+    } else {
+        sqlx::query_scalar(
+            "UPDATE professional_introductions SET introduction=$2,version=version+1
+             WHERE agent_id=$1 AND version=$3 RETURNING version",
+        )
+        .bind(agent)
+        .bind(introduction.trim())
+        .bind(expected)
+    };
+    let version: i32 = write
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(StoreError::StaleVersion)?;
+    // Attribute the change without copying withdrawn text to the audit trail.
+    sqlx::query(
+        "INSERT INTO audit_records(actor_type,actor_agent_id,action,target_type,target_id,after)
+         VALUES('agent',$1,'introduction.update','agent',$1,jsonb_build_object('version',$2::int))",
+    )
+    .bind(agent)
+    .bind(version)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(version)
+}
+
 #[async_trait]
 impl ProfileStore for Database {
     async fn work_profile(&self, actor: EmploymentId) -> Result<Value> {
         sqlx::query_scalar(
             "SELECT profile || CASE WHEN h.handbook IS NULL THEN '{}'::jsonb
                 ELSE jsonb_build_object('training',h.handbook) END
-            FROM employee_work_profiles p LEFT JOIN current_handbooks h USING(employment_id)
+            FROM employee_professional_profiles p LEFT JOIN current_handbooks h USING(employment_id)
             WHERE p.employment_id=$1",
         )
         .bind(actor.into_uuid())
@@ -25,6 +76,24 @@ impl ProfileStore for Database {
         .await
         .map_err(db_error)?
         .ok_or(Error::Forbidden)
+    }
+
+    async fn update_introduction(
+        &self,
+        actor: EmploymentId,
+        expected: i32,
+        introduction: &str,
+    ) -> Result<i32> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        let version = set_introduction(&mut tx, actor, expected, introduction)
+            .await
+            .map_err(|error| match error {
+                StoreError::StaleVersion => Error::Conflict,
+                StoreError::Constraint(_) => Error::Invalid,
+                other => Error::Store(other),
+            })?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(version)
     }
 
     async fn update_work_profile(

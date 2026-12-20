@@ -121,6 +121,9 @@ fn parse_tagged(text: &str) -> Option<Value> {
             ],
             Some("request_help") => &["action", "request", "progress"],
             Some("read_project_goal") => &["action", "source", "progress"],
+            Some("update_introduction") => &["action", "introduction", "expected", "progress"],
+            Some("recall_team") => &["action", "query", "employee", "offset", "progress"],
+            Some("remember_colleague") => &["action", "employee", "expected", "note", "progress"],
             _ => return normalize(invocation, fields),
         };
         if fields.keys().any(|key| !allowed.contains(&key.as_str())) {

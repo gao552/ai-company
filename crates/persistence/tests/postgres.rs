@@ -32,6 +32,8 @@ mod reporting;
 mod runtime;
 #[path = "postgres/task.rs"]
 mod task;
+#[path = "postgres/team.rs"]
+mod team;
 
 use ai_company_application::ports::{
     Actor, AuditEntry, OrganizationStore, OrganizationTransaction, StoreError,
@@ -107,7 +109,7 @@ async fn migration_is_repeatable_and_enforces_constraints() {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(count, 48);
+        assert_eq!(count, 49);
         let fields: Vec<String> = sqlx::query_scalar(
             "SELECT column_name::text FROM information_schema.columns
              WHERE table_schema=current_schema() AND table_name='role_training'

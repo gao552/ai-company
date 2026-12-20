@@ -22,6 +22,7 @@ mod repository;
 mod runtime;
 mod support;
 mod task;
+mod team_memory;
 mod work_profile;
 
 pub use repository::PgOrganization;

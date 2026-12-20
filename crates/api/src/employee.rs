@@ -355,6 +355,24 @@ async fn me<S: ProfileStore>(
     Ok(Json(store.work_profile(p.employment).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntroductionUpdate {
+    expected: i32,
+    introduction: String,
+}
+
+async fn update_introduction<S: ProfileStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(input): Json<IntroductionUpdate>,
+) -> Reply {
+    let version = store
+        .update_introduction(p.employment, input.expected, &input.introduction)
+        .await?;
+    Ok(Json(json!({"introduction_version":version})))
+}
+
 async fn owner_profile<S: ProfileStore>(
     State(store): State<Arc<S>>,
     Extension(_): Extension<Principal>,
@@ -765,7 +783,8 @@ async fn current_work<S: RuntimeStore>(
     else {
         return Ok(Json(Value::Null));
     };
-    let context = serde_json::from_str::<Value>(&job.prompt).unwrap_or(Value::Null);
+    let context =
+        serde_json::from_str::<Value>(&job.assignment_for_employee()).unwrap_or(Value::Null);
     Ok(Json(
         json!({"id":job.id,"step":job.steps,"purpose":job.purpose,"actions":ai_company_application::action::available(&job),
         "assignment":context,"coordination":job.coordination,"progress":job.progress}),
@@ -1230,6 +1249,10 @@ where
         .merge(material_routes::<S>())
         .route("/meetings/{id}/materials", axum::routing::put(attach::<S>))
         .route("/me", get(me::<S>))
+        .route(
+            "/me/introduction",
+            axum::routing::put(update_introduction::<S>),
+        )
         .route("/work", get(current_work::<S>))
         .route("/work/{id}", post(work_reply::<S>))
         .route("/plans", get(agenda::<S>).post(create_plan::<S>))

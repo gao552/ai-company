@@ -118,6 +118,54 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
         )
     };
     match command {
+        Some(Coordination::UpdateIntroduction {
+            expected,
+            introduction,
+            progress,
+        }) => {
+            let result =
+                crate::work_profile::set_introduction(tx, job.employment, expected, &introduction)
+                    .await;
+            let receipt = match result {
+                Ok(_) => "已更新本人专业介绍。",
+                Err(StoreError::StaleVersion) => {
+                    "专业介绍未更新，请参考本人最新版本，或直接继续工作。"
+                }
+                Err(error) => return Err(error),
+            };
+            resume(tx, job.id, &format!("{progress}\n{receipt}")).await
+        }
+        Some(Coordination::RecallTeam {
+            query,
+            employee,
+            offset,
+            progress,
+        }) => {
+            // Results are rebuilt under current permissions for this employee only.
+            let receipt = match crate::team_memory::lookup(tx, job, &query, employee, offset).await
+            {
+                Ok(()) => "查阅结果见本轮 team。",
+                Err(StoreError::StaleVersion) => "无法查阅。请核对当前可派工范围，或直接继续工作。",
+                Err(error) => return Err(error),
+            };
+            resume(tx, job.id, &format!("{progress}\n{receipt}")).await
+        }
+        Some(Coordination::RememberColleague {
+            employee,
+            expected,
+            note,
+            progress,
+        }) => {
+            let result = crate::team_memory::remember(tx, job, employee, expected, &note).await;
+            let receipt = match result {
+                Ok(()) => "已更新本人合作记忆。",
+                Err(StoreError::StaleVersion) => {
+                    "未写入。请核对当前可派工范围和记忆版本，或直接继续工作。"
+                }
+                Err(error) => return Err(error),
+            };
+            resume(tx, job.id, &format!("{progress}\n{receipt}")).await
+        }
         Some(Coordination::RequestHire { role }) => {
             let note = crate::employee::request_staff(tx, job, &role).await?;
             // Never use the application or its receipt as a public speech.

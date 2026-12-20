@@ -12,6 +12,35 @@ pub(super) fn applies(job: &Job) -> bool {
 
 const INVALID: &str = "工作回复未识别。";
 
+/// Plans and free-text tasks can also use private coordination commands.
+/// Never let a malformed command pass through as a public text deliverable.
+pub(super) fn people_step(
+    job: &Job,
+    text: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> Option<Step> {
+    let request = text.contains("\"action\"")
+        && action::PEOPLE_ACTIONS
+            .iter()
+            .any(|name| text.contains(name));
+    let note = text.contains("\"note\"") && text.contains("\"employee\"");
+    if !request && !note {
+        return None;
+    }
+    if let Some(value) = dsh::tool_request::decode(text) {
+        let request = value["action"]
+            .as_str()
+            .is_some_and(|name| action::PEOPLE_ACTIONS.contains(&name));
+        let note = value.get("note").is_some() && value.get("employee").is_some();
+        if !request && !note {
+            // Mentioning a command in an ordinary plan or message is harmless.
+            return None;
+        }
+    }
+    Some(parse(job, text, input_tokens, output_tokens))
+}
+
 pub(super) fn parse(job: &Job, text: &str, input_tokens: i64, output_tokens: i64) -> Step {
     let (outcome, progress) = classify(job, text).unwrap_or_else(|reason| {
         let outcome = if job.progress.starts_with(INVALID) {
@@ -124,6 +153,137 @@ mod tests {
             progress: String::new(),
             steps: 6,
         }
+    }
+
+    #[test]
+    fn planner_sees_one_page_and_can_assign_across_pages() {
+        let settings = Settings {
+            execution_epoch: None,
+            endpoint: None,
+            model: String::new(),
+            key: None,
+            effort: None,
+            thinking: None,
+            harness: None,
+            slots: 1,
+            slice: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+        };
+        let mut job = job();
+        job.purpose = "plan".into();
+        let roster = (0..50)
+            .map(|i| {
+                json!({
+                    "id":uuid::Uuid::new_v4(), "name":format!("成员{i:02}")
+                })
+            })
+            .collect::<Vec<_>>();
+        job.prompt = json!({"direct_reports":roster,"objective":"建筑建模"}).to_string();
+        job.coordination = Some(json!({"colleagues":roster,"project":{
+            "members":roster.iter().map(|p| &p["id"]).collect::<Vec<_>>()
+        }}));
+        job.attach_team(json!({"offset":6,"total":50,"members":&roster[6..12]}));
+        let (system, user) = settings.prompts(&job).unwrap();
+        assert!(system.contains("recall_team"));
+        assert!(user.contains("成员06"));
+        assert!(!user.contains("成员49"));
+        assert!(!user.contains(roster[49]["id"].as_str().unwrap()));
+        let assign = |id: &Value| {
+            let plan = json!({"packages":[{
+                "owner":{"report":id},"objective":"建模","criteria":"外观完整"
+            }]});
+            super::super::parse_step_text(&plan.to_string(), 0, 0, &job).outcome
+        };
+        assert_eq!(assign(&roster[49]["id"]), Outcome::Done);
+        assert_ne!(assign(&json!(uuid::Uuid::new_v4())), Outcome::Done);
+    }
+
+    #[test]
+    fn introductions_are_personal_and_team_actions_are_scoped_and_optional() {
+        let mut job = job();
+        let employee = uuid::Uuid::new_v4();
+        let intro = json!({"action":"update_introduction","expected":0,
+            "introduction":"擅长 Blender 建模","progress":"整理工作信息"});
+        let recall = json!({"action":"recall_team","progress":"确认分工"});
+        let note = json!({"action":"remember_colleague","employee":employee,
+            "expected":0,"note":"私有经验","progress":"确认分工"});
+        let decide = |j: &Job, v: &Value| action::decision(j, &v.to_string()).map(|d| d.0);
+
+        assert_eq!(decide(&job, &intro), Some(Outcome::Coordinate));
+        assert_eq!(decide(&job, &note), None);
+        assert_eq!(decide(&job, &recall), None);
+        job.coordination = Some(json!({"team":{"members":[]}}));
+        for purpose in ["agenda", "meeting", "kickoff"] {
+            job.purpose = purpose.into();
+            assert!(action::people_guide(&action::available(&job)).is_empty());
+            for v in [&intro, &recall, &note] {
+                assert_eq!(decide(&job, v), None);
+            }
+        }
+        for purpose in ["plan", "review", "unblock", "integrate"] {
+            job.purpose = purpose.into();
+            for v in [&intro, &recall, &note] {
+                let step = super::super::parse_step_text(&v.to_string(), 4, 7, &job);
+                assert_eq!(step.outcome, Outcome::Coordinate);
+                assert_eq!(step.progress, v.to_string());
+            }
+        }
+        job.purpose = "review".into();
+        for (base, key, value) in [
+            (&intro, "employee", json!(employee)),
+            (&intro, "introduction", json!("字".repeat(321))),
+            (&recall, "query", json!("字".repeat(121))),
+            (&recall, "offset", json!(-1)),
+            (&note, "employee", json!(job.employment.into_uuid())),
+            (&note, "expected", json!(-1)),
+            (&note, "note", json!("字".repeat(481))),
+            (&note, "progress", json!("  ")),
+            (&note, "outputs", json!({})),
+        ] {
+            let mut v = base.clone();
+            v[key] = value;
+            assert_eq!(decide(&job, &v), None);
+        }
+        assert_eq!(
+            parse(&job, r#"{"action":"approve"}"#, 0, 0).outcome,
+            Outcome::Done
+        );
+        job.coordination = Some(json!({}));
+        assert_eq!(decide(&job, &note), None);
+        assert_eq!(decide(&job, &recall), None);
+    }
+
+    #[test]
+    fn private_actions_cannot_turn_into_a_public_plan_or_text_delivery() {
+        let mut job = job();
+        job.purpose = "plan".into();
+        job.coordination = Some(json!({"team":{"members":[]}}));
+        let tagged = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="tool">
+<｜DSML｜ parameter name="action" string="true">recall_team</｜DSML｜ parameter>
+<｜DSML｜ parameter name="query" string="true">Blender</｜DSML｜ parameter>
+<｜DSML｜ parameter name="offset" string="false">6</｜DSML｜ parameter>
+<｜DSML｜ parameter name="progress" string="true">确认分工</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let step = super::super::parse_step_text(tagged, 4, 7, &job);
+        assert_eq!(step.outcome, Outcome::Coordinate);
+        assert_eq!(
+            serde_json::from_str::<Value>(&step.progress).unwrap()["offset"],
+            6
+        );
+        job.purpose = "execute".into();
+        job.prompt = json!({"work_prompt":"整理报告"}).to_string();
+        for bad in [
+            r#"{"action":"remember_colleague","note":"私有经验""#,
+            r#"{"action":"done","note":"私有经验","employee":"A","progress":"完成"}"#,
+            r#"{"action":"recall_team","query":"私有经验","progress":"确认分工"}"#,
+        ] {
+            let step = super::super::parse_step_text(bad, 4, 7, &job);
+            assert_eq!(step.outcome, Outcome::Continue);
+            assert!(!step.progress.contains("私有经验"));
+        }
+        assert!(people_step(&job, r#"{"action":"message","body":"recall_team"}"#, 0, 0).is_none());
     }
 
     #[test]
