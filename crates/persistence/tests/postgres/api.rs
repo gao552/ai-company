@@ -947,7 +947,15 @@ async fn founding_is_owner_only_atomic_and_gates_opening() {
             .await;
         let candidate =
             json!({"name":"CEO","assignment":{"department_id":root,"position_id":a["id"]}});
-        sqlx::query("UPDATE role_training SET passed_at=now(),handbook=$2 WHERE request_id=$1")
+        // A reserved role stays unavailable until the handbook has been saved.
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT ready FROM onboarding_status WHERE request_id=$1"
+        )
+        .bind(id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap());
+        sqlx::query("UPDATE role_training SET completed_at=now(),handbook=$2 WHERE request_id=$1")
             .bind(id)
             .bind(json!({"standards":[{},{},{}]}))
             .execute(db.pool())
@@ -955,7 +963,7 @@ async fn founding_is_owner_only_atomic_and_gates_opening() {
             .unwrap();
         let hired = owner.post("agents", "hire", candidate).await;
         let emp: Uuid = serde_json::from_value(hired["current"]["id"].clone()).unwrap();
-        // A qualified director cannot launch a project before the other seats are filled.
+        // The director cannot launch a project before the other seats are filled.
         let failed = sqlx::query(
             "INSERT INTO runtime_jobs(employment_id,purpose,meeting_turn,prompt)
             VALUES($1,'meeting',true,'{\"opening\":\"test\"}')",

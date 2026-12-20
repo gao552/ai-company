@@ -214,10 +214,10 @@ pub(crate) async fn resolve_hiring_in_tx(
     }
     if status == HiringRequestStatus::Fulfilled {
         let incomplete: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM hiring_requests h LEFT JOIN role_training r ON h.id=r.request_id
+            "SELECT EXISTS(SELECT 1 FROM hiring_requests h LEFT JOIN onboarding_status r ON h.id=r.request_id
              WHERE h.id=$1 AND (r.request_id IS NOT NULL OR h.origin IN ('concept','daily')) AND NOT EXISTS (SELECT 1 FROM employments e
              WHERE e.id=r.employment_id AND e.position_id=r.position_id AND e.status='active'
-             AND r.passed_at IS NOT NULL AND (e.manager_employment_id=h.requester_employment_id
+             AND r.ready AND (e.manager_employment_id=h.requester_employment_id
                OR (h.owner_id IS NOT NULL AND EXISTS(SELECT FROM departments d
                  WHERE d.id=h.lead_department_id AND d.leader_employment_id=e.id)))))",
         )

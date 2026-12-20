@@ -1,4 +1,4 @@
-"""One candidate's private, resumable research graph. No company or exam privileges."""
+"""One candidate's private, resumable research graph. No company privileges."""
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -29,7 +29,7 @@ OPERATIONS = """你正在为 role 中的岗位学习。自主研究岗位的实�
 {"action":"recall","goal":1} 查看目标、依据、实践和相邻结论。可加 query 搜索既有知识。上下文只列出近期条目，{"action":"catalog","offset":0} 可按偏移翻阅完整索引。
 {"action":"practice","goal":1,"tool":"可用工具名","args":{},"purpose":"实际练习目的"}。工具可用范围见 tools，工作区跨轮保留。工具参数均用字符串，带 ? 的参数可省略。用 {"action":"inspect","goal":1,"practice":1} 查看实践记录。
 {"action":"note","goal":1,"conclusion":"所得、依据和仍存疑问","sources":[1],"practices":[],"complete":true} 可修订或重开。引用编号须来自已有资料和练习，相关子目标的结论可直接复用。
-{"action":"finish","goal":1,"conclusion":"结合岗位研究、所学与实践的总结和局限","sources":[1,2],"practices":[]} 结束学习并申请考核。须引用实际取回的岗位资料。公司的手册考核要求能引用两份不同资料。可保留尚待研究的目标。{"action":"pause","reason":"原因"} 暂停。"""
+{"action":"finish","goal":1,"conclusion":"结合岗位研究、所学与实践的总结和局限","sources":[1,2],"practices":[]} 结束自主学习并整理岗位手册。手册须引用至少两份实际取回的不同资料。可保留尚待研究的目标。{"action":"pause","reason":"原因"} 暂停。"""
 
 FILE_TOOLS = dict(list_files=[], read_file=["path", "start?", "count?"], write_file=["path", "content"],
                   edit_file=["path", "old", "new"], search_files=["query"])
@@ -331,7 +331,7 @@ class Learning:
         return self.readings()
 
     def readings(self):
-        """Export grounded summaries only. No raw web instructions or tool access in the exam."""
+        """Export referenced summaries for the handbook without raw web instructions."""
         # The employee's final references take precedence in the bounded handoff.
         notes = {}
         for goal in self.goals:

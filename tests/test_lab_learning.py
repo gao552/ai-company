@@ -303,7 +303,12 @@ class RecruitmentTrainingTests(unittest.TestCase):
                     self.assertEqual(lab.onboarding.records[key]["state"], "paused")
                     lab.command("/hire", dict(again,extra=2))
                 result = wait_for(lambda s:len(s["people"])==3 and not s["requests"])
-                worker = lab.onboarding.records[key]["employment"]
+                record = lab.onboarding.records[key]
+                self.assertEqual(record["state"], "active")
+                self.assertEqual(record["learning"]["practices"], 0)
+                self.assertEqual(record["handbook"]["concepts"], "协作与验收·记录员")
+                self.assertFalse({"exam", "score"}.intersection(record))
+                worker = record["employment"]
                 self.assertEqual(result["people"][worker]["dept"], req["dept"])
                 self.assertNotIn(worker, [member["employee"] for member in result["team"]["members"]])
                 self.assertTrue(all(r["responsibilities"]=="核对决定" and r["skills_required"]=="归纳" for r in seen))

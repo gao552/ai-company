@@ -173,11 +173,11 @@ async fn work_calendar_and_reassignment_preserve_personal_choice() {
         sqlx::query("INSERT INTO hiring_requests(id,requester_employment_id,role_title,skills_required,reason,status)
                      VALUES($1,$2,'分析','质量检查','业务需要','fulfilled')")
             .bind(request).bind(lead.into_uuid()).execute(db.pool()).await.unwrap();
-        sqlx::query("INSERT INTO role_training(request_id,position_id,employment_id,passed_at,handbook,progress)
+        sqlx::query("INSERT INTO role_training(request_id,position_id,employment_id,completed_at,handbook,progress)
                      VALUES($1,$2,$3,now(),$4,$5)")
             .bind(request).bind(role.id.into_uuid()).bind(actor.into_uuid())
             .bind(json!({"concepts":"仅本岗位","standards":[{"name":"范围"},{},{}]}))
-            .bind(json!({"exam":"私有答卷"})).execute(db.pool()).await.unwrap();
+            .bind(json!({"notes":"私有学习记录"})).execute(db.pool()).await.unwrap();
         assert_eq!(
             db.work_profile(actor).await.unwrap()["training"]["concepts"],
             "仅本岗位"
@@ -213,7 +213,7 @@ async fn work_calendar_and_reassignment_preserve_personal_choice() {
         db.advance_plans().await.unwrap();
         let old = db.next_job(person.id).await.unwrap().unwrap();
         assert_eq!(old.purpose, "agenda");
-        assert!(old.prompt.contains("仅本岗位") && !old.prompt.contains("私有答卷"));
+        assert!(old.prompt.contains("仅本岗位") && !old.prompt.contains("私有学习记录"));
         org.reassign(actor, 1, assignment).await.unwrap();
         assert!(db.next_job(person.id).await.unwrap().is_none());
         assert!(db

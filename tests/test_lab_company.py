@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
@@ -15,6 +15,21 @@ import training
 
 
 class FoundingTest(unittest.TestCase):
+    def test_old_pending_quiz_restores_learning_progress_only(self):
+        with tempfile.TemporaryDirectory() as base:
+            lab = Mock(company_dir=Path(base))
+            lab.query.return_value = [dict(
+                id="prior", state="pending", handbook=None,
+                progress=dict(state="failed", stage="未通过全部案例，请查看错题后重新培训",
+                              turns=8, learning={"finished": True}, exam=[{}], score="2/3"))]
+            onboarding = training.Onboarding(lab, threading.RLock(), None, {})
+            onboarding.restore()
+            record = onboarding.records["prior"]
+            self.assertEqual(record["stage"], "请继续整理岗位手册")
+            self.assertTrue(record["learning"]["finished"])
+            self.assertEqual(record["turns"], 8)
+            self.assertFalse({"exam", "score"}.intersection(record))
+
     def test_company_without_project_and_first_hire(self):
         with tempfile.TemporaryDirectory() as base, \
              patch.dict(os.environ, {"AI_COMPANY_PROJECTS_ROOT":base}), \
@@ -42,13 +57,13 @@ class FoundingTest(unittest.TestCase):
                     lab.command("/speak", {"text":"提前开会"})
 
                 failed = []
-                def fail_exam(*args):
-                    if "cases" in args[-1]:
-                        failed.append("exam")
-                        return dict(answer={"answers":[]}, input_tokens=1, output_tokens=1)
+                def fail_handbook(*args):
+                    if "readings" in args[-1]:
+                        failed.append("handbook")
+                        return dict(answer={"standards":[]}, input_tokens=1, output_tokens=1)
                     return lesson(*args)
 
-                with patch.object(training, "model_turn", fail_exam):
+                with patch.object(training, "model_turn", fail_handbook):
                     with room.LOCK:
                         lab.command("/recruit", {})
                     for _ in range(150):
@@ -56,7 +71,7 @@ class FoundingTest(unittest.TestCase):
                             if lab.onboarding.records[first["id"]]["state"] == "failed":
                                 break
                         time.sleep(.1)
-                self.assertEqual(failed, ["exam"])
+                self.assertEqual(failed, ["handbook"])
                 self.assertFalse(lab.people)
                 self.assertEqual(len(lab.onboarding.records),1)
                 lab.close()
@@ -85,9 +100,17 @@ class FoundingTest(unittest.TestCase):
                         self.assertEqual(len(lab.people),1)
                         director = lab.director
                         self.assertFalse(lab.leaders_ready())
+                        # Older companies may have an active employee with historical test data.
+                        lab.pg("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", sql="""
+                            UPDATE role_training
+                            SET progress=progress || '{"exam":[{}],"score":"3/3"}'::jsonb
+                            WHERE employment_id IS NOT NULL""")
                         lab.close()
                 state = lab.command("/open-company", {"company_id":"independent"})
                 self.assertEqual(director,lab.director)
+                restored = next(r for r in state["training"] if r["id"] == first["id"])
+                self.assertEqual(restored["handbook"]["concepts"], "协作与验收·总经理")
+                self.assertFalse({"exam", "score"}.intersection(restored))
                 self.assertFalse(state["ready"])
                 self.assertTrue(any(r["state"] == "failed" for r in state["training"]))
                 with patch.object(training, "model_turn", observe):
@@ -100,6 +123,12 @@ class FoundingTest(unittest.TestCase):
                 self.assertTrue(all(p["head"] for p in lab.people.values()))
                 self.assertEqual(len(lab.people),3)
                 self.assertEqual(lab.onboarding.records[first["id"]]["attempt"],2)
+                for slot in lab.staffing:
+                    record = lab.onboarding.records[slot["id"]]
+                    self.assertEqual(record["state"], "active")
+                    self.assertEqual(record["handbook"]["concepts"], "协作与验收·" + slot["title"])
+                    self.assertFalse({"exam", "score"}.intersection(record))
+                self.assertEqual(lab.query("SELECT to_json(count(*)) FROM role_training WHERE completed_at IS NOT NULL"), 3)
                 self.assertEqual(lab.query("SELECT to_json(count(*)) FROM founding_roster WHERE ready"),3)
                 self.assertEqual(lab.query("SELECT to_json(count(*)) FROM employments WHERE manager_employment_id IS NULL"),1)
                 with self.assertRaises(ValueError):

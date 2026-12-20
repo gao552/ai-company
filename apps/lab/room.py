@@ -590,7 +590,7 @@ class Lab(CompanyLifecycle):
         if not text or "\0" in text or self.phase not in ("company", "meeting"):
             raise ValueError("请先打开公司并填写议题或征询内容")
         if not self.leaders_ready():
-            raise ValueError("请等待全部负责人培训合格并正式到岗")
+            raise ValueError("请等待全部负责人完成培训并正式到岗")
         ids = body.get("materials", [])
         selected = materials.select_materials(ids, self.materials)
         target = body.get("speaker")

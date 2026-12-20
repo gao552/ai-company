@@ -52,7 +52,7 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <textarea id="departments" rows="5" placeholder="研发部 | 研发负责人 | 负责技术方案与交付质量&#10;设计部"></textarea>
 <div class="actions"><small>先保存编制。招聘和培训由你另行启动。</small><button class="primary" id="createCompany">成立公司</button></div></div>
 <div class="card" hidden id="formation"><div class="between"><h2>负责人到岗情况</h2><span id="qualified" class="label"></span></div>
-<div id="seats"></div><div class="actions" id="startHiring"><small>总负责人通过考核后，各部门负责人开始培训。将调用模型。</small><button id="recruit" class="primary">招聘并培训负责人</button></div></div>
+<div id="seats"></div><div class="actions" id="startHiring"><small>总负责人先自学、整理岗位手册并上岗，随后各部门负责人开始培训。将调用模型。</small><button id="recruit" class="primary">招聘并培训负责人</button></div></div>
 <div class="card" id="newProject" hidden><h2>新项目</h2><label for="projectId">项目 ID · 留空自动生成</label><input id="projectId" placeholder="项目独立保存，沿用本公司员工">
 <div class="teamFields"><label>项目负责人<select id="leadPicker"></select></label></div>
 <details class="teamSettings"><summary>选择本部门初始成员</summary>
@@ -304,7 +304,7 @@ function drawTraining(records,jobs){
   const graph=l?'<details data-key="goals-'+t.id+'"><summary>学习进度 · '+l.used+' / '+l.limit+' 轮 · '+l.goals.length+' 项目标 · '+l.practices+' 次练习</summary>'+
    l.goals.map(g=>'<div class="task"><b>'+g.id+'　'+esc(g.title)+'</b> · '+(g.complete?'已归纳':'待研究')+
      l.edges.filter(e=>e.goal===g.id).map(e=>info('关联目标 '+e.target+'　'+e.relation)).join('')+'</div>').join('')+
-   '<small>原始资料 '+(l.bytes/1048576).toFixed(2)+' MiB · 归纳进度由学员记录，任职须另行考核</small>'+info('公司培训目录　training/'+t.id)+'</details>':'';
+   '<small>原始资料 '+(l.bytes/1048576).toFixed(2)+' MiB · 学员自主研究并整理岗位手册</small>'+info('公司培训目录　training/'+t.id)+'</details>':'';
   const button=(action,title)=>'<button data-hire="'+t.id+'" data-a="'+action+'">'+title+'</button>';
   const controls=t.state==='training'?button('pause','暂停培训'):resumable?
    '<div class="actions">'+(!l||l.finished||l.used<l.limit?button('fulfill',t.state==='paused'?'继续培训':'重试'):'')+
@@ -313,8 +313,6 @@ function drawTraining(records,jobs){
   const details=book?info(book.purpose)+info(book.concepts)+book.standards.map((c,i)=>
    '<div class="task"><b>'+esc(c.name)+' · 条目 '+esc(c.source)+'</b>'+info('好例　'+c.good+'\n差例　'+c.bad+'\n检查　'+c.check)+'</div>').join(''):'';
   const sources=(t.sources||[]).map(d=>!d.url?info(d.id+'　'+d.title+'（自主归纳）'):'<p><a target="_blank" rel="noreferrer noopener" href="'+esc(d.url)+'">'+esc(d.id)+'　'+esc(d.title)+'</a></p>').join('');
-  const exam=(t.exam||[]).map((q,i)=>'<div class="task"><b>案例 '+(i+1)+' · '+(q.choice===q.expected?'正确':'待纠正')+'</b>'+
-   info('A　'+q.A+'\nB　'+q.B+'\n选择 '+q.choice+'　参考 '+q.expected+'\n判断　'+q.reason+'\n改法　'+q.fix+'\n参考　'+q.reference)+'</div>').join('');
   const reviewItem=(title,v)=>'<div class="task"><b>'+esc(title)+(v?.grade?' · '+esc(v.grade):'')+'</b>'+
    info(typeof v==='string'?v:[v?.evidence,v?.improvement?'改进　'+v.improvement:''].filter(Boolean).join('\n'))+'</div>';
   const reviews=active?jobs.filter(j=>j.employment_id===t.employment&&(j.task_review||j.self_review?.length)).map(j=>
@@ -324,9 +322,8 @@ function drawTraining(records,jobs){
   return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
    (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'所有者')+'正在等待到岗'))+
    (resumable?runtimePicker(t.id,t.title,true):'')+
-   '<small>第 '+t.attempt+' 次培训'+(t.harness?' · '+runtimeName(t.harness):'')+(t.score?' · 辨别题 '+esc(t.score):'')+'</small>'+
-   graph+(sources?'<details data-key="'+t.id+'"><summary>学习资料与岗位手册</summary>'+sources+details+'</details>':'')+
-   (exam?'<details data-key="exam-'+t.id+'"><summary>查看考核结果</summary>'+exam+'</details>':'')+reviews+
+   '<small>第 '+t.attempt+' 次培训'+(t.harness?' · '+runtimeName(t.harness):'')+'</small>'+
+   graph+(sources||book?'<details data-key="'+t.id+'"><summary>学习资料与岗位手册</summary>'+sources+details+'</details>':'')+reviews+
    controls+'</div>';
  }).join('');
  render('training',html);
@@ -546,7 +543,7 @@ function draw(){
  txt('modelBadge',(idle?'新公司默认 · ':'公司默认 · ')+runtimeName(current)+(assigned.some(v=>v!==current)?' · 混用中':''));
  show('runtimeHint',!idle&&mixed());
  txt('heading',idle?'组建或打开公司':company?state.company_name:running?(done?'交付完成':review?'验收交付':'观察执行'):'征询与讨论');
- txt('subtitle',idle?'公司独立保存组织、人员和培训记录，可持续承接项目。':company?(state.ready?'负责人已到岗，勾选人员后即可征询意见或发起讨论。':'完成招聘与考核后方可召开首次会议。'):running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
+ txt('subtitle',idle?'公司独立保存组织、人员和培训记录，可持续承接项目。':company?(state.ready?'负责人已到岗，勾选人员后即可征询意见或发起讨论。':'全部负责人到岗后即可召开首次会议。'):running?'按任务和员工查看最新进度。页面每两秒更新，不会代你操作。':'先和负责人讨论需求，由你决定何时开始执行。');
  const host=(current==='dsh'||assigned.includes('dsh'))&&state.permission_mode==='danger-full-access';
  show('hostNotice',host);
  txt('hostRoot',(idle?'工作目录　':company?'当前公司　':'当前项目　')+(state.project_root||state.company_root||state.projects_root||''));

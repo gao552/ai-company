@@ -16,29 +16,29 @@ import training
 
 
 class TrainingTest(unittest.TestCase):
-    def test_failed_blind_exam_cannot_issue_handbook(self):
+    def test_handbook_needs_only_the_readings_and_valid_sources(self):
         record = {}
+        role = {"title":"原画师"}
+        docs = [{"id":1, "title":"结构分析"}, {"id":2, "title":"表达"}]
+        book = dict(purpose="专业岗位", concepts="岗位知识", standards=[
+            dict(name=f"维度{i}", good="优点", bad="缺陷", check="检查方法", source=1+i%2)
+            for i in range(3)])
+        requests = []
 
         def ask(_, data):
-            if "readings" in data:
-                return dict(purpose="专业岗位", concepts="岗位知识", standards=[
-                    dict(name=f"维度{i}", good="优点", bad="缺陷", check="检查方法", source=1+i%2)
-                    for i in range(3)])
-            if "cases" in data:
-                self.assertTrue(all(set(case) == {"A", "B"} for case in data["cases"]))
-                return {"answers": [dict(choice="B", reason="判断依据", fix="改进方法")] * 3}
-            if "handbook" in data:
-                return {"cases": [dict(good="方案甲", bad="方案乙", reason="原因")] * 3}
-            self.fail("unexpected assessment request")
+            requests.append(data)
+            return book
 
-        docs = [{"id":1, "title":"结构分析"}, {"id":2, "title":"表达"}]
-        with patch.object(training.secrets, "choice", return_value=True):
-            with self.assertRaises(training.TrainingError):
-                training.assess("原画师", docs, ask, record.update)
-        self.assertEqual(record["score"], "0/3")
-        self.assertTrue(all(q["choice"] != q["expected"] for q in record["exam"]))
+        result = training.build_handbook(role, docs, ask, record.update)
+        self.assertEqual(requests, [{"role": role, "readings": docs}])
+        self.assertEqual(result, book)
+        self.assertEqual(record["handbook"], book)
+        self.assertFalse({"exam", "score"}.intersection(record))
+        book["standards"][0]["source"] = 99
+        with self.assertRaises(training.TrainingError):
+            training.build_handbook(role, docs, ask, {}.update)
 
-    def test_wait_exam_retry_and_review(self):
+    def test_wait_training_retry_and_review(self):
         lab = room.Lab()
         started, proceed = threading.Event(), threading.Event()
         calls, executions, reviews, knowledge = [], [], [], []
@@ -60,11 +60,7 @@ class TrainingTest(unittest.TestCase):
             if "readings" in x:
                 return dict(purpose="专业岗位", concepts="核心知识", standards=[
                     dict(name=f"维度{i}", good="正例", bad="反例", check="可观察检查", source=1+i%2) for i in range(3)])
-            if "cases" in x:
-                return {"answers": [dict(choice="A" if q["A"] == "正项" else "B", reason="解释差异", fix="修正不足") for q in x["cases"]]}
-            if "handbook" in x:
-                return {"cases": [dict(good="正项", bad="负项", reason="参考解答") for _ in range(3)]}
-            if "role" in x:
+            if "goals" in x:
                 return choose(x)
             data = json.loads(x["assignment"])
             calls.append((x["employee"], x["purpose"]))
@@ -175,6 +171,7 @@ class TrainingTest(unittest.TestCase):
             worker = next(t for t in state["training"] if not t["leader"])
             self.assertEqual(worker["state"], "active")
             self.assertEqual(worker["attempt"], 2)
+            self.assertFalse({"exam", "score"}.intersection(worker))
             self.assertEqual(len(lab.people),3)
             self.assertEqual(calls[4],("概念设计师","kickoff"))
             self.assertIn("核心知识",executions[0])

@@ -1,7 +1,6 @@
-"""Owner-approved research, independent blind exam and gated appointment."""
+"""Autonomous learning, handbook preparation and appointment."""
 import json
 import os
-import secrets
 import subprocess
 import tempfile
 import threading
@@ -55,7 +54,7 @@ def field(obj, key, limit=400):
     return value.strip()
 
 
-def assess(role, docs, ask, update):
+def build_handbook(role, docs, ask, update):
     update(stage="整理岗位手册")
     ids = {d["id"] for d in docs}
     if len(ids) < 2:
@@ -73,32 +72,7 @@ def assess(role, docs, ask, update):
     if not 3 <= len(standards) <= 5 or len({x["name"] for x in standards}) != len(standards) or len({x["source"] for x in standards}) < 2:
         raise TrainingError("需要至少三个不同维度，并标注有效的学习依据")
     book = dict(purpose=field(result, "purpose", 600), concepts=field(result, "concepts", 900), standards=standards)
-    update(stage="生成独立考题", handbook=book)
-    questions = ask("""按手册顺序，针对每个标准各出一道新情境辨别题。每题写同一需求的两份具体方案，一份合格，一份有隐蔽缺陷。不得复用手册例子，不出现评价词、标签或答案暗示。各字段限120字。返回 {"cases":[{"good":"方案","bad":"方案","reason":"缺陷及如何修正"}]}。""",
-                    {"role": role, "handbook": book}).get("cases")
-    if not isinstance(questions, list) or len(questions) != len(standards):
-        raise TrainingError("考题未覆盖全部岗位标准，请重试")
-    cases, key = [], []
-    for item in questions:
-        good, bad = field(item, "good"), field(item, "bad")
-        if good == bad:
-            raise TrainingError("考题缺少可辨别的差异，请重试")
-        a = secrets.choice([True, False])
-        cases.append({"A": good if a else bad, "B": bad if a else good})
-        key.append(("A" if a else "B", field(item, "reason")))
-    update(stage="辨别新案例并提出修正")
-    answers = ask("""依次判断各题哪个方案更符合对应岗位标准，说明另一个方案的具体缺陷及改法。返回 {"answers":[{"choice":"A或B","reason":"具体判断依据","fix":"改法"}]}。每项限120字。""",
-                  {"role": role, "handbook": book, "cases": cases}).get("answers")
-    if not isinstance(answers, list) or len(answers) != len(key):
-        raise TrainingError("考核答卷不完整，请重试")
-    exam = []
-    for case, answer, (expected, why) in zip(cases, answers, key):
-        exam.append(dict(case, choice=answer.get("choice"), expected=expected, reference=why,
-                         reason=field(answer, "reason"), fix=field(answer, "fix")))
-    score = sum(row["choice"] == row["expected"] for row in exam)
-    update(exam=exam, score=f"{score}/{len(key)}")
-    if score != len(key):
-        raise TrainingError("未通过全部案例，请查看错题后重新培训")
+    update(stage="岗位手册已整理", handbook=book)
     return book
 
 
@@ -122,10 +96,18 @@ class Onboarding:
             'leader',h.owner_id IS NOT NULL,'employment',r.employment_id,
             'state',h.status,'handbook',r.handbook,'progress',r.progress)),'[]')
             FROM role_training r JOIN hiring_requests h ON h.id=r.request_id
-            WHERE (r.progress IS NOT NULL OR r.employment_id IS NOT NULL OR r.passed_at IS NOT NULL)
+            WHERE (r.progress IS NOT NULL OR r.employment_id IS NOT NULL OR r.completed_at IS NOT NULL)
               AND h.status<>'dismissed'""")
         for row in rows:
             progress = row.pop("progress") or {}
+            # Old attempts can resume from their saved learning graph without a quiz.
+            legacy = "exam" in progress or "score" in progress
+            progress.pop("exam", None)
+            progress.pop("score", None)
+            if legacy or any(word in progress.get("stage", "") for word in
+                             ("考题", "答卷", "初评", "考核", "错题", "辨别新案例")):
+                progress.update(state="paused", stage="请继续整理岗位手册"
+                                if (progress.get("learning") or {}).get("finished") else "请继续自主学习")
             active = row.pop("state") == "fulfilled"
             record = dict(attempt=0, turns=0, input_tokens=0, output_tokens=0)
             record.update(progress)
@@ -178,8 +160,8 @@ class Onboarding:
                 SELECT id,'{position}' FROM hiring_requests WHERE id='{key}' AND status='pending'
                 ON CONFLICT(request_id) DO UPDATE SET position_id=excluded.position_id
                 WHERE role_training.position_id=excluded.position_id
-                RETURNING passed_at IS NOT NULL AS passed)
-            SELECT to_json(passed) FROM enrolled""")
+                RETURNING completed_at IS NOT NULL AS admitted)
+            SELECT to_json(admitted) FROM enrolled""")
         if row is None:
             raise ValueError("申请状态已变化，请刷新")
         choice = self.lab.bindings.get("hire:" + key)
@@ -191,12 +173,12 @@ class Onboarding:
         if previous:
             record.update(learning=dict(previous, limit=previous["limit"]+extra), sources=old.get("sources", []))
         if row:
-            record.update({k: old[k] for k in ("handbook", "sources", "exam", "score") if k in old})
+            record.update({k: old[k] for k in ("handbook", "sources") if k in old})
         self._save(record)
         self.records[key] = record
         threading.Thread(target=self._run, args=(req, position, record, row, revisit), daemon=True).start()
 
-    def _run(self, req, position, record, passed, revisit):
+    def _run(self, req, position, record, admitted, revisit):
         key, actor = record["id"], req["actor"]
         env = dict(self.env, RUNTIME_HARNESS=record["harness"])
 
@@ -221,7 +203,7 @@ class Onboarding:
             with self.lock:
                 record.update(fields)
                 running()
-                if "stage" in fields or "exam" in fields:
+                if "stage" in fields:
                     self._save(record)
 
         def ask(instruction, material):
@@ -232,7 +214,7 @@ class Onboarding:
             return reply["answer"]
 
         try:
-            if not passed:
+            if not admitted:
                 with self.slots:
                     role = dict(title=req["title"], department=req["department"],
                                 responsibilities=req.get("responsibilities") or req["skills"],
@@ -247,15 +229,14 @@ class Onboarding:
                         learning.goals[0]["complete"] = False
                         learning.checkpoint("继续研究")
                     docs = learning.run(ask)
-                    book = assess(role, docs, ask, update)
+                    book = build_handbook(role, docs, ask, update)
                 with self.lock:
                     running()
-                    record.update(stage="考核通过，正在办理上岗")
                     # psql receives only normalized UUIDs and hex, never model-supplied SQL.
                     encoded = json.dumps(book, ensure_ascii=False).encode().hex()
                     self.lab.query(f"""
                         UPDATE role_training SET handbook=convert_from(decode('{encoded}','hex'),'UTF8')::jsonb,
-                        passed_at=now() WHERE request_id='{key}' AND passed_at IS NULL
+                        completed_at=now() WHERE request_id='{key}' AND completed_at IS NULL
                         RETURNING to_json(true)""")
             with self.lock:
                 running()
@@ -269,7 +250,7 @@ class Onboarding:
                     self.lab.api(f"/v1/departments/{dept}/leader", {"leader_employment_id": emp},
                                  "PUT", req["dept_version"], key="leader-" + key)
                 self.lab.query(f"""UPDATE role_training SET employment_id='{UUID(emp)}'
-                    WHERE request_id='{key}' AND passed_at IS NOT NULL RETURNING to_json(true)""")
+                    WHERE request_id='{key}' AND completed_at IS NOT NULL RETURNING to_json(true)""")
                 self.lab.api(f"/v1/hiring-requests/{key}/fulfill", {}, version=req["version"], key="trained-"+key)
                 record.update(state="active", stage="已上岗", employment=emp)
                 self._save(record)
