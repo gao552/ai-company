@@ -159,6 +159,14 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
                 };
             resume(tx, job.id, &format!("{progress}\\n{note}")).await
         }
+        Some(Coordination::ReadProjectGoal { source, progress }) => {
+            let goal = crate::project::read_goal_for_job(tx, job.id, host, task, source).await?;
+            let note = match goal {
+                Some(data) => format!("本项目的目标资料（仅供核对，以当前正式要求为准）：{data}"),
+                None => "未找到可查阅的项目目标记录。".to_owned(),
+            };
+            resume(tx, job.id, &format!("{progress}\n{note}")).await
+        }
         Some(Coordination::ReadMaterial { material, progress }) => {
             let note = if crate::project::read_for_job(tx, job.id, host, material).await? {
                 "本次查阅的资料已附在当前工作中，任务指定版本保持不变。"

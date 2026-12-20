@@ -10,6 +10,8 @@ mod calendar;
 mod document;
 #[path = "postgres/employees.rs"]
 mod employees;
+#[path = "postgres/goals.rs"]
+mod goals;
 #[path = "postgres/meeting.rs"]
 mod meeting;
 #[path = "postgres/memory.rs"]

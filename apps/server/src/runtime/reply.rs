@@ -127,6 +127,41 @@ mod tests {
     }
 
     #[test]
+    fn project_goal_is_a_scoped_read_not_a_verdict_or_delivery() {
+        let mut job = job();
+        let tagged = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="tool">
+<｜DSML｜ parameter name="action" string="true">read_project_goal</｜DSML｜ parameter>
+<｜DSML｜ parameter name="source" string="true">original</｜DSML｜ parameter>
+<｜DSML｜ parameter name="progress" string="true">核对方向</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let mut raw =
+            json!({"action":"read_project_goal","source":"original","progress":"核对方向"});
+        assert_eq!(parse(&job, tagged, 1, 1).outcome, Outcome::Continue);
+        job.coordination = Some(json!({"project":{"goal":{"revision":2}}}));
+        for purpose in ["review", "unblock", "integrate", "execute"] {
+            job.purpose = purpose.into();
+            for text in [tagged, &raw.to_string()] {
+                let step = super::super::parse_step_text(text, 1, 1, &job);
+                assert_eq!(step.outcome, Outcome::Coordinate);
+                assert_eq!(step.progress, raw.to_string());
+            }
+        }
+        raw["source"] = json!({"revision":0});
+        assert_eq!(
+            parse(&job, &raw.to_string(), 0, 0).outcome,
+            Outcome::Continue
+        );
+        raw["source"] = json!("current");
+        raw["project"] = json!("unrelated");
+        assert_eq!(
+            parse(&job, &raw.to_string(), 0, 0).outcome,
+            Outcome::Continue
+        );
+    }
+
+    #[test]
     fn support_requires_the_same_authority_and_payload_in_both_encodings() {
         let mut job = job();
         let recipient = uuid::Uuid::new_v4();

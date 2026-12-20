@@ -250,6 +250,9 @@ impl Settings {
             if actions.contains(&"invite_project") {
                 system.push_str(r#" 可用 {"action":"invite_project","employee":"同事任职 UUID","progress":"当前进度"} 邀请 same_department 为真的同部门同事加入本人所在小组。临时支援可加 support_minutes 正整数，支援不参与常规派工。"#);
             }
+            if actions.contains(&"read_project_goal") {
+                system.push_str(r#" 你是本项目负责人。project.goal 是当前阶段目标与验收要求的简短预览。可对照实际成果检查偏差，专业调整交由相关部门组织。用 {"action":"read_project_goal","source":"current","progress":"当前进度"} 回查本阶段授权原文。source 也可选 original（首次正式下达）、opening（本人参加的首次启动会议题）或 {"revision":2}（指定已下达版本）。历史资料不改变当前要求。"#);
+            }
             if actions.contains(&"read_material") {
                 system.push_str(r#" project.library 是本人可读的近期项目资料版本。可用 {"action":"read_material","material":"material_id","progress":"当前进度"} 调阅一份资料，查阅不会替换任务绑定的版本。direct_reports 中 scope 为 team 的是本部门组员，department 表示可独立承接工作包的直属下级部门负责人。"#);
             }

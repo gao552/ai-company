@@ -528,6 +528,81 @@ impl ProjectStore for Database {
     }
 }
 
+/// Resolve the lead and stage again at the checkpoint. A model cannot choose a
+/// project or root task, nor widen its brief by selecting an unissued version.
+pub(super) async fn read_goal_for_job(
+    tx: &mut Tx<'_>,
+    job: Uuid,
+    actor: Uuid,
+    task: Option<Uuid>,
+    source: ai_company_application::action::GoalSource,
+) -> ai_company_application::ports::StoreResult<Option<Value>> {
+    use ai_company_application::{action::GoalSource, ports::StoreError};
+    let project: Uuid = sqlx::query_scalar(
+        "SELECT p.id FROM project_job_scope s
+         JOIN projects p ON p.id=s.project_id AND p.lead=s.employee
+         JOIN tasks root ON root.project_id=p.id AND root.assignee=s.employee
+         WHERE s.job_id=$1 AND s.employee=$2 AND s.support_until IS NULL
+           AND root.id=$3 AND root.parent_id IS NULL AND root.autonomous",
+    )
+    .bind(job)
+    .bind(actor)
+    .bind(task)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(StoreError::StaleVersion)?;
+
+    if matches!(source, GoalSource::Opening) {
+        // Only the owner's question from the lead's own completed opening.
+        // In particular, don't replay the roster, opinions or attachments.
+        return sqlx::query_scalar(
+            "SELECT jsonb_build_object('topic',prompt::jsonb->>'topic')
+             FROM runtime_jobs WHERE employment_id=$1 AND purpose='meeting' AND state='done'
+               AND CASE WHEN prompt IS JSON OBJECT THEN prompt::jsonb->>'opening'=$2::text
+                    AND prompt::jsonb->>'summarize'='true' ELSE false END
+             ORDER BY updated_at,id LIMIT 1",
+        )
+        .bind(actor)
+        .bind(project.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error);
+    }
+
+    // The latest published document may be a draft. Only use the current root
+    // or a formal owner-issued root snapshot. Never read document.content here.
+    let current = matches!(source, GoalSource::Current);
+    let revision = match source {
+        GoalSource::Revision(n) => Some(n),
+        _ => None,
+    };
+    sqlx::query_scalar(
+        "WITH selected AS (
+           SELECT to_jsonb(t) AS data FROM tasks t WHERE $4 AND t.id=$3 AND t.project_id=$1
+           UNION ALL
+           (SELECT ev.snapshot FROM tasks t JOIN task_events ev ON ev.task_id=t.id
+            WHERE NOT $4 AND t.project_id=$1 AND t.parent_id IS NULL
+              AND t.assignee=$2 AND ev.actor_human=t.human_reviewer
+              AND ev.action IN ('propose','requirement_changed')
+              AND ($5::integer IS NULL OR (ev.snapshot#>>'{brief,source,version}')::integer=$5)
+            ORDER BY ev.occurred_at,ev.task_id,ev.version LIMIT 1)
+         )
+         SELECT jsonb_build_object('stage',data->'id','revision',data#>'{brief,source,version}',
+             'objective',data->'objective','criteria',data->'criteria',
+             'inputs',data#>'{brief,inputs}','outputs',data#>'{brief,outputs}',
+             'checks',data#>'{brief,checks}') FROM selected",
+    )
+    .bind(project)
+    .bind(actor)
+    .bind(task)
+    .bind(current)
+    .bind(revision)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)
+}
+
 pub(super) async fn read_for_job(
     tx: &mut Tx<'_>,
     job: Uuid,

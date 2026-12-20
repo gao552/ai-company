@@ -783,7 +783,20 @@ impl Database {
                       FROM project_library d JOIN project_readers r USING(project_id,material_id)
                       WHERE r.project_id=s.project_id AND r.employee=s.employee
                       ORDER BY d.created_at DESC LIMIT 40) f),'[]'))
-                 FROM project_job_scope s JOIN projects project ON project.id=s.project_id WHERE s.job_id=j.id),
+                  || CASE WHEN project.lead=s.employee AND s.support_until IS NULL AND j.task_id IS NOT NULL
+                     THEN COALESCE((
+                       SELECT jsonb_build_object('goal',jsonb_build_object(
+                           'stage',root.id,'revision',root.brief->'source'->'version',
+                           'objective',left(root.objective,240),'criteria',left(root.criteria,240),
+                           'change_reason',(SELECT left(ev.note,240) FROM task_events ev
+                               WHERE ev.task_id=root.id AND ev.action='requirement_changed'
+                               ORDER BY ev.version DESC LIMIT 1)))
+                       FROM tasks assigned JOIN tasks root ON root.id=CASE
+                           WHEN j.purpose IN ('review','unblock') THEN assigned.parent_id ELSE assigned.id END
+                       WHERE assigned.id=j.task_id AND root.project_id=s.project_id
+                         AND root.parent_id IS NULL AND root.assignee=s.employee
+                     ),'{}'::jsonb) ELSE '{}'::jsonb END
+                  FROM project_job_scope s JOIN projects project ON project.id=s.project_id WHERE s.job_id=j.id),
               'shareable_materials',coalesce((SELECT jsonb_agg(to_jsonb(f)) FROM
                   (SELECT id,name,kind FROM meeting_materials WHERE author=j.employment_id ORDER BY created_at DESC LIMIT 20) f),'[]'),
               'colleagues',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',person.name,

@@ -5,6 +5,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// A project lead can revisit an issued requirement, never an arbitrary document.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalSource {
+    Opening,
+    Original,
+    Current,
+    Revision(i32),
+}
+
 /// Only the topic travels with the invitation. Progress stays with the caller.
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -21,6 +31,10 @@ pub enum Coordination {
     DeclineProject,
     ReadMaterial {
         material: Uuid,
+        progress: String,
+    },
+    ReadProjectGoal {
+        source: GoalSource,
         progress: String,
     },
     RequestSupport {
@@ -97,6 +111,13 @@ impl Coordination {
                 Some(command)
             }
             Self::ReadMaterial { progress, .. } if valid(progress) => Some(command),
+            Self::ReadProjectGoal { source, progress }
+                if purpose != "agenda"
+                    && valid(progress)
+                    && !matches!(source, GoalSource::Revision(v) if *v < 1) =>
+            {
+                Some(command)
+            }
             Self::AcceptProject | Self::DeclineProject if purpose == "agenda" => Some(command),
             Self::RequestSupport {
                 topic,
@@ -190,6 +211,9 @@ pub fn available(job: &Job) -> Vec<&'static str> {
         if data["project"].is_object() {
             if job.purpose != "agenda" {
                 result.extend(["request_support", "report_issue"]);
+                if data["project"]["goal"].is_object() {
+                    result.push("read_project_goal");
+                }
                 if job.purpose == "integrate" {
                     result.push("append_task");
                 }
@@ -244,6 +268,7 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                     | "decline_project"
                     | "invite_project"
                     | "read_material"
+                    | "read_project_goal"
                     | "meet"
                     | "iterate"
                     | "append_task"

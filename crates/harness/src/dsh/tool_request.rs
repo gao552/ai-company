@@ -106,7 +106,7 @@ fn parse_tagged(text: &str) -> Option<Value> {
         fields.insert(key.to_owned(), v);
         body = more.trim_start();
     }
-    // A provider may wrap an explicit request for assistance in its generic
+    // A provider may wrap an explicit coordination request in its generic
     // "tool" invocation. Preserve the action and typed parameters verbatim.
     // Never infer a recipient, repair a broken tag or turn it into a tool.
     if invocation == "tool" {
@@ -120,6 +120,7 @@ fn parse_tagged(text: &str) -> Option<Value> {
                 "progress",
             ],
             Some("request_help") => &["action", "request", "progress"],
+            Some("read_project_goal") => &["action", "source", "progress"],
             _ => return normalize(invocation, fields),
         };
         if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
