@@ -816,8 +816,8 @@ minutes 是启动会记录，原任务约定和权限不变。
         let mut input_mounts = if independent {
             Vec::new()
         } else if tier == CapabilityTier::WorkspaceExec && job.purpose == "integrate" {
-            let (mounts, note) = Self::prepare_integration_workspace(job, &mut session).await?;
-            user_prompt = compact_integrate_user_prompt(&user_prompt);
+            let (mut mounts, note) = Self::prepare_integration_workspace(job, &mut session).await?;
+            user_prompt = compact_integrate_user_prompt(&user_prompt, &mut mounts);
             user_prompt.push_str(&note);
             mounts
         } else if tier == CapabilityTier::WorkspaceExec {
@@ -1319,7 +1319,7 @@ fn compact_review_user_prompt(raw_user: &str, bundle: &evidence::EvidenceBundle)
     envelope.to_string()
 }
 
-fn compact_integrate_user_prompt(raw_user: &str) -> String {
+fn compact_integrate_user_prompt(raw_user: &str, mounts: &mut Vec<InputMount>) -> String {
     let Ok(mut envelope) = serde_json::from_str::<Value>(raw_user) else {
         return raw_user.to_owned();
     };
@@ -1339,8 +1339,17 @@ fn compact_integrate_user_prompt(raw_user: &str) -> String {
                     if let Some(text) = value.as_str() {
                         if text.chars().count() > 1024 {
                             let preview: String = text.chars().take(160).collect();
+                            // Only the authorized, completed child values from
+                            // this assignment. Never use user text as a path.
+                            let slot = mounts.len();
+                            let name = format!("accepted_{slot}.txt");
+                            mounts.push(InputMount::ProjectFile {
+                                name: name.clone(),
+                                bytes: text.as_bytes().to_vec(),
+                            });
                             *value = json!({
                                 "ref_type": "child_output_summary",
+                                "read_only_text":format!("_inputs/reference_{slot}/file_{name}"),
                                 "size_bytes": text.len(),
                                 "preview": format!("{preview}..."),
                             });
@@ -2090,6 +2099,27 @@ mod context_tests {
     use super::*;
     use ai_company_domain::EmploymentId;
     use axum::{routing::post, Json, Router};
+
+    #[test]
+    fn integration_summary_links_the_complete_authorized_utf8_text() {
+        let original = "例".repeat(1024) + "末尾";
+        let assignment = json!({"deliveries":[{"outputs":{"../name":original,"short":"短文"}}]});
+        let raw = json!({"assignment":assignment.to_string()}).to_string();
+        let mut mounts = vec![InputMount::ProjectFile {
+            name: "existing".into(),
+            bytes: vec![1],
+        }];
+        let summary = compact_integrate_user_prompt(&raw, &mut mounts);
+        assert_eq!(mounts.len(), 2);
+        let InputMount::ProjectFile { name, bytes } = &mounts[1] else {
+            panic!("expected text")
+        };
+        assert_eq!(bytes, original.as_bytes());
+        assert_eq!(name, "accepted_1.txt");
+        assert!(summary.contains("_inputs/reference_1/file_accepted_1.txt"));
+        assert!(!summary.contains("末尾"));
+        assert!(summary.contains("短文"));
+    }
 
     #[test]
     fn policy_demands_a_real_rule_without_approving_work() {
