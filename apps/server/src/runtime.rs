@@ -194,6 +194,9 @@ impl Settings {
                 .map(|v| &v["project"]["conditions"])
                 .filter(|v| v.is_object())
             {
+                if c["returned_snapshot_available"] == true {
+                    system.push_str(" 本任务原受派人恢复执行时可只读取得本人最近一次被退回的交付快照。仅此项可见性已恢复，其他缺口仍需自行判断。");
+                }
                 system.push_str(&format!(" 当前任务绑定输入已验收 {} / {}，无子任务时已验收非整数整合输入在执行时直接提供给原受派人。请重新判断原等待理由是否成立，自行决定继续等待或解除。",c["accepted_inputs"],c["total_inputs"]));
             }
         }
@@ -824,6 +827,29 @@ minutes 是启动会记录，原任务约定和权限不变。
         };
         if !independent && tier == CapabilityTier::WorkspaceExec {
             workspace::pin_inputs(db, job, &mut input_mounts).await?;
+            if let Ok(epoch) = env::var("AI_COMPANY_EXECUTION_EPOCH") {
+                let snapshots = db.rework_inputs(job, &epoch).await?;
+                if let Some(items) = snapshots.as_object() {
+                    for (i, (key, item)) in items.iter().enumerate() {
+                        let input_name = format!("returned_{}_{}", job.id.simple(), i);
+                        let mount = if matches_kind(item, "manifest") {
+                            InputMount::Manifest {
+                                input_name: input_name.clone(),
+                                manifest: serde_json::from_value(item.clone())?,
+                            }
+                        } else if matches_kind(item, "artifact") {
+                            InputMount::Artifact {
+                                input_name: input_name.clone(),
+                                artifact: serde_json::from_value(item.clone())?,
+                            }
+                        } else {
+                            continue;
+                        };
+                        user_prompt.push_str(&format!("\n本人本任务上次退回的只读快照 {key} 在 _inputs/{input_name}。可自行决定如何使用，在工作区内另行编辑。"));
+                        input_mounts.push(mount);
+                    }
+                }
+            }
         }
         if tier == CapabilityTier::WorkspaceExec && job.prompt.contains("materials") {
             for (name, bytes) in db.project_inputs(job).await? {

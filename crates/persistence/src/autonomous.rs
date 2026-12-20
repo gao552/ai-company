@@ -19,13 +19,14 @@ impl Database {
         self.schedule_meetings().await?;
         // A wake-up asks for a new decision. It cannot resolve a block, renew
         // a failed step, bypass a human request, or override a paused project.
+        let epoch = std::env::var("AI_COMPANY_EXECUTION_EPOCH").ok();
         let changed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM runtime_jobs j
             JOIN tasks t ON t.id=j.task_id AND t.version=j.task_version
             LEFT JOIN project_automation a ON a.project_id=t.project_id
             WHERE j.state='waiting' AND j.purpose IN ('unblock','integrate')
             AND j.reviewed_conditions IS NOT NULL AND j.owner_request IS NULL AND NOT coalesce(a.paused,false)
-            AND j.reviewed_conditions IS DISTINCT FROM task_review_conditions(t.id))")
-            .fetch_one(self.pool()).await.map_err(db_error)?;
+            AND j.reviewed_conditions IS DISTINCT FROM task_review_conditions(t.id,$1))")
+            .bind(epoch.as_deref()).fetch_one(self.pool()).await.map_err(db_error)?;
         if changed {
             sqlx::query(
                 "UPDATE runtime_jobs j SET state='ready',queue_position=DEFAULT,updated_at=now()
@@ -33,9 +34,10 @@ impl Database {
             WHERE j.task_id=t.id AND j.task_version=t.version AND u.enabled
               AND j.state='waiting' AND j.purpose IN ('unblock','integrate')
               AND j.reviewed_conditions IS NOT NULL AND j.owner_request IS NULL
-              AND j.reviewed_conditions IS DISTINCT FROM task_review_conditions(t.id)
+              AND j.reviewed_conditions IS DISTINCT FROM task_review_conditions(t.id,$1)
               AND EXISTS(SELECT FROM restartable_jobs a WHERE a.id=j.id)",
             )
+            .bind(epoch.as_deref())
             .execute(self.pool())
             .await
             .map_err(db_error)?;

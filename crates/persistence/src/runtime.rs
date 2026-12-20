@@ -763,7 +763,7 @@ impl Database {
               'my_profile',wp.profile,
               'project',(SELECT jsonb_build_object('id',s.project_id,'name',project.name,'lead',project.lead,
                  'policy',(SELECT to_jsonb(pol)-'project_id' FROM project_policies pol WHERE pol.project_id=s.project_id),
-                 'conditions',CASE WHEN j.purpose IN ('unblock','integrate') THEN task_review_conditions(j.task_id) END,
+                 'conditions',CASE WHEN j.purpose IN ('unblock','integrate') THEN task_review_conditions(j.task_id,$4) END,
                  'can_invite',s.support_until IS NULL,
                  'workspace',(SELECT to_jsonb(f)-'employee'-'project_id' FROM employee_folders f
                     WHERE f.project_id=s.project_id AND f.employee=s.employee),
@@ -819,7 +819,7 @@ impl Database {
                 WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,
                 EXISTS(SELECT FROM employee_plans a JOIN work_patterns w ON w.id=a.pattern_id
                     WHERE a.job_id=j.id AND w.agent_id IS NOT NULL),j.queue_position LIMIT 1")
-            .bind(agent.into_uuid()).bind(automatic).bind(self.occupied()).fetch_optional(self.pool()).await.map_err(db_error)?;
+            .bind(agent.into_uuid()).bind(automatic).bind(self.occupied()).bind(std::env::var("AI_COMPANY_EXECUTION_EPOCH").ok()).fetch_optional(self.pool()).await.map_err(db_error)?;
         let Some(r) = row else { return Ok(None) };
         let mut prompt: String = r.get("work_context");
         if let Some(accepted) = r.get::<Option<serde_json::Value>, _>("leaf_inputs") {

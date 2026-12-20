@@ -209,6 +209,48 @@ async fn policy_wakes_only_the_current_reviewer_and_never_resolves_work() {
             resumed.coordination.as_ref().unwrap()["project"]["policy"]["revision"],
             3
         );
+        let mark = br#"{"execution_epoch":"current"}"#;
+        db.checkpoint_session(
+            &resumed,
+            &step(
+                Outcome::Done,
+                json!({"progress":"完成","outputs":{"result":"内容"}}),
+            ),
+            Some(mark),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        tick().await;
+        let review = db.next_job(pm.id).await.unwrap().unwrap();
+        assert_eq!(review.purpose, "review");
+        // Synthetic frozen reference for testing selection, never read as an actual file.
+        let frozen = json!({"result":{"ref_type":"manifest","manifest_id":"mf_test"}});
+        sqlx::query("UPDATE task_submissions SET snapshots=$1 WHERE task_id=(SELECT task_id FROM runtime_jobs WHERE id=$2)")
+          .bind(&frozen).bind(resumed.id).execute(db.pool()).await.unwrap();
+        assert_eq!(
+            db.rework_inputs(&review, "current").await.unwrap(),
+            json!({})
+        );
+        db.checkpoint(
+            &review,
+            &step(
+                Outcome::Done,
+                json!({"action":"return","progress":"请补充"}),
+            ),
+        )
+        .await
+        .unwrap();
+        tick().await;
+        tick().await;
+        let mut redo = db.next_job(staff.id).await.unwrap().unwrap();
+        assert_eq!(db.rework_inputs(&redo, "current").await.unwrap(), frozen);
+        assert_eq!(db.rework_inputs(&redo, "old").await.unwrap(), json!({}));
+        redo.employment = manager;
+        assert_eq!(db.rework_inputs(&redo, "current").await.unwrap(), json!({}));
+        redo.employment = employee;
+        redo.steps += 1;
+        assert_eq!(db.rework_inputs(&redo, "current").await.unwrap(), json!({}));
     }
     with_db(check).await;
 }

@@ -69,6 +69,26 @@ impl Database {
         .map_err(|_| TaskError::Invalid)?
     }
 
+    /// A frozen return is readable only by the same live seat. A reviewer
+    /// receives an availability flag, never another worker's private session.
+    pub async fn rework_inputs(&self, job: &Job, epoch: &str) -> StoreResult<Value> {
+        sqlx::query_scalar(
+            "SELECT coalesce(returned_inputs(t.id,$5),'{}'::jsonb)
+            FROM scoped_runtime_jobs j JOIN tasks t ON t.id=j.task_id AND t.version=j.task_version
+            WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready'
+            AND j.purpose=$4 AND j.purpose IN ('execute','integrate') AND t.assignee=$2",
+        )
+        .bind(job.id)
+        .bind(job.employment.into_uuid())
+        .bind(job.steps)
+        .bind(&job.purpose)
+        .bind(epoch)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_error)
+        .map(|v| v.unwrap_or_else(|| json!({})))
+    }
+
     /// Only the lead of the next round sees the previous stage's snapshots.
     pub async fn stage_inputs(&self, job: &Job) -> StoreResult<Value> {
         sqlx::query_scalar(
