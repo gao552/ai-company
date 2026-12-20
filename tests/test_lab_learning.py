@@ -100,6 +100,29 @@ class GraphTests(unittest.TestCase):
         return learning.Learning(self.root, key or self.request, self.role, exe,
                                  dict(os.environ, RUNTIME_SANDBOX_IMAGE=""), commit, budget)
 
+    def test_management_prompt_follows_role_scope_across_resume(self):
+        for scope in (None, "部门", "公司"):
+            with self.subTest(scope=scope):
+                key = str(uuid4())
+                self.role = dict(title="美术负责人", responsibilities="设计画面")
+                if scope:
+                    self.role["management_scope"] = scope
+                ask = Mock(return_value=dict(action="pause", reason="稍后继续"))
+                for _ in range(2):
+                    with self.assertRaises(learning.Paused):
+                        self.open(3, key=key).run(ask)
+                self.assertEqual(ask.call_count, 2)
+                for call in ask.call_args_list:
+                    instruction, context = call.args
+                    self.assertEqual(context["role"], self.role)
+                    if scope is None:
+                        self.assertEqual(instruction, learning.OPERATIONS)
+                    else:
+                        self.assertIn(scope + "负责人", instruction)
+                        for topic in ("管理团队", "拆解任务", "分配任务", "验收", "反馈"):
+                            self.assertIn(topic, instruction)
+                        self.assertIn(learning.OPERATIONS, instruction)
+
     def test_recursive_reuse_resume_and_coverage(self):
         fetches = []
 

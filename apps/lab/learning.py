@@ -296,13 +296,19 @@ class Learning:
 
     def run(self, ask):
         s = self.state
+        instruction = OPERATIONS
+        scope = s["role"].get("management_scope")
+        if scope in ("公司", "部门"):
+            instruction = (f"你是{scope}负责人。除岗位专业知识外，还要学习如何管理团队，"
+                           "包括拆解任务、根据员工能力分配任务、验收员工的工作成果并给出反馈。\n"
+                           + OPERATIONS)
         while not s["finished"]:
             if s["used"] >= s["limit"]:
                 raise Paused("学习轮次已用完，可追加预算后继续")
             # Reserve before inference. A restart cannot grant free repeated turns.
             s["used"] += 1
             self.checkpoint("自主研究与练习", reservation=True)
-            action = ask(OPERATIONS, self.context())
+            action = ask(instruction, self.context())
             key = sha256(json.dumps(action, sort_keys=True).encode()).hexdigest()
             repeat = len(s["history"]) >= 2 and all(h["key"] == key for h in s["history"][-2:])
             if repeat:
