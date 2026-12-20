@@ -1,6 +1,9 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
-    agenda::{AgendaStore, Consultation, NewPlan, PlanAction},
+    agenda::{
+        AgendaStore, Consultation, ControlPreparation, NewPlan, OpeningResearch, PlanAction,
+        ResearchControl,
+    },
     employee::{EmployeeToolError as Error, Result},
     ports::{StoreError, StoreResult},
 };
@@ -57,23 +60,50 @@ pub(super) async fn follow_up(tx: &mut Tx<'_>, job: Uuid, speech: &str) -> Store
     Ok(())
 }
 
-#[async_trait]
-impl AgendaStore for Database {
-    async fn consult(&self, owner: HumanId, input: Consultation) -> Result<Vec<Uuid>> {
+impl Database {
+    async fn assign_questions(
+        &self,
+        owner: HumanId,
+        mut input: Consultation,
+        preparation: Option<bool>,
+    ) -> Result<Vec<Uuid>> {
         if !input.valid() {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         crate::employee::require_owner(&mut tx, owner).await?;
+        if preparation.is_some() {
+            let lead = crate::project::lock_project(&mut tx, input.source).await?;
+            let started: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM tasks WHERE project_id=$1) OR EXISTS(
+                 SELECT FROM opening_turns WHERE project=$1::uuid::text)",
+            )
+            .bind(input.source)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if started {
+                return Err(Error::Conflict);
+            }
+            if !input.recipients.contains(&lead) {
+                input.recipients.push(lead);
+            }
+        }
         if !crate::material::can_share(&mut tx, None, &input.materials).await? {
             return Err(Error::Invalid);
         }
-        let ids:Vec<Uuid>=sqlx::query_scalar("INSERT INTO employee_plans(employment_id,request_id,title,due_at,automatic,consultation,allow_sharing)
-            SELECT e.id,gen_random_uuid(),$1,now(),true,$2,$3 FROM employments e
-            WHERE e.id=ANY($4) AND e.status='active' ORDER BY e.id FOR SHARE OF e RETURNING id")
+        let ids:Vec<Uuid>=sqlx::query_scalar("INSERT INTO employee_plans(employment_id,request_id,title,due_at,automatic,consultation,allow_sharing,premeeting,research_web)
+            SELECT e.id,gen_random_uuid(),$1,now(),true,$2,$3,$5,$6 FROM employments e
+            WHERE e.id=ANY($4) AND e.status='active' ORDER BY e.id FOR SHARE OF e
+            ON CONFLICT (consultation,employment_id) WHERE premeeting DO NOTHING RETURNING id")
             .bind(input.topic.trim()).bind(input.source).bind(input.allow_sharing).bind(&input.recipients)
+            .bind(preparation.is_some()).bind(preparation.unwrap_or(false))
             .fetch_all(&mut *tx).await.map_err(db_error)?;
-        if ids.len() != input.recipients.len() {
+        if ids.len() != input.recipients.len() && (preparation.is_none() ||
+            sqlx::query_scalar::<_,i64>("SELECT count(*) FROM employee_plans p JOIN employments e ON p.employment_id=e.id
+                WHERE p.consultation=$1 AND p.premeeting AND p.employment_id=ANY($2) AND e.status='active'")
+                .bind(input.source).bind(&input.recipients).fetch_one(&mut *tx).await.map_err(db_error)?
+            != input.recipients.len() as i64) {
             return Err(Error::Invalid);
         }
         sqlx::query(
@@ -89,12 +119,67 @@ impl AgendaStore for Database {
         tx.commit().await.map_err(db_error)?;
         Ok(ids)
     }
+}
+
+#[async_trait]
+impl AgendaStore for Database {
+    async fn consult(&self, owner: HumanId, input: Consultation) -> Result<Vec<Uuid>> {
+        self.assign_questions(owner, input, None).await
+    }
+
+    async fn prepare(&self, owner: HumanId, input: OpeningResearch) -> Result<Vec<Uuid>> {
+        self.assign_questions(
+            owner,
+            Consultation {
+                source: input.source,
+                topic: input.topic,
+                recipients: input.recipients,
+                materials: input.materials,
+                allow_sharing: false,
+            },
+            Some(input.web),
+        )
+        .await
+    }
+
+    async fn control_preparation(&self, owner: HumanId, input: ControlPreparation) -> Result<()> {
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        crate::employee::require_owner(&mut tx, owner).await?;
+        crate::project::lock_project(&mut tx, input.source).await?;
+        let job: Uuid=sqlx::query_scalar("SELECT job_id FROM employee_plans
+            WHERE id=$1 AND consultation=$2 AND premeeting AND closed_at IS NULL AND job_id IS NOT NULL FOR UPDATE")
+            .bind(input.id).bind(input.source).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(Error::Conflict)?;
+        let pause = matches!(input.action, ResearchControl::Pause);
+        let changed = sqlx::query(
+            "UPDATE runtime_jobs j SET state=CASE WHEN $3 THEN 'waiting' ELSE 'ready' END,
+            steps=j.steps+1,queue_position=DEFAULT,updated_at=now()
+            FROM scoped_runtime_jobs s WHERE j.id=$1 AND j.steps=$2 AND s.id=j.id
+              AND CASE WHEN $3 THEN j.state='ready' ELSE j.state IN ('waiting','failed') END",
+        )
+        .bind(job)
+        .bind(input.step)
+        .bind(pause)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("UPDATE employee_plans SET delay_granted=delay_reason IS NOT NULL OR delay_granted,delay_reason=NULL WHERE id=$1")
+            .bind(input.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
 
     async fn consultations(&self, owner: HumanId, source: Uuid) -> Result<Value> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         crate::employee::require_owner(&mut tx, owner).await?;
         let items=sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object(
             'id',p.id,'actor',p.employment_id,'topic',p.title,'state',coalesce(p.outcome,j.state,'scheduled'),
+            'research',p.premeeting,'delay',p.delay_reason,'web',p.research_web,'steps',coalesce(j.steps,0),
             'response',p.response,'allow_sharing',p.allow_sharing,'materials',ARRAY(
             SELECT material_id FROM material_shares WHERE plan_id=p.id ORDER BY ordinal))
             ORDER BY p.created_at),'[]') FROM employee_plans p LEFT JOIN runtime_jobs j ON p.job_id=j.id
@@ -154,7 +239,7 @@ impl AgendaStore for Database {
     async fn agenda(&self, actor: EmploymentId) -> Result<Value> {
         sqlx::query_scalar("SELECT coalesce((SELECT jsonb_agg(to_jsonb(rows) ORDER BY rows.created_at DESC) FROM (
            SELECT p.id,p.request_id,p.title,p.task_id,p.automatic,p.created_at,p.due_at,p.wake_on,p.ready_at,
-             CASE WHEN p.support_origin IS NOT NULL THEN 'support' WHEN p.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END AS source,
+             CASE WHEN p.premeeting THEN 'research' WHEN p.support_origin IS NOT NULL THEN 'support' WHEN p.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END AS source,
              p.reason,p.message_id,p.closed_at,p.note,p.response,
              coalesce(p.outcome,j.state,CASE WHEN p.ready_at IS NULL THEN 'scheduled' ELSE 'due' END) AS state
            FROM employee_plans p LEFT JOIN runtime_jobs j ON j.id=p.job_id LEFT JOIN work_patterns w ON w.id=p.pattern_id

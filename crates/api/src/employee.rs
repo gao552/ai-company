@@ -1607,6 +1607,23 @@ async fn reserve_leadership<S: FoundingStore>(
     Ok(Json(json!({"reserved":true})))
 }
 
+async fn prepare<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<ai_company_application::agenda::OpeningResearch>,
+) -> Reply {
+    Ok(Json(json!({"plans":store.prepare(p.human,input).await?})))
+}
+
+async fn control_preparation<S: AgendaStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<ai_company_application::agenda::ControlPreparation>,
+) -> Reply {
+    store.control_preparation(p.human, input).await?;
+    Ok(Json(json!({"updated":true})))
+}
+
 async fn consult<S: AgendaStore>(
     State(store): State<Arc<S>>,
     Extension(p): Extension<Principal>,
@@ -1659,6 +1676,8 @@ where
             get(operations::<S>).post(control::<S>),
         )
         .route("/consultations", post(consult::<S>))
+        .route("/opening-research", post(prepare::<S>))
+        .route("/opening-research/control", post(control_preparation::<S>))
         .route(
             "/consultations/{source}",
             get(consultations::<S>).delete(close_consultations::<S>),

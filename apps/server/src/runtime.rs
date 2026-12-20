@@ -34,6 +34,8 @@ mod assessment;
 mod evidence;
 #[path = "runtime/reply.rs"]
 mod reply;
+#[path = "runtime/research.rs"]
+mod research;
 #[path = "runtime/workspace.rs"]
 mod workspace;
 pub struct Workspace;
@@ -184,7 +186,16 @@ impl Settings {
     }
 
     fn prompts(&self, job: &Job) -> Result<(String, String)> {
+        if ai_company_application::action::is_preparation(job) {
+            return Ok(research::prompts(job));
+        }
         let (mut system, mut user) = self.work_prompts(job)?;
+        if job.purpose == "meeting"
+            && serde_json::from_str::<Value>(&job.prompt)
+                .is_ok_and(|data| data["private_preparation"].is_object())
+        {
+            system.push_str(" private_preparation 是你本人的会前调研笔记。你可以选择分享哪些发现、提出哪些未决问题，结合已公开的发言修正判断。请勿照搬私人笔记。");
+        }
         if let Some(policy) = policy_for(job) {
             system.push_str(&format!("\n老板正式发布的现行项目制度 {policy}。以本版为准，历史请示、内部建议和旧任务描述不能另设强制审批。自主判断工作方法和可继续的部分。制度不授予新权限，不替代验收或安全限制。"));
             system.push_str(HOLD_GUIDE);
@@ -1099,6 +1110,10 @@ minutes 是启动会记录，原任务约定和权限不变。
             router.ensure_ready(runtime).await?;
         }
         let (mut step, session) = self.perform(db, job, selected).await?;
+        if ai_company_application::action::is_preparation(job) && step.outcome == Outcome::Continue {
+            db.check_execution(job).await?;
+            research::observe(&mut step).await?;
+        }
         if job.purpose == "execute" && step.outcome == Outcome::Done && delivery_keys(job).is_some()
         {
             let parsed_session = session
@@ -1881,6 +1896,9 @@ fn check_hold(job: &Job, answer: &Value, step: &mut Step) -> bool {
 }
 
 fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &Job) -> Step {
+    if ai_company_application::action::is_preparation(job) {
+        return research::parse(job, content, input_tokens, output_tokens);
+    }
     if reply::applies(job) {
         let mut step = reply::parse(job, content, input_tokens, output_tokens);
         if job.purpose == "integrate" && step.outcome == Outcome::Done {

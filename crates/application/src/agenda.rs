@@ -119,8 +119,38 @@ impl Consultation {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningResearch {
+    pub source: Uuid,
+    pub topic: String,
+    pub recipients: Vec<Uuid>,
+    #[serde(default)]
+    pub materials: Vec<Uuid>,
+    #[serde(default)]
+    pub web: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchControl {
+    Pause,
+    Resume,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPreparation {
+    pub source: Uuid,
+    pub id: Uuid,
+    pub step: i64,
+    pub action: ResearchControl,
+}
+
 #[async_trait]
 pub trait AgendaStore: Send + Sync {
+    async fn prepare(&self, owner: HumanId, input: OpeningResearch) -> Result<Vec<Uuid>>;
+    async fn control_preparation(&self, owner: HumanId, input: ControlPreparation) -> Result<()>;
     async fn consult(&self, owner: HumanId, input: Consultation) -> Result<Vec<Uuid>>;
     async fn consultations(&self, owner: HumanId, source: Uuid) -> Result<Value>;
     async fn close_consultations(&self, owner: HumanId, source: Uuid) -> Result<()>;

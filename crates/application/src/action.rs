@@ -5,6 +5,52 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// Preparation is personal work. Only a delay request's reason is public.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Preparation {
+    Continue { progress: String },
+    Pause { progress: String },
+    RequestDelay { progress: String, reason: String },
+    Recall { progress: String, query: String },
+    ReadMaterial { progress: String, material: Uuid },
+    Revisit { progress: String, step: i64 },
+    Research { progress: String, request: Value },
+    Done { progress: String },
+}
+
+impl Preparation {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let command: Self = serde_json::from_str(raw).ok()?;
+        let valid =
+            |s: &str, max| !s.trim().is_empty() && !s.contains('\0') && s.chars().count() <= max;
+        let ok = match &command {
+            Self::RequestDelay { reason, .. } => valid(reason, 500),
+            Self::Recall { query, .. } => valid(query, 200),
+            Self::Revisit { step, .. } => *step > 0,
+            Self::Research { request, .. } => request.is_object(),
+            _ => true,
+        };
+        (ok && valid(command.note(), 8000)).then_some(command)
+    }
+    pub fn note(&self) -> &str {
+        match self {
+            Self::Continue { progress }
+            | Self::Pause { progress }
+            | Self::RequestDelay { progress, .. }
+            | Self::Recall { progress, .. }
+            | Self::ReadMaterial { progress, .. }
+            | Self::Revisit { progress, .. }
+            | Self::Research { progress, .. }
+            | Self::Done { progress } => progress,
+        }
+    }
+}
+
+pub fn is_preparation(job: &Job) -> bool {
+    job.purpose == "agenda" && assignment(job)["source"] == "research"
+}
+
 /// A project lead can revisit an issued requirement, never an arbitrary document.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,6 +237,21 @@ impl Coordination {
 }
 
 pub fn available(job: &Job) -> Vec<&'static str> {
+    if is_preparation(job) {
+        let mut choices = vec!["continue", "pause", "recall", "revisit", "done"];
+        let work = assignment(job);
+        if work["research"]["meeting_started"] != true {
+            choices.push("request_delay");
+        }
+        if job
+            .coordination
+            .as_ref()
+            .is_some_and(|c| c["project"].is_object())
+        {
+            choices.push("read_material");
+        }
+        return choices;
+    }
     let mut result = Vec::new();
     if matches!(job.purpose.as_str(), "agenda" | "meeting")
         && assignment(job)["recruitment"].is_object()
@@ -289,6 +350,14 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
     let action = data["action"].as_str()?;
     if !available(job).contains(&action) {
         return None;
+    }
+    if is_preparation(job) {
+        let command = Preparation::parse(raw)?;
+        return Some(if let Preparation::Done { progress } = command {
+            (Outcome::Done, progress)
+        } else {
+            (Outcome::Coordinate, raw.into())
+        });
     }
     if is_coordination(job, raw) {
         Coordination::parse(raw, &job.purpose, job.employment.into_uuid())?;

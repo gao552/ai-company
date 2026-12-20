@@ -22,6 +22,8 @@ mod message;
 mod organization;
 #[path = "postgres/policy.rs"]
 mod policy;
+#[path = "postgres/preparation.rs"]
+mod preparation;
 #[path = "postgres/project.rs"]
 mod project;
 #[path = "postgres/reporting.rs"]

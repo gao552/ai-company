@@ -296,6 +296,8 @@ class Lab(CompanyLifecycle):
             RUN_MIGRATIONS="true",
             DATABASE_URL=f"postgres://tester:{dbpass}@127.0.0.1:{pgport}/room",
             MIGRATIONS_DIR=str(ROOT / "migrations"),
+            AI_COMPANY_RESEARCH_PYTHON=sys.executable,
+            AI_COMPANY_RESEARCH_READER=str(HERE / "premeeting_reader.py"),
             RUNTIME_MODEL=MODEL,
             RUNTIME_MODEL_URL=endpoint,
             RUNTIME_MODEL_KEY=key,
@@ -540,8 +542,10 @@ class Lab(CompanyLifecycle):
         state["operations"] = self.operations()
         state["shared_workspace"] = str(self.project_dir / "repo") if self.project_dir else None
         lead = self.project_lead or self.director
-        state["consultations"] = (self.api(f"/owner/v1/consultations/{self.source}", method="GET")
-                                  if self.project_id else [])
+        questions = (self.api(f"/owner/v1/consultations/{self.source}", method="GET")
+                     if self.project_id else [])
+        state["consultations"] = [q for q in questions if not q.get("research")]
+        state["research"] = [q for q in questions if q.get("research")]
         if self.phase == "meeting":
             jobs = {j["id"]: j for j in state["jobs"]}
             last = self.rounds[-1]["jobs"] if self.rounds else {}
@@ -579,8 +583,10 @@ class Lab(CompanyLifecycle):
         with HTTP.open(req, timeout=30) as response:
             return response.read()
 
-    def speak(self, body, *, consult=False):
+    def speak(self, body, *, consult=False, research=False):
         text = body["text"].strip()
+        if research and (self.rounds or self.phase not in ("company", "meeting")):
+            raise ValueError("会前调研只在首次讨论前发起")
         if not text or "\0" in text or self.phase not in ("company", "meeting"):
             raise ValueError("请先打开公司并填写议题或征询内容")
         if not self.leaders_ready():
@@ -599,6 +605,10 @@ class Lab(CompanyLifecycle):
             # Opening and consultation recipients never acquire membership.
             initial = body.get("team_members", [])
             self.begin_project(body.get("project_id"), body.get("project_lead"), initial)
+        if research:
+            self.api("/owner/v1/opening-research", dict(source=self.source, topic=text,
+                     recipients=members, materials=ids, web=body.get("web") is True))
+            return
         if consult:
             self.api("/owner/v1/consultations", dict(source=self.source, topic=text,
                      recipients=members, materials=ids, allow_sharing=body.get("allow_sharing") is True))
@@ -886,8 +896,13 @@ class Lab(CompanyLifecycle):
             self.api(self.team_path() + "/library", body)
         elif path == "/archive":
             self.archive()
-        elif path in ("/speak", "/consult"):
-            self.speak(body, consult=path == "/consult")
+        elif path == "/research-control":
+            if not self.project_id or body.get("action") not in ("pause", "resume"):
+                raise ValueError("请检查当前项目和调研状态")
+            self.api("/owner/v1/opening-research/control", dict(
+                source=self.source, id=body["id"], step=body["step"], action=body["action"]))
+        elif path in ("/speak", "/consult", "/research"):
+            self.speak(body, consult=path == "/consult", research=path == "/research")
         elif path == "/open":
             if self.phase != "idle":
                 raise ValueError("请先关闭当前公司")

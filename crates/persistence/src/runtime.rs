@@ -254,6 +254,12 @@ impl RuntimeStore for Database {
                 if !crate::material::can_share(&mut tx, None, materials).await? {
                     return Err(StoreError::Constraint("invalid meeting materials".into()));
                 }
+                // Serialize the first turn against assigning a new preparation round.
+                sqlx::query("SELECT id FROM projects WHERE id=$1 FOR SHARE")
+                    .bind(source)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
                 opening_materials = materials;
                 let project_reports:Option<serde_json::Value>=sqlx::query_scalar("SELECT coalesce((
                     SELECT jsonb_agg(jsonb_build_object('id',m.employee,'name',a.name,'position',pos.title) ORDER BY m.employee)
@@ -626,9 +632,13 @@ impl RuntimeStore for Database {
         session: Option<&[u8]>,
     ) -> StoreResult<()> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
+        let mut preparation = None;
         if job.purpose == "agenda" {
-            sqlx::query("SELECT id FROM employee_plans WHERE job_id=$1 AND employment_id=$2 AND closed_at IS NULL FOR UPDATE")
+            let (plan,private):(Uuid,bool)=sqlx::query_as("SELECT id,premeeting FROM employee_plans WHERE job_id=$1 AND employment_id=$2 AND closed_at IS NULL FOR UPDATE")
                 .bind(job.id).bind(job.employment.into_uuid()).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+            if private {
+                preparation = Some(plan);
+            }
         }
         let state = match step.outcome {
             Outcome::FollowUp => {
@@ -686,7 +696,9 @@ impl RuntimeStore for Database {
         .await
         .map_err(db_error)?
         .ok_or(StoreError::StaleVersion)?;
-        if step.outcome == Outcome::Coordinate {
+        if let Some(plan) = preparation {
+            crate::preparation::record(&mut tx, plan, job, step).await?;
+        } else if step.outcome == Outcome::Coordinate {
             crate::dialogue::coordinate(&mut tx, job, &step.progress).await?;
         } else if job.purpose == "agenda" && step.outcome == Outcome::Done {
             crate::agenda::finish(&mut tx, job.id, &step.progress).await?;
@@ -694,6 +706,7 @@ impl RuntimeStore for Database {
                 .bind(job.id).bind(&step.progress).execute(&mut *tx).await.map_err(db_error)?;
         } else if job.purpose == "meeting" {
             crate::meeting::finish_turn(&mut tx, job.id).await?;
+            crate::preparation::after_meeting(&mut tx, job.id).await?;
         } else if job.purpose == "kickoff" && step.outcome == Outcome::Done {
             crate::meeting::finish_kickoff(&mut tx, job.id).await?;
         }
@@ -722,7 +735,16 @@ impl Database {
                     AND h.status='pending' AND h.related_task_id IS NULL ORDER BY h.created_at))
              FROM recruitment_scope s WHERE s.job=j.id) AS recruitment,
             CASE WHEN j.purpose IN ('meeting','kickoff') AND j.assignment IS JSON OBJECT THEN
-                (j.assignment::jsonb || jsonb_build_object('my_profile',wp.profile))::text
+                (j.assignment::jsonb || jsonb_build_object('my_profile',wp.profile)
+                 || coalesce((SELECT jsonb_build_object('private_preparation',jsonb_build_object(
+                        'topic',prep.title,'note',prep.note,'ready',prep.outcome IS NOT DISTINCT FROM 'done'))
+                     FROM employee_plans prep JOIN projects project ON project.id=prep.consultation
+                     WHERE prep.premeeting AND prep.employment_id=e.id AND project.archived_at IS NULL
+                       AND prep.consultation::text=j.assignment::jsonb->>'opening'
+                       AND (prep.closed_at IS NULL OR prep.outcome='done')
+                       AND NOT EXISTS (SELECT FROM opening_turns prev WHERE prev.project=prep.consultation::text
+                           AND prev.state='done' AND (prev.chair OR prev.employment_id=e.id))
+                     ),'{}'::jsonb))::text
             WHEN j.purpose IN ('plan','integrate') AND EXISTS (SELECT FROM tasks WHERE id=j.task_id AND project_id IS NOT NULL)
             THEN (j.assignment::jsonb || jsonb_build_object('direct_reports',coalesce((
               SELECT jsonb_agg(jsonb_build_object('id',r.id,'name',n.name,'position',pos.title,
@@ -743,7 +765,7 @@ impl Database {
                      ELSE '[]'::jsonb END,
                   'support_tools',ap.support_tools,'support_until',ap.support_until,
                   'requested_by',(SELECT employment_id FROM runtime_jobs WHERE id=ap.support_origin),
-                  'source',CASE WHEN ap.support_origin IS NOT NULL THEN 'support' WHEN ap.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END,
+                  'source',CASE WHEN ap.premeeting THEN 'research' WHEN ap.support_origin IS NOT NULL THEN 'support' WHEN ap.consultation IS NOT NULL THEN 'consultation' WHEN w.position_id IS NOT NULL THEN 'duty' WHEN w.agent_id IS NOT NULL THEN 'initiative' ELSE 'personal' END,
                   'allow_sharing',ap.allow_sharing,
                   'previous_note',(SELECT left(prev.note,2000) FROM employee_plans prev
                      WHERE prev.consultation IS NULL AND ap.consultation IS NULL AND prev.employment_id=ap.employment_id AND prev.task_id IS NOT DISTINCT FROM ap.task_id AND prev.pattern_id IS NOT DISTINCT FROM ap.pattern_id
@@ -755,7 +777,9 @@ impl Database {
                         'state',t.state,'version',t.version,'assignee',t.assignee) ORDER BY t.id)
                     FROM tasks t WHERE (ap.consultation IS NULL AND ap.task_id IS NULL AND t.assignee=j.employment_id AND t.state IN ('working','blocked'))
                        OR (ap.task_id IS NOT NULL AND (t.id=ap.task_id OR t.parent_id=ap.task_id))),'[]')
-                ))::text FROM employee_plans ap LEFT JOIN work_patterns w ON w.id=ap.pattern_id WHERE ap.job_id=j.id AND ap.employment_id=j.employment_id
+                ) || CASE WHEN ap.premeeting THEN jsonb_build_object('research',
+                    (SELECT context FROM preparation_context WHERE id=ap.id)) ELSE '{}'::jsonb END
+                )::text FROM employee_plans ap LEFT JOIN work_patterns w ON w.id=ap.pattern_id WHERE ap.job_id=j.id AND ap.employment_id=j.employment_id
             ) ELSE j.assignment END AS work_context,
             CASE WHEN j.purpose='agenda' OR (j.purpose IN ('plan','execute','review','integrate','unblock')
                 AND EXISTS(SELECT FROM tasks WHERE id=j.task_id AND autonomous))
@@ -828,8 +852,7 @@ impl Database {
             JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
             WHERE e.agent_id=$1 AND e.status='active'
             AND (NOT $2 OR j.id IN (SELECT id FROM eligible_workers($3)))
-            ORDER BY (j.purpose='kickoff' OR EXISTS (SELECT 1 FROM runtime_jobs scheduled
-                WHERE scheduled.id=j.id AND scheduled.meeting_id IS NOT NULL)) DESC,
+            ORDER BY (j.purpose IN ('kickoff','meeting')) DESC,
                 EXISTS(SELECT FROM employee_plans a JOIN work_patterns w ON w.id=a.pattern_id
                     WHERE a.job_id=j.id AND w.agent_id IS NOT NULL),j.queue_position LIMIT 1")
             .bind(agent.into_uuid()).bind(automatic).bind(self.occupied()).bind(std::env::var("AI_COMPANY_EXECUTION_EPOCH").ok()).fetch_optional(self.pool()).await.map_err(db_error)?;

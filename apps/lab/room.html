@@ -89,6 +89,11 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <div class="actions"><small>每次发布生成独立版本，已派发的任务继续使用原版本。</small><button id="publishMaterial">发布资料</button></div></div></details></div>
 <div class="card" id="opinionCard" hidden><div class="between"><h2>独立征询</h2><small id="opinionCount"></small></div><div id="opinions"></div></div>
 <div class="card" id="chat" hidden><div class="between panelTitle"><h2>会议记录</h2><small id="turns"></small></div><div class="scroll" id="messages"></div></div>
+<div class="card" id="researchCard" hidden>
+<div class="between"><h2>会前调研</h2><small id="researchCount" role="status"></small></div>
+<small id="researchTiming"></small>
+<div class="scroll" id="researchList" style="max-height:32vh"></div>
+</div>
 <div class="card compose" id="composer">
 <div class="between"><h2 id="composeTitle">你的开场发言</h2><button class="link" id="sample"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="12" height="12" rx="2"/><path d="M5 6h6M5 9h4"/></svg>载入 SVG 测试题</button></div>
 <textarea id="text" aria-label="主持人发言" placeholder="输入项目需求、交付目标，或你想和负责人讨论的问题…"></textarea>
@@ -98,9 +103,17 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <input id="times" aria-label="视频抽帧秒数" placeholder="视频秒数，如 0,8,15（默认均匀抽帧）"></div>
 <small>每份最多 64 MiB。本轮只共享勾选的文件。视频仅提供抽帧，音频仅供下载。</small>
 <div id="materialList"></div><small id="materialStatus" role="status"></small>
+<div class="projectPanel" id="researchSetup" hidden>
+<small id="researchHint"></small>
+<div class="materialBar" style="justify-content:space-between">
+<label><input type="checkbox" id="researchWeb" autocomplete="off">允许本次调研公开搜索</label>
+<button id="research">发起会前调研</button>
+</div>
+<small>开启搜索后，仅向外部发送公开检索词和网址，不发送完整工作上下文。</small>
+</div>
 <div class="materialBar"><label><input type="checkbox" id="allowSharing">允许受询人在本次征询的内部讨论中共享所选附件</label></div>
 <div id="prepField" hidden style="margin:10px 0">
-<label>本轮讨论的会前准备<select id="prepTopic" style="width:100%;min-width:0"></select></label>
+<label>本轮讨论带入的征询回复<select id="prepTopic" style="width:100%;min-width:0"></select></label>
 <small>每位参会人只带入自己的已完成回复。仍在准备的人也可以参会。</small>
 </div>
 <small id="hint"></small>
@@ -196,6 +209,7 @@ async function act(action,payload={}){
  txt('live',action=='speak'&&state.phase=='idle'?'正在初始化…':'处理中…');
  try{
   const next=await api(action,payload);
+  if(['research','new-project','consult','speak','archive','stop'].includes(action))$('researchWeb').checked=false;
   if(['consult','speak','archive'].includes(action)){selectedMaterials.clear();$('allowSharing').checked=false}
   if(['speak','archive','stop'].includes(action))$('prepTopic').value='';
   if(action=='project-member'&&payload.action==='access')$('accessDialog').close();
@@ -568,7 +582,7 @@ function draw(){
  }
  show('tasks',running);show('watch',running);show('results',!!state.files?.length);
  txt('peopleTitle',idle?'拟设岗位':'在职员工');
- txt('composeTitle',canStart?'发起征询或讨论':'补充议题');txt('send',pending?'等待回复…':'召集讨论　↗');
+ txt('composeTitle',beforeOpening()?'准备项目首会':'补充议题');txt('send',pending?'等待回复…':'召集讨论　↗');
  const over=drawMaterials();
  $('send').disabled=over||(meeting&&pending);
  $('consult').disabled=over;
@@ -576,6 +590,7 @@ function draw(){
  txt('hint','征询只交给勾选人员，各自研究后回复。开会时按名单顺序发言，项目负责人自动参加并最后总结。参会不会改变团队名单。发送将调用模型，正式派工另行确认。');
  $('text').style.minHeight=meeting?'108px':'';if(meeting)$('text').placeholder='输入追问、补充要求或会议决定…';
  people();
+ drawResearch();
  let liveSteps=0,liveIn=0,liveOut=0,liveCache=0;
  for(const j of jobs){
   const calls=j.calls||[];
@@ -675,8 +690,57 @@ $('recruit').onclick=()=>act('recruit');
 $('archive').onclick=()=>{if(confirm(state.phase==='meeting'?'保留会议记录，结束未完成的征询并撤回本项目？':'归档已验收项目，结束未完成的征询并返回公司？'))act('archive')};
 $('harness').onchange=draw;
 $('sample').onclick=async()=>{try{const d=await api('sample');$('text').value=d.text;$('goal').value='制作 SVG 插画并交付答案说明';$('outputs').value='result.svg，答案说明'}catch(e){error(e)}};
-$('heads').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=state.people[c.value].head};
-$('clearAudience').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=false};
+function beforeOpening(){
+ return !state.rounds?.length&&(state.phase==='meeting'||(state.phase==='company'&&state.ready));
+}
+function newResearchers(){
+ const selected=chosen('audience');
+ if(!selected.length)return [];
+ const lead=state.phase==='company'?$('leadPicker').value:state.director;
+ const assigned=new Set((state.research||[]).map(r=>r.actor));
+ return [...new Set([...selected,lead])].filter(id=>id&&!assigned.has(id));
+}
+function researchSelection(){
+ if(!beforeOpening())return;
+ const fresh=newResearchers();
+ $('research').disabled=busy||$('consult').disabled||!fresh.length;
+ txt('researchHint',!fresh.length&&chosen('audience').length?
+  '这些员工和项目负责人已安排调研。可以增选其他员工，或直接召集讨论。':
+  '勾选员工分别调研，项目负责人一同参加。每人只安排一次，由你决定何时开会，不必等齐。');
+}
+function researchControl(item){
+ if(item.state==='ready')return ['pause','暂停'];
+ if(item.state==='waiting'||item.state==='failed')
+  return ['resume',item.delay?'同意延期，继续调研':item.state==='failed'?'重试':'继续调研'];
+ return null;
+}
+function drawResearch(){
+ const rows=state.research||[],before=beforeOpening();
+ show('researchSetup',before);
+ researchSelection();
+ show('researchCard',rows.length>0);
+ txt('researchCount',rows.filter(r=>r.state==='done').length+' / '+rows.length+' 已完成');
+ txt('researchTiming',before?'收到延期申请后，可以继续等待，也可以按期开会。':'首会已召开，未完成的调研仍可继续。');
+ const states={scheduled:'待调度',ready:'调研中',waiting:'已暂停',failed:'调研失败',done:'已完成',cancelled:'已取消',obsolete:'已失效'};
+ render('researchList',rows.map(r=>{
+  const control=researchControl(r);
+  const button=control?'<button data-research="'+esc(r.id)+'" data-step="'+esc(r.steps)+'" data-control="'+control[0]+'">'+control[1]+'</button>':'';
+  return '<div class="task"><div class="between" style="flex-wrap:wrap"><b>'+name(r.actor)+'</b><small>'+
+   esc(states[r.state]||r.state)+' · '+esc(r.steps)+' 步</small>'+button+'</div>'+
+   (r.delay?info('申请延期　'+r.delay):'')+'</div>';
+ }).join(''));
+}
+$('researchList').onclick=e=>{
+ const button=e.target.closest('button[data-research]');
+ if(!button)return;
+ const {research:id,step,control:action}=button.dataset;
+ const item=state.research?.find(r=>r.id===id);
+ if(!item||item.steps!==Number(step)||researchControl(item)?.[0]!==action)return;
+ return act('research-control',{id,step:item.steps,action});
+};
+$('audience').onchange=researchSelection;
+$('heads').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=state.people[c.value].head;researchSelection()};
+$('clearAudience').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=false;researchSelection()};
 function drawPreparation(opinions){
  const field=$('prepTopic'), previous=field.value, topics=new Map();
  for(const item of opinions)if(!topics.has(item.topic))topics.set(item.topic,item.id);
@@ -685,12 +749,16 @@ function drawPreparation(opinions){
  if(previous&&Array.from(field.options).some(o=>o.value===previous))field.value=previous;
 }
 function submitTopic(action){
- const recipients=Array.from($('audience').querySelectorAll('input:checked'),c=>c.value);
+ const research=action==='research';
+ if(research&&(!beforeOpening()||$('research').disabled))return;
+ const recipients=research?newResearchers():chosen('audience');
  if(!recipients.length){error(Error('请先勾选本次参与人员'));return}
- act(action,{...projectFields(),materials:[...selectedMaterials],recipients,text:$('text').value,
+ return act(action,{...projectFields(),materials:[...selectedMaterials],recipients,text:$('text').value,
+  ...(research?{web:$('researchWeb').checked}:{}),
   preparation:action==='speak'&&!$('prepField').hidden?$('prepTopic').value:'',
   allow_sharing:action==='consult'&&$('allowSharing').checked});
 }
+$('research').onclick=()=>submitTopic('research');
 $('consult').onclick=()=>submitTopic('consult');
 $('send').onclick=()=>submitTopic('speak');
 let editingStage=null;

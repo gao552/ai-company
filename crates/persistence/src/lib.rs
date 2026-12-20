@@ -16,6 +16,7 @@ mod meeting;
 mod memory;
 mod message;
 mod operations;
+mod preparation;
 mod project;
 mod repository;
 mod runtime;
