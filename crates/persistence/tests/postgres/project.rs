@@ -894,15 +894,38 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
                 kind: "text".into(),
                 required_at: "execute".into(),
             });
+        work.bindings
+            .push(ai_company_application::delivery::Binding {
+                expected: 2,
+                source: ids[2],
+                output: "result".into(),
+                input: "late".into(),
+                kind: "text".into(),
+                required_at: "integrate".into(),
+            });
         let last = db.iteration(manager, pid, extra).await.unwrap();
         v += 1;
         let bound = TaskId::from_uuid(serde_json::from_value(last["id"].clone()).unwrap());
-        worker.change(bound, 2, Accept).await.unwrap();
-        worker
-            .submit(bound, 3, "核对".into(), outputs())
+        worker.change(bound, 3, Accept).await.unwrap();
+        let seat = db
+            .enqueue(staff, ai_company_application::runtime::Work::Execute(bound))
             .await
             .unwrap();
-        boss.change(bound, 4, Approve).await.unwrap();
+        let employee_agent = member.snapshot().agent_id;
+        let current = db.next_job(employee_agent).await.unwrap().unwrap();
+        assert_eq!(seat, current.id);
+        let ctx: Value = serde_json::from_str(&current.prompt).unwrap();
+        assert_eq!(ctx["resolved_inputs"]["late"], "完成");
+        assert!(db
+            .enqueue(head, ai_company_application::runtime::Work::Execute(bound))
+            .await
+            .is_err());
+        worker
+            .submit(bound, 4, "核对".into(), outputs())
+            .await
+            .unwrap();
+        boss.change(bound, 5, Approve).await.unwrap();
+        assert!(db.check_execution(&current).await.is_err());
         let problem = db
             .iteration(
                 manager,
@@ -943,10 +966,10 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
             boss.change(task, 6, Approve).await.unwrap();
         }
         worker
-            .submit(bound, 6, "复核新版本".into(), outputs())
+            .submit(bound, 7, "复核新版本".into(), outputs())
             .await
             .unwrap();
-        boss.change(bound, 7, Approve).await.unwrap();
+        boss.change(bound, 8, Approve).await.unwrap();
         let info = db.project(h, pid).await.unwrap();
         assert_eq!(info["issues"][0]["id"], problem["id"]);
         assert_eq!(info["issues"][0]["resolved_version"], 7);

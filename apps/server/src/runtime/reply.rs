@@ -54,9 +54,24 @@ fn classify(job: &Job, text: &str) -> Result<(Outcome, String), &'static str> {
         .as_str()
         .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
         .ok_or("请在 progress 中填写具体进度或依据。")?;
-    let simple = fields
-        .keys()
-        .all(|k| matches!(k.as_str(), "action" | "progress"));
+    let hold = policy_for(job).is_some()
+        && matches!(
+            (job.purpose.as_str(), action),
+            ("execute", Some("block")) | ("integrate" | "unblock", Some("wait"))
+        );
+    let simple = fields.keys().all(|k| {
+        matches!(k.as_str(), "action" | "progress")
+            || (hold && matches!(k.as_str(), "cause" | "rule"))
+    });
+    if hold && simple && action == Some("wait") {
+        let basis = ai_company_application::project::hold_basis(
+            policy_for(job).unwrap(),
+            value["cause"].as_str(),
+            value["rule"].as_str().unwrap_or_default(),
+        )
+        .ok_or(HOLD_GUIDE)?;
+        return Ok((Outcome::Wait, format!("{basis} {progress}")));
+    }
     match (job.purpose.as_str(), action) {
         ("execute" | "integrate", Some("continue")) if simple => {
             Ok((Outcome::Continue, progress.to_owned()))

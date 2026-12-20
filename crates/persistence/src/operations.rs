@@ -67,6 +67,38 @@ pub(super) async fn apply(
     if let Some(op) = command {
         lock_project(&mut tx, id).await?;
         let event = match op {
+            Operation::PublishPolicy {
+                expected,
+                ref notice,
+                ref approvals,
+            } => {
+                if expected < 0 || !ai_company_application::project::valid_policy(notice, approvals)
+                {
+                    return Err(Error::Invalid);
+                }
+                // lock_project serializes first publication too. Replaying a stale
+                // edit or the same policy cannot produce another wake-up.
+                sqlx::query(
+                    "INSERT INTO project_policies(project_id,revision,notice,approvals)
+                    SELECT p.id,$2::int+1,$3,$4 FROM projects p
+                    LEFT JOIN project_policies old ON old.project_id=p.id
+                    WHERE p.id=$1 AND p.owner_id=$5 AND coalesce(old.revision,0)=$2
+                      AND (old.notice,old.approvals) IS DISTINCT FROM ($3,$4)
+                    ON CONFLICT(project_id) DO UPDATE SET revision=excluded.revision,
+                    notice=excluded.notice,approvals=excluded.approvals,published_at=now()
+                    RETURNING project_id",
+                )
+                .bind(id)
+                .bind(expected)
+                .bind(notice.trim())
+                .bind(json!(approvals))
+                .bind(owner.into_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .ok_or(Error::Conflict)?;
+                "project.policy_published"
+            }
             Operation::Configure {
                 expected,
                 paused,
@@ -119,6 +151,7 @@ pub(super) async fn apply(
         GROUP BY t.id,t.assignee,e.action HAVING count(*)>=2
     )
     SELECT to_jsonb(u) || jsonb_build_object(
+        'policy',(SELECT to_jsonb(pol)-'project_id' FROM project_policies pol WHERE pol.project_id=u.project_id),
         'no_progress',u.enabled AND EXISTS(SELECT FROM work w WHERE w.state='ready')
            AND now()-greatest(p.created_at,
               (SELECT max(e.occurred_at) FROM task_events e JOIN tasks t ON t.id=e.task_id WHERE t.project_id=p.id),

@@ -114,7 +114,13 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <label>并发上限<input id="slotLimit" type="number" min="1" max="1024" placeholder="跟随服务"></label>
 <label>累计 Token 上限<input id="tokenLimit" type="number" min="1" max="9007199254740991" placeholder="不限"></label>
 <label>无进展提醒（分钟）<input id="idleLimit" type="number" min="1" max="2147483647" required></label>
-</div><p>并发不超过服务上限。暂停或达到预算后停止派发新步骤。已开始的步骤可完成，会议照常到期，人工操作不受影响。</p><button type="submit">保存设置</button></form></details></div></div>
+</div><p>并发不超过服务上限。暂停或达到预算后停止派发新步骤。已开始的步骤可完成，会议照常到期，人工操作不受影响。</p><button type="submit">保存设置</button></form></details>
+<details id="policyPanel"><summary>项目制度与审批依据</summary>
+<p id="policyStatus"></p><form id="policyForm">
+<label>制度正文<textarea id="policyBody" rows="4" maxlength="2400" required></textarea></label>
+<label>强制审批事项与决定人，每行填写「事项 | 决定人」<textarea id="policyRules" rows="3" placeholder="留空表示不另设项目审批"></textarea></label>
+<p>发布后替换当前版本。员工在项目工作时获知制度，相关负责人重新判断等待事项。发布不会直接批准任务或改变访问权限。</p>
+<button type="submit">发布项目制度</button></form></details></div></div>
 <div id="todo" hidden></div>
 <div id="training" hidden></div>
 <div id="tasks" class="card" hidden></div>
@@ -195,6 +201,7 @@ async function act(action,payload={}){
   if(action=='project-member')$('support').value='';
   if(action=='archive'){for(const id of ['leadPicker','initialTeam','audience','docReaders','bindingPicker'])$(id)._last=null}
   if(action=='stop'){location.reload();return}
+  if(action==='operations'&&payload.action==='publish_policy')delete $('policyForm').dataset.dirty;
   state=next;
  }catch(e){error(e)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);draw()}
 }
@@ -723,6 +730,14 @@ $('saveStyle').onclick=async()=>{
 const waitingNames={dependency:'前置任务',input:'交付输入',child:'子任务',review:'验收',blocked:'解除阻塞',support:'协助',speaker:'发言',discussion:'会议'};
 function drawOperations(){
  const s=state.operations;show('operationPanel',!!s);if(!s)return;
+ const policy=s.policy,form=$('policyForm'),ver=String(policy?.revision||0);
+ const switched=form.dataset.project!==s.project_id;
+ if(switched||(!form.dataset.dirty&&form.dataset.rev!==ver)){
+   form.dataset.project=s.project_id;form.dataset.rev=ver;delete form.dataset.dirty;
+   $('policyBody').value=policy?.notice||'';
+   $('policyRules').value=Object.entries(policy?.approvals||{}).map(([a,b])=>a+' | '+b).join('\n');
+ }
+ txt('policyStatus',form.dataset.rev!==ver?'制度已更新，请刷新后核对草稿。':policy?'当前版本 '+ver:'尚未发布项目制度');
  const reached=s.token_limit&&s.tokens>=s.token_limit;
  txt('runStatus',s.paused?'自动执行已暂停':reached?'已达预算上限':'已开启自动调度');
  txt('pauseRun',s.paused?'恢复自动执行':'暂停自动执行');
@@ -754,6 +769,19 @@ function drawOperations(){
    $('slotLimit').value=s.slots??'';$('tokenLimit').value=s.token_limit??'';$('idleLimit').value=s.idle_minutes;
  }
 }
+$('policyForm').oninput=e=>{e.currentTarget.dataset.dirty='1'};
+$('policyForm').onsubmit=e=>{
+ e.preventDefault();
+ const f=e.currentTarget,approvals=Object.create(null),notice=$('policyBody').value.trim();
+ if(!notice)return error(new Error('请填写制度正文'));
+ for(const line of $('policyRules').value.split(/\r?\n/)){
+  if(!line.trim())continue;
+  const pair=line.split('|').map(v=>v.trim());
+  if(pair.length!==2||!pair[0]||!pair[1]||pair[0] in approvals)return error(new Error('请每行填写一个不重复的事项及决定人，用 | 分隔'));
+  approvals[pair[0]]=pair[1];
+ }
+ act('operations',{action:'publish_policy',project:f.dataset.project,expected:Number(f.dataset.rev),notice,approvals});
+};
 $('pauseRun').onclick=()=>{
  const {project_id,revision,slots,token_limit,idle_minutes,paused}=state.operations;
  act('operations',{project:project_id,action:'configure',expected:revision,slots,token_limit,idle_minutes,paused:!paused});

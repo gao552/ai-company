@@ -18,6 +18,8 @@ mod memory;
 mod message;
 #[path = "postgres/organization.rs"]
 mod organization;
+#[path = "postgres/policy.rs"]
+mod policy;
 #[path = "postgres/project.rs"]
 mod project;
 #[path = "postgres/reporting.rs"]

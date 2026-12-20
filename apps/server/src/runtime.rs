@@ -185,6 +185,18 @@ impl Settings {
 
     fn prompts(&self, job: &Job) -> Result<(String, String)> {
         let (mut system, mut user) = self.work_prompts(job)?;
+        if let Some(policy) = policy_for(job) {
+            system.push_str(&format!("\n老板正式发布的现行项目制度 {policy}。以本版为准，历史请示、内部建议和旧任务描述不能另设强制审批。自主判断工作方法和可继续的部分。制度不授予新权限，不替代验收或安全限制。"));
+            system.push_str(HOLD_GUIDE);
+            if let Some(c) = job
+                .coordination
+                .as_ref()
+                .map(|v| &v["project"]["conditions"])
+                .filter(|v| v.is_object())
+            {
+                system.push_str(&format!(" 当前任务绑定输入已验收 {} / {}，无子任务时已验收非整数整合输入在执行时直接提供给原受派人。请重新判断原等待理由是否成立，自行决定继续等待或解除。",c["accepted_inputs"],c["total_inputs"]));
+            }
+        }
         if job.purpose != "execute"
             && serde_json::from_str::<Value>(&job.prompt).is_ok_and(|v| v["training"].is_object())
         {
@@ -779,7 +791,11 @@ minutes 是启动会记录，原任务约定和权限不变。
                 ..RuntimeSession::default()
             },
         };
-        let digest = prompt_digest(&job.prompt);
+        let digest = if let Some(policy) = policy_for(job) {
+            prompt_digest(&format!("{}\n{policy}", job.prompt))
+        } else {
+            prompt_digest(&job.prompt)
+        };
         if session.prompt_hash.as_deref() != Some(&digest) {
             // Roster/minutes or task snapshot changed (e.g. plan resumed after hiring):
             // start a clean session while preserving workspace files if any.
@@ -1522,6 +1538,7 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
     };
     if job.purpose == "execute" && answer["action"] == "block" {
         step.progress = json!({"action":"block","progress":summary}).to_string();
+        check_hold(job, &answer, step);
         return;
     }
     let kinds = output_kinds(job);
@@ -1789,6 +1806,42 @@ fn parse_step(raw: &Value, job: &Job) -> Step {
     parse_step_text(content, input_tokens, output_tokens, job)
 }
 
+fn policy_for(job: &Job) -> Option<&Value> {
+    job.coordination
+        .as_ref()
+        .map(|c| &c["project"]["policy"])
+        .filter(|p| p.is_object())
+}
+
+const HOLD_GUIDE: &str = r#" 仅当返回 block 或 wait 时，必须在 JSON 同级给出 cause。真正缺少输入、权限、质量证据或其他实际障碍时分别填 input、access、quality 或 other，在 progress 中具体说明。因制度审批等待时填 approval，并将 rule 填为 approvals 中对应事项的原名。没有匹配条款的内部建议可沟通，不得设为强制审批。"#;
+
+fn check_hold(job: &Job, answer: &Value, step: &mut Step) -> bool {
+    let Some(policy) = policy_for(job) else {
+        return true;
+    };
+    let cause = answer["cause"].as_str();
+    let rule = answer["rule"].as_str().unwrap_or_default();
+    if let Some(reason) = ai_company_application::project::hold_basis(policy, cause, rule) {
+        if let Some(summary) = answer["progress"].as_str().filter(|v| !v.trim().is_empty()) {
+            let note = format!("{reason} {summary}");
+            step.progress = if answer["action"] == "block" {
+                json!({"action":"block","progress":note}).to_string()
+            } else {
+                note
+            };
+            return true;
+        }
+    }
+    const BAD: &str = "等待依据未通过校验。";
+    step.outcome = if job.progress.starts_with(BAD) {
+        Outcome::Failed
+    } else {
+        Outcome::Continue
+    };
+    step.progress = format!("{BAD}请自主复核实际缺口或按现行制度更正。{HOLD_GUIDE}");
+    false
+}
+
 fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &Job) -> Step {
     if reply::applies(job) {
         let mut step = reply::parse(job, content, input_tokens, output_tokens);
@@ -2011,6 +2064,47 @@ mod context_tests {
     use super::*;
     use ai_company_domain::EmploymentId;
     use axum::{routing::post, Json, Router};
+
+    #[test]
+    fn policy_demands_a_real_rule_without_approving_work() {
+        let employee = EmploymentId::generate();
+        let mut job = Job {
+            images: vec![],
+            coordination: None,
+            id: employee.into_uuid(),
+            employment: employee,
+            name: String::new(),
+            position: String::new(),
+            purpose: "unblock".into(),
+            prompt: json!({"delivery_keys":["folder"]}).to_string(),
+            progress: String::new(),
+            steps: 0,
+        };
+        job.coordination =
+            Some(json!({"project":{"policy":{"revision":3,"approvals":{"采购":"授权负责人"}}}}));
+        let ask = |cause: &str, rule: &str| {
+            json!({"action":"wait","cause":cause,"rule":rule,"progress":"待核实"}).to_string()
+        };
+        let valid = parse_step_text(&ask("approval", "采购"), 1, 2, &job);
+        assert_eq!(valid.outcome, Outcome::Wait);
+        assert!(valid.progress.contains("授权负责人"));
+        assert_eq!(
+            parse_step_text(&ask("approval", "自行加签"), 1, 2, &job).outcome,
+            Outcome::Continue
+        );
+        assert_eq!(
+            parse_step_text(&ask("input", ""), 1, 2, &job).outcome,
+            Outcome::Wait
+        );
+        assert_eq!(
+            parse_step_text(&ask("quality", "采购"), 1, 2, &job).outcome,
+            Outcome::Continue
+        );
+        assert_eq!(
+            parse_step_text(r#"{"action":"resolve","progress":"已核实"}"#, 1, 2, &job).outcome,
+            Outcome::Done
+        );
+    }
 
     #[test]
     fn reasoning_usage_counts_once_and_preserves_missing_values() {

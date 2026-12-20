@@ -180,11 +180,49 @@ pub enum Iteration {
     },
 }
 
+/// Approval authority comes exclusively from a published rule. A professional
+/// judgment can report missing evidence without requiring an owner's signature.
+pub fn hold_basis(policy: &Value, cause: Option<&str>, rule: &str) -> Option<String> {
+    let revision = policy["revision"].as_i64()?;
+    let label = match cause? {
+        "approval" if !rule.is_empty() => {
+            let by = policy["approvals"].get(rule)?.as_str()?;
+            return Some(format!("【制度第{revision}版 · {rule} · {by}】"));
+        }
+        "input" => "缺少输入",
+        "quality" => "质量证据",
+        "access" => "权限缺口",
+        "other" => "实际障碍",
+        _ => return None,
+    };
+    rule.is_empty().then(|| format!("【{label}】"))
+}
+
+/// Only the owner publishes compulsory approvals. Empty means none added by this policy.
+pub fn valid_policy(notice: &str, approvals: &std::collections::BTreeMap<String, String>) -> bool {
+    let valid =
+        |s: &str, limit| !s.trim().is_empty() && !s.contains('\0') && s.chars().count() <= limit;
+    valid(notice, 2400)
+        && approvals.len() <= 32
+        && approvals.iter().all(|(key, value)| {
+            valid(key, 80)
+                && valid(value, 160)
+                && key.trim() == key
+                && !key.contains(['|', '\n', '\r'])
+                && !value.contains(['|', '\n', '\r'])
+        })
+}
+
 /// Owner-side controls for automatic dispatch. These never approve work or
 /// advance a meeting on behalf of a participant.
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    PublishPolicy {
+        expected: i32,
+        notice: String,
+        approvals: std::collections::BTreeMap<String, String>,
+    },
     Configure {
         expected: i32,
         paused: bool,

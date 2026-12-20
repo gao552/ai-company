@@ -665,7 +665,8 @@ impl RuntimeStore for Database {
         };
         sqlx::query(
             "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,
-            input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session)
+            input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session),
+            reviewed_conditions=$9
             FROM scoped_runtime_jobs s WHERE s.id=j.id
             AND j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' RETURNING j.id",
         )
@@ -677,6 +678,10 @@ impl RuntimeStore for Database {
         .bind(step.input_tokens)
         .bind(step.output_tokens)
         .bind(session)
+        // Record what this employee actually saw, even if inputs changed mid-turn.
+        .bind(job.coordination.as_ref()
+            .filter(|_| step.outcome==Outcome::Wait && matches!(job.purpose.as_str(),"unblock"|"integrate"))
+            .map(|c| &c["project"]["conditions"]).filter(|v| v.is_object()))
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?
@@ -703,6 +708,14 @@ impl Database {
     }
     async fn select_job(&self, agent: AgentId, automatic: bool) -> StoreResult<Option<Job>> {
         let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,
+            CASE WHEN j.purpose='execute' THEN (
+                SELECT jsonb_object_agg(r.input_name,r.value)
+                FROM resolved_inputs r JOIN tasks target ON target.id=r.target
+                WHERE r.target=j.task_id AND target.assignee=j.employment_id
+                  AND target.version=j.task_version AND target.state='working'
+                  AND r.required_at='integrate' AND r.kind<>'integer' AND r.value IS NOT NULL
+                  AND NOT EXISTS(SELECT FROM tasks child WHERE child.parent_id=target.id)
+            ) END AS leaf_inputs,
             (SELECT jsonb_build_object('origin',s.origin,'department_id',s.department_id,
                 'pending',ARRAY(SELECT role_title FROM hiring_requests h
                     WHERE h.requester_employment_id=e.id AND h.requesting_department_id=s.department_id
@@ -749,6 +762,8 @@ impl Database {
             THEN jsonb_build_object(
               'my_profile',wp.profile,
               'project',(SELECT jsonb_build_object('id',s.project_id,'name',project.name,'lead',project.lead,
+                 'policy',(SELECT to_jsonb(pol)-'project_id' FROM project_policies pol WHERE pol.project_id=s.project_id),
+                 'conditions',CASE WHEN j.purpose IN ('unblock','integrate') THEN task_review_conditions(j.task_id) END,
                  'can_invite',s.support_until IS NULL,
                  'workspace',(SELECT to_jsonb(f)-'employee'-'project_id' FROM employee_folders f
                     WHERE f.project_id=s.project_id AND f.employee=s.employee),
@@ -807,6 +822,28 @@ impl Database {
             .bind(agent.into_uuid()).bind(automatic).bind(self.occupied()).fetch_optional(self.pool()).await.map_err(db_error)?;
         let Some(r) = row else { return Ok(None) };
         let mut prompt: String = r.get("work_context");
+        if let Some(accepted) = r.get::<Option<serde_json::Value>, _>("leaf_inputs") {
+            let mut data: serde_json::Value =
+                serde_json::from_str(&prompt).map_err(|_| StoreError::StaleVersion)?;
+            if let Some(serde_json::Value::String(text)) = data.get_mut("work_prompt") {
+                text.push_str(&format!(
+                    "\n本任务自行整合，已验收的整合输入可直接使用：{accepted}"
+                ));
+            }
+            let map = data.as_object_mut().ok_or(StoreError::StaleVersion)?;
+            let inputs = map
+                .entry("resolved_inputs")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or(StoreError::StaleVersion)?;
+            inputs.extend(
+                accepted
+                    .as_object()
+                    .ok_or(StoreError::StaleVersion)?
+                    .clone(),
+            );
+            prompt = data.to_string();
+        }
         if let Some(scope) = r.get::<Option<serde_json::Value>, _>("recruitment") {
             let mut data: serde_json::Value =
                 serde_json::from_str(&prompt).map_err(|_| StoreError::StaleVersion)?;
