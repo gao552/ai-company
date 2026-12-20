@@ -99,6 +99,10 @@ textarea,input{display:block;width:100%;background:#fbfcfc;border:1px solid #ced
 <small>每份最多 64 MiB。本轮只共享勾选的文件。视频仅提供抽帧，音频仅供下载。</small>
 <div id="materialList"></div><small id="materialStatus" role="status"></small>
 <div class="materialBar"><label><input type="checkbox" id="allowSharing">允许受询人在本次征询的内部讨论中共享所选附件</label></div>
+<div id="prepField" hidden style="margin:10px 0">
+<label>本轮讨论的会前准备<select id="prepTopic" style="width:100%;min-width:0"></select></label>
+<small>每位参会人只带入自己的已完成回复。仍在准备的人也可以参会。</small>
+</div>
 <small id="hint"></small>
 <div class="actions"><button id="consult">分别征询意见</button><button id="send" class="primary">召集讨论　↗</button></div>
 </div>
@@ -193,6 +197,7 @@ async function act(action,payload={}){
  try{
   const next=await api(action,payload);
   if(['consult','speak','archive'].includes(action)){selectedMaterials.clear();$('allowSharing').checked=false}
+  if(['speak','archive','stop'].includes(action))$('prepTopic').value='';
   if(action=='project-member'&&payload.action==='access')$('accessDialog').close();
   if(action=='speak'||action=='consult')$('text').value='';
   if(action=='archive'){for(const id of ['text','projectId','req','goal','criteria'])$(id).value='';$('outputs').value='成果'}
@@ -539,6 +544,8 @@ function draw(){
  show('composer',canStart||meeting);show('stop',!idle);
  show('decision',meeting&&!!state.rounds?.length);show('chat',(meeting||running)&&!!(state.rounds?.length||state.dialogues?.length));
  const opinions=state.consultations||[];
+ show('prepField',meeting&&opinions.length>0);
+ if(meeting)drawPreparation(opinions);
  show('opinionCard',!!opinions.length);
  txt('opinionCount',opinions.filter(i=>i.response).length+' / '+opinions.length+' 已回复');
  render('opinions',opinions.map(i=>{
@@ -670,10 +677,18 @@ $('harness').onchange=draw;
 $('sample').onclick=async()=>{try{const d=await api('sample');$('text').value=d.text;$('goal').value='制作 SVG 插画并交付答案说明';$('outputs').value='result.svg，答案说明'}catch(e){error(e)}};
 $('heads').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=state.people[c.value].head};
 $('clearAudience').onclick=()=>{for(const c of $('audience').querySelectorAll('input'))c.checked=false};
+function drawPreparation(opinions){
+ const field=$('prepTopic'), previous=field.value, topics=new Map();
+ for(const item of opinions)if(!topics.has(item.topic))topics.set(item.topic,item.id);
+ const options=Array.from(topics,([topic,id])=>'<option value="'+esc(id)+'">'+esc(topic)+'</option>');
+ render('prepTopic','<option value="">自动匹配议题或附件</option><option value="none">不带入征询回复</option>'+options.join(''));
+ if(previous&&Array.from(field.options).some(o=>o.value===previous))field.value=previous;
+}
 function submitTopic(action){
  const recipients=Array.from($('audience').querySelectorAll('input:checked'),c=>c.value);
  if(!recipients.length){error(Error('请先勾选本次参与人员'));return}
  act(action,{...projectFields(),materials:[...selectedMaterials],recipients,text:$('text').value,
+  preparation:action==='speak'&&!$('prepField').hidden?$('prepTopic').value:'',
   allow_sharing:action==='consult'&&$('allowSharing').checked});
 }
 $('consult').onclick=()=>submitTopic('consult');

@@ -609,23 +609,27 @@ class Lab(CompanyLifecycle):
             raise ValueError("请等待本轮发言结束")
         lead = self.project_lead or self.director
         speakers = [emp for emp in members if emp != lead] + [lead]
-        turn = {"text": text, "jobs": {}, "materials": selected}
+        turn = {"text": text, "jobs": {}, "materials": selected, "source": self.source}
+        selected_topic = body.get("preparation")
+        if selected_topic == "none":
+            turn["preparation"] = {emp: [] for emp in speakers}
+        elif selected_topic:
+            # The selected ID identifies a topic, never a response to copy to others.
+            topic = next((c["topic"] for c in state["consultations"]
+                          if c["id"] == selected_topic and c.get("source", self.source) == self.source), None)
+            if topic is None:
+                raise ValueError("所选征询不属于当前项目，请重新选择")
+            turn["preparation"] = {
+                emp: [c["id"] for c in state["consultations"]
+                      if c["actor"] == emp and c["topic"] == topic and c["response"]
+                      and c.get("source", self.source) == self.source]
+                for emp in speakers
+            }
         previous = list(self.rounds)
         for emp in speakers:
-            # A newly invited colleague never receives earlier private rounds.
-            history = []
-            for prior in previous:
-                if emp not in prior["jobs"]:
-                    continue
-                history.append("主持人：" + prior["text"])
-                for speaker, jid in prior["jobs"].items():
-                    if jobs.get(jid, {}).get("state") == "done":
-                        history.append(self.people.get(speaker, {}).get("name", "原参会人") + "：" + jobs[jid]["progress"])
-            for opinion in state["consultations"]:
-                if opinion["actor"] == emp and opinion["response"]:
-                    history.append("本人此前的回复：" + opinion["response"])
             r = self.api("/owner/v1/meetings/turn", {
-                "speaker": emp, "source": self.source, "topic": text, "discussion": "\n".join(history),
+                "speaker": emp, "source": self.source, "topic": text,
+                "discussion": self._opening_history(turn, emp, previous, jobs, state["consultations"]),
                 "summarize": emp == lead,
                 "prior_jobs": list(turn["jobs"].values()), "materials": ids,
             })
@@ -635,6 +639,41 @@ class Lab(CompanyLifecycle):
                 self.rounds.append(turn)
             turn["jobs"][emp] = r["job_id"]
             self.save_session_state()
+
+    def _opening_history(self, turn, emp, previous, jobs, consultations):
+        """Use the project-scoped snapshot for both initial turns and retries."""
+        if turn.get("source", self.source) != self.source:
+            raise ValueError("本轮会议不属于当前项目")
+        history = []
+        for earlier in previous:
+            if earlier.get("source", self.source) != self.source or earlier["jobs"].get(emp) not in jobs:
+                continue
+            history.append("主持人：" + earlier["text"])
+            for speaker, jid in earlier["jobs"].items():
+                job = jobs.get(jid, {})
+                if job.get("state") == "done" and job.get("purpose") == "meeting":
+                    history.append(self.people.get(speaker, {}).get("name", "原参会人") + "：" + job["progress"])
+
+        # Keep only IDs in the saved round. Re-read the speaker's own responses
+        # from /consultations/{source} so a retry cannot pick up later replies.
+        own = {item["id"]: item for item in consultations
+               if item["actor"] == emp and item.get("source", self.source) == self.source}
+        preparation = turn.setdefault("preparation", {})
+        if emp not in preparation:
+            matches = [item for item in own.values() if item["topic"] == turn["text"]]
+            materials = {m["id"] for m in turn["materials"]}
+            if not matches and materials:
+                # A consultation and a discussion can have different titles.
+                # Reused attachments alone cannot disambiguate several topics.
+                same = [item for item in own.values() if set(item["materials"]) == materials]
+                if len({item["topic"] for item in same}) == 1:
+                    matches = same
+            preparation[emp] = [item["id"] for item in matches if item["response"]]
+        for key in preparation[emp]:
+            item = own.get(key)
+            if item and item["response"]:
+                history.append("本人此前的回复：" + item["response"])
+        return "\n".join(history)
 
     def sync_stage(self):
         pid = uuid.UUID(self.source)
