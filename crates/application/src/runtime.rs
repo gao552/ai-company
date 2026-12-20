@@ -24,6 +24,8 @@ pub struct Package {
     pub depends_on: Vec<usize>,
     #[serde(default)]
     pub bindings: Vec<PackageBinding>,
+    #[serde(default)]
+    pub forward_inputs: Vec<ForwardInput>,
     pub objective: String,
     #[serde(default)]
     pub criteria: String,
@@ -39,6 +41,43 @@ pub struct PackageBinding {
     pub input: String,
     pub kind: String,
     pub required_at: String,
+}
+
+/// A parent input is selected by its local name. Its source, type and
+/// accepted version come from the task, never from the planner's reply.
+#[derive(serde::Deserialize, serde::Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardInput {
+    pub name: String,
+    pub required_at: String,
+}
+
+impl ForwardInput {
+    pub fn valid(&self) -> bool {
+        !self.name.is_empty()
+            && self.name.len() <= 100
+            && self
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && matches!(
+                self.required_at.as_str(),
+                "execute" | "delivery" | "reference"
+            )
+    }
+
+    pub fn valid_list(inputs: &[Self]) -> bool {
+        let mut seen = HashSet::new();
+        inputs.iter().all(|i| i.valid() && seen.insert(&i.name))
+    }
+
+    pub fn offered(&self, handoff: &serde_json::Value) -> bool {
+        handoff["inputs"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["name"].as_str() == Some(self.name.as_str()))
+        })
+    }
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -163,6 +202,12 @@ impl Delegation {
                     ));
                 }
             }
+            if !ForwardInput::valid_list(&work.forward_inputs)
+                || work.forward_inputs.iter().any(|i| inputs.contains(&i.name))
+            {
+                return Err(at("forward_inputs",
+                    "按上级输入名转交，required_at 可选 execute、delivery、reference。同一工作包内不可重名或与 bindings 冲突。"));
+            }
             if work.objective.trim().is_empty() || work.objective.contains('\0') {
                 return Err(at("objective", "请说明工作目标。"));
             }
@@ -185,6 +230,21 @@ impl Delegation {
             }
         }
         Ok(plan)
+    }
+
+    /// This is prompt feedback only. The store rechecks current authorization
+    /// when applying the plan. Unused inputs never hold up delegation.
+    pub fn validate_forward_inputs(&self, handoff: &serde_json::Value) -> Result<(), String> {
+        for (index, package) in self.packages.iter().enumerate() {
+            if let Some(i) = package
+                .forward_inputs
+                .iter()
+                .position(|v| !v.offered(handoff))
+            {
+                return Err(format!("packages[{index}].forward_inputs[{i}].name 只能引用 handoff.inputs 中已有的名称。"));
+            }
+        }
+        Ok(())
     }
 
     pub fn resolve_briefs(
@@ -494,6 +554,52 @@ mod tests {
             error.contains("packages[4].brief.checks") && !error.contains("report"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn forwarding_is_selective_and_cannot_replace_a_sibling_input() {
+        use serde_json::json;
+        let manager = EmploymentId::generate();
+        let report = Uuid::new_v4();
+        let handoff =
+            json!({"inputs":[{"name":"picture","ready":false},{"name":"timeline","ready":true}]});
+        let mut work = json!({
+            "owner":{"report":report},"objective":"混音","brief":{"outputs":["mix"]}
+        });
+        let validate = |item: &serde_json::Value| {
+            Delegation::validate(json!({"packages":[item]}), manager, &[report])?
+                .validate_forward_inputs(&handoff)
+        };
+        assert!(validate(&work).is_ok());
+        for phase in ["reference", "execute", "delivery"] {
+            work["forward_inputs"] = json!([{"name":"picture","required_at":phase}]);
+            assert!(validate(&work).is_ok());
+        }
+        for invalid in [
+            json!([{"name":"outside","required_at":"delivery"}]),
+            json!([{"name":"picture","required_at":"integrate"}]),
+            json!([{"name":"picture","required_at":"execute","source":0}]),
+            json!([{"name":"picture","required_at":"execute"},{"name":"picture","required_at":"reference"}]),
+        ] {
+            work["forward_inputs"] = invalid;
+            assert!(validate(&work).unwrap_err().contains("forward_inputs"));
+        }
+        work["forward_inputs"] = json!([{"name":"picture","required_at":"delivery"}]);
+        let mut second = work.clone();
+        second["bindings"] = json!([
+            {"input":"picture","source":0,"output":"mix","kind":"text","required_at":"execute"}
+        ]);
+        let both = |other: &serde_json::Value| {
+            Delegation::validate(json!({"packages":[work,other]}), manager, &[report])
+        };
+        assert!(both(&second)
+            .unwrap_err()
+            .contains("packages[1].forward_inputs"));
+        second["bindings"][0]["input"] = json!("other");
+        assert!(both(&second)
+            .unwrap()
+            .validate_forward_inputs(&handoff)
+            .is_ok());
     }
 
     #[test]

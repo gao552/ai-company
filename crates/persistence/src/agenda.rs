@@ -6,6 +6,7 @@ use ai_company_application::{
     },
     employee::{EmployeeToolError as Error, Result},
     ports::{StoreError, StoreResult},
+    runtime::Job,
 };
 use ai_company_domain::{EmploymentId, HumanId};
 use async_trait::async_trait;
@@ -260,7 +261,7 @@ impl AgendaStore for Database {
         }
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let row = sqlx::query(
-            "SELECT p.job_id,p.closed_at IS NULL AS open,p.consultation IS NOT NULL AS consultation,
+            "SELECT p.job_id,p.input_reminder,p.closed_at IS NULL AS open,p.consultation IS NOT NULL AS consultation,
                   EXISTS(SELECT FROM project_members m WHERE m.invitation=p.id) AS invitation,
                   w.position_id IS NOT NULL AS duty,w.agent_id IS NOT NULL AS optional
            FROM employee_plans p LEFT JOIN work_patterns w ON w.id=p.pattern_id
@@ -306,6 +307,9 @@ impl AgendaStore for Database {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
+                if row.get("input_reminder") {
+                    crate::input_reminders::acknowledge(&mut tx, id, None).await?;
+                }
                 if let Some(job) = job {
                     sqlx::query(
                         "UPDATE runtime_jobs SET state='done',steps=steps+1,updated_at=now()
@@ -324,21 +328,24 @@ impl AgendaStore for Database {
     }
 }
 
-pub(super) async fn finish(tx: &mut Tx<'_>, job: Uuid, note: &str) -> StoreResult<()> {
-    sqlx::query(
-        "UPDATE employee_plans SET outcome=CASE WHEN $2::text='' THEN 'idle' ELSE 'done' END,
+pub(super) async fn finish(tx: &mut Tx<'_>, job: &Job, note: &str) -> StoreResult<()> {
+    let (plan,reminder): (Uuid,bool) = sqlx::query_as(
+        "UPDATE employee_plans SET outcome=CASE WHEN $2::text='' AND NOT input_reminder THEN 'idle' ELSE 'done' END,
           note=NULLIF($2,''),closed_at=now()
           WHERE job_id=$1 AND closed_at IS NULL
             AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=employee_plans.id)
-            AND ($2<>'' OR EXISTS(
-            SELECT FROM work_patterns w WHERE w.id=employee_plans.pattern_id AND w.agent_id IS NOT NULL)) RETURNING id",
+            AND ($2<>'' OR input_reminder OR EXISTS(
+            SELECT FROM work_patterns w WHERE w.id=employee_plans.pattern_id AND w.agent_id IS NOT NULL)) RETURNING id,input_reminder",
     )
-    .bind(job)
+    .bind(job.id)
     .bind(note)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_error)?
     .ok_or(StoreError::StaleVersion)?;
+    if reminder {
+        crate::input_reminders::acknowledge(tx, plan, Some(job)).await?;
+    }
     Ok(())
 }
 
@@ -361,6 +368,7 @@ impl Database {
         .await
         .map_err(db_error)?;
         crate::support::advance(&mut tx).await?;
+        crate::input_reminders::advance(&mut tx).await?;
         crate::work_profile::open_routines(&mut tx, chrono::Utc::now()).await?;
         let rows=sqlx::query("SELECT p.id,p.employment_id,p.title,p.task_id,t.version,p.automatic,msg.id message_id,
             CASE WHEN msg.id IS NOT NULL THEN 'message' WHEN change.happened THEN 'progress' ELSE 'time' END reason

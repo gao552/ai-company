@@ -140,8 +140,8 @@ impl Database {
             SELECT j.task_id id,j.purpose FROM scoped_runtime_jobs j
             WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready'
         ), permitted AS (
-            SELECT r.source,r.output_name FROM work w JOIN resolved_inputs r ON r.target=w.id
-            WHERE r.value IS NOT NULL AND (r.required_at='execute' OR w.purpose='integrate'
+            SELECT r.source,r.output_name FROM work w JOIN effective_inputs r ON r.target=w.id
+            WHERE r.value IS NOT NULL AND (r.required_at IN ('execute','delivery','reference') OR w.purpose='integrate'
                 OR (w.purpose='execute' AND r.required_at='integrate' AND r.kind='git_ref'
                     AND NOT EXISTS(SELECT FROM tasks child WHERE child.parent_id=w.task_id)))
             UNION SELECT t.id,k FROM work w JOIN tasks t ON t.parent_id=w.id

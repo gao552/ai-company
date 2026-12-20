@@ -1,6 +1,6 @@
 //! Employee commands are shared by the HTTP work queue and model adapters.
 //! The caller supplies only a decision. The authenticated job determines scope.
-use crate::runtime::{Job, Outcome};
+use crate::runtime::{ForwardInput, Job, Outcome};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -65,6 +65,15 @@ pub enum GoalSource {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
+    RequestInput {
+        request: String,
+        progress: String,
+    },
+    ForwardInputs {
+        task_id: Uuid,
+        inputs: Vec<ForwardInput>,
+        progress: String,
+    },
     UpdateIntroduction {
         introduction: String,
         expected: i32,
@@ -169,7 +178,48 @@ fn team_purpose(purpose: &str) -> bool {
 const UPDATE_INTRODUCTION: &str = "update_introduction";
 const RECALL_TEAM: &str = "recall_team";
 const REMEMBER_COLLEAGUE: &str = "remember_colleague";
-pub const PEOPLE_ACTIONS: [&str; 3] = [UPDATE_INTRODUCTION, RECALL_TEAM, REMEMBER_COLLEAGUE];
+const REQUEST_INPUT: &str = "request_input";
+const FORWARD_INPUTS: &str = "forward_inputs";
+pub const STANDALONE_ACTIONS: &[&str] = &[
+    UPDATE_INTRODUCTION,
+    RECALL_TEAM,
+    REMEMBER_COLLEAGUE,
+    REQUEST_INPUT,
+    FORWARD_INPUTS,
+];
+
+fn request_purpose(purpose: &str) -> bool {
+    matches!(purpose, "plan" | "execute" | "integrate" | "agenda")
+}
+
+fn forward_purpose(purpose: &str) -> bool {
+    matches!(purpose, "agenda" | "review" | "unblock" | "integrate")
+}
+
+fn handoff_scope(job: &Job) -> Option<&Value> {
+    let handoff = job.coordination.as_ref()?.get("handoff")?;
+    if job.purpose == "agenda" {
+        let prompt = assignment(job);
+        if !prompt["task_id"].is_string()
+            || matches!(
+                prompt["source"].as_str(),
+                Some("research" | "support" | "project_invitation" | "consultation")
+            )
+        {
+            return None;
+        }
+    }
+    Some(handoff)
+}
+
+fn can_forward(handoff: &Value, purpose: &str) -> bool {
+    forward_purpose(purpose)
+        && ["inputs", "children"].iter().all(|k| {
+            handoff[*k]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+}
 
 impl Coordination {
     pub fn parse(raw: &str, purpose: &str, host: Uuid) -> Option<Self> {
@@ -185,6 +235,26 @@ impl Coordination {
             return None;
         }
         match &command {
+            Self::RequestInput { request, progress }
+                if request_purpose(purpose)
+                    && valid(request)
+                    && request.chars().count() <= 500
+                    && valid(progress) =>
+            {
+                Some(command)
+            }
+            Self::ForwardInputs {
+                task_id,
+                inputs,
+                progress,
+            } if forward_purpose(purpose)
+                && !task_id.is_nil()
+                && !inputs.is_empty()
+                && ForwardInput::valid_list(inputs)
+                && valid(progress) =>
+            {
+                Some(command)
+            }
             Self::UpdateIntroduction {
                 introduction,
                 expected,
@@ -346,6 +416,14 @@ pub fn available(job: &Job) -> Vec<&'static str> {
                 result.extend([RECALL_TEAM, REMEMBER_COLLEAGUE]);
             }
         }
+        if let Some(handoff) = handoff_scope(job) {
+            if request_purpose(&job.purpose) && handoff["can_request"] == true {
+                result.push(REQUEST_INPUT);
+            }
+            if can_forward(handoff, &job.purpose) {
+                result.push(FORWARD_INPUTS);
+            }
+        }
         if data["project"].is_object() {
             if job.purpose != "agenda" {
                 result.extend(["request_support", "report_issue"]);
@@ -393,6 +471,35 @@ fn assignment(job: &Job) -> Value {
     serde_json::from_str(&job.prompt).unwrap_or_default()
 }
 
+pub fn handoff_guide(job: &Job) -> String {
+    let Some(handoff) = handoff_scope(job) else {
+        return String::new();
+    };
+    let mut guide = String::new();
+    if request_purpose(&job.purpose) && handoff["can_request"] == true {
+        guide.push_str(r#" 缺资料可主动向派工负责人索取 {"action":"request_input","request":"需要什么、用途，最多500字","progress":"当前进度"}。请求后可继续独立工作。"#);
+    }
+    let has_inputs = handoff["inputs"].as_array().is_some_and(|v| !v.is_empty());
+    let planning = job.purpose == "plan" && has_inputs;
+    let forwarding = can_forward(handoff, &job.purpose);
+    if has_inputs {
+        guide.push_str(" handoff.inputs 的 ready 表示资料是否就绪。execute 开工必需，delivery 可先探索、正式交付前核对实际版本，reference 仅供参考。");
+    }
+    if planning || forwarding {
+        guide.push_str(" 仅从 handoff.inputs 选接收人需要的资料，未到也可安排。");
+        if planning {
+            guide.push_str(r#" 可在工作包中写 "forward_inputs":[{"name":"输入名","required_at":"delivery"}]。整包原样委派自动继承开工输入。"#);
+        }
+        if forwarding {
+            guide.push_str(r#" 可按需补发 {"action":"forward_inputs","task_id":"handoff.children 中的 task_id","inputs":[{"name":"输入名","required_at":"delivery"}],"progress":"当前进度"}。"#);
+        }
+    }
+    if job.purpose == "agenda" && handoff["reminder"] == true {
+        guide.push_str(r#" handoff.unassigned 提醒尚未转交的输入，requests 是员工索取资料的请求。自行判断，可留给自己整合，或直接回复 {"action":"done"} 结束提醒，无需说明理由。"#);
+    }
+    guide
+}
+
 pub fn people_guide(actions: &[&str]) -> String {
     if !actions.contains(&UPDATE_INTRODUCTION) {
         return String::new();
@@ -415,6 +522,8 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                 .and_then(|v| v["action"].as_str()),
             Some(
                 "request_hire"
+                    | REQUEST_INPUT
+                    | FORWARD_INPUTS
                     | UPDATE_INTRODUCTION
                     | RECALL_TEAM
                     | REMEMBER_COLLEAGUE
@@ -453,8 +562,26 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
         });
     }
     if is_coordination(job, raw) {
-        Coordination::parse(raw, &job.purpose, job.employment.into_uuid())?;
+        if let Coordination::ForwardInputs {
+            task_id, inputs, ..
+        } = Coordination::parse(raw, &job.purpose, job.employment.into_uuid())?
+        {
+            let handoff = handoff_scope(job)?;
+            let child = handoff["children"].as_array()?.iter().any(|c| {
+                c["task_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(task_id)
+            });
+            if !child || !inputs.iter().all(|i| i.offered(handoff)) {
+                return None;
+            }
+        }
         return Some((Outcome::Coordinate, raw.into()));
+    }
+    if action == "done"
+        && job.purpose == "agenda"
+        && handoff_scope(job).is_some_and(|h| h["reminder"] == true)
+        && data.as_object()?.len() == 1
+    {
+        return Some((Outcome::Done, String::new()));
     }
     if action == "idle" {
         return Some((Outcome::Done, String::new()));

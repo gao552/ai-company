@@ -541,6 +541,18 @@ impl TaskStore for Database {
         }
         if submitting {
             crate::delivery::validate_submission(&mut tx, id.into_uuid(), &outputs).await?;
+            // A late handoff may race the scheduler between reading a finished
+            // job and locking its task. Never publish that older decision.
+            let stale: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM runtime_jobs j JOIN live_handoffs h ON h.target=j.task_id
+                 WHERE j.task_id=$1 AND j.task_version=$2 AND j.state='done'
+                   AND j.purpose IN ('execute','integrate') AND h.required_versions IS NOT NULL
+                   AND NOT coalesce(j.handoff_versions,'{}') @> h.required_versions)",
+            )
+            .bind(id.into_uuid()).bind(expected).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if stale {
+                return Err(StoreError::StaleVersion.into());
+            }
         }
         if let Some(next) = task
             .candidate
@@ -676,7 +688,10 @@ impl TaskStore for Database {
             use sha2::{Digest, Sha256};
             let bytes = serde_json::to_vec(&outputs).map_err(|_| TaskError::Invalid)?;
             sqlx::query(
-                "INSERT INTO task_submissions(task_id,version,outputs,sha256,snapshots) VALUES($1,$2,$3,$4,$5)",
+                "INSERT INTO task_submissions(task_id,version,outputs,sha256,snapshots,handoff_versions)
+                 VALUES($1,$2,$3,$4,$5,(SELECT handoff_versions FROM runtime_jobs
+                    WHERE task_id=$1 AND task_version=$2-1 AND purpose IN ('execute','integrate')
+                       AND state='done' ORDER BY updated_at DESC LIMIT 1))",
             )
             .bind(id.into_uuid())
             .bind(task.version)

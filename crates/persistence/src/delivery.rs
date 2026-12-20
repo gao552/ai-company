@@ -62,7 +62,10 @@ pub(super) async fn validate_submission(
 
 pub(super) async fn inputs(tx: &mut Tx<'_>, id: Uuid, phase: &str) -> StoreResult<Option<Value>> {
     sqlx::query_scalar("SELECT CASE WHEN count(*)=count(value) THEN COALESCE(jsonb_object_agg(input_name,value),'{}') END
-        FROM resolved_inputs WHERE target=$1 AND (required_at='execute' OR $2='integrate')")
+        FROM effective_inputs WHERE target=$1 AND (required_at='execute'
+           OR (required_at='delivery' AND ($2='integrate' OR value IS NOT NULL))
+           OR (required_at='integrate' AND $2='integrate')
+           OR (required_at='reference' AND value IS NOT NULL))")
         .bind(id).bind(phase).fetch_one(&mut **tx).await.map_err(db_error)
 }
 

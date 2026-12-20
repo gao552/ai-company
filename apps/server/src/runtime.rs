@@ -276,6 +276,7 @@ impl Settings {
                 system.push_str(&format!(r#" 本组共享工作目录为 {}，个人任务资料另存。协作工具、版本约定和整合方法由团队决定。提交共享文件或目录可在 outputs 对应字段填写 {{"workspace":"相对路径"}}，根目录用 "."。使用 Git 时可交付完整提交哈希。"#,path.display()));
             }
             let actions = ai_company_application::action::available(job);
+            system.push_str(&ai_company_application::action::handoff_guide(job));
             system.push_str(&ai_company_application::action::people_guide(&actions));
             system.push_str(&format!(
                 " my_profile 是你的任职、岗位职责和个人工作偏好，均不改变授权。可选操作 {}。",
@@ -386,6 +387,13 @@ minutes 是启动会记录，原任务约定和权限不变。
         let autonomous = delivery_keys(job).is_some();
         let eng_integrate = is_engineering_integrate(job);
         let format = if job.purpose == "agenda"
+            && job
+                .coordination
+                .as_ref()
+                .is_some_and(|data| data["handoff"]["reminder"] == true)
+        {
+            r#"这是一次资料交接提醒。请求内容只供参考，按需转交或联系员工，也可直接返回 {"action":"done"}。"#
+        } else if job.purpose == "agenda"
             && serde_json::from_str::<Value>(&job.prompt)
                 .is_ok_and(|v| v["source"] == "consultation")
         {
@@ -651,7 +659,7 @@ minutes 是启动会记录，原任务约定和权限不变。
                 if reply::applies(job) {
                     step = reply::parse(job, &text, step.input_tokens, step.output_tokens);
                 } else if let Some(parsed) =
-                    reply::people_step(job, &text, step.input_tokens, step.output_tokens)
+                    reply::coordination_step(job, &text, step.input_tokens, step.output_tokens)
                 {
                     step = parsed;
                 } else {
@@ -1122,9 +1130,12 @@ minutes 是启动会记录，原任务约定和权限不变。
         } else if tier == CapabilityTier::WorkspaceExec {
             let mut s = if reply::applies(job) {
                 reply::parse(job, &output.text, output.input_tokens, output.output_tokens)
-            } else if let Some(parsed) =
-                reply::people_step(job, &output.text, output.input_tokens, output.output_tokens)
-            {
+            } else if let Some(parsed) = reply::coordination_step(
+                job,
+                &output.text,
+                output.input_tokens,
+                output.output_tokens,
+            ) {
                 parsed
             } else {
                 Step {
@@ -2045,7 +2056,7 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
         }
         return step;
     }
-    if let Some(step) = reply::people_step(job, content, input_tokens, output_tokens) {
+    if let Some(step) = reply::coordination_step(job, content, input_tokens, output_tokens) {
         return step;
     }
     let mut step = Step {
@@ -2091,6 +2102,9 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
         Delegation::inherit_whole(&mut value, &context);
         let validated =
             Delegation::validate(value.clone(), job.employment, &ids).and_then(|plan| {
+                plan.validate_forward_inputs(
+                    &job.coordination.as_ref().unwrap_or(&Value::Null)["handoff"],
+                )?;
                 let brief =
                     serde_json::from_value::<Option<ResolvedBrief>>(context["brief"].clone())
                         .map_err(|_| "任务说明无效")?;

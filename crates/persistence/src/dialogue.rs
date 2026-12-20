@@ -97,7 +97,24 @@ impl Booking {
 pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreResult<()> {
     let host = job.employment.into_uuid();
     let command = Coordination::parse(raw, &job.purpose, host);
-    let task: Option<Uuid> = if job.purpose == "meeting" {
+    // Requests lock the parent first, then the requesting task, in the same
+    // order as a manager forwarding an input while a request is in flight.
+    let task: Option<Uuid> = if matches!(command, Some(Coordination::ForwardInputs { .. })) {
+        // Never take the task ID from the message. Only the parent of this
+        // authenticated work turn may delegate, including on a follow-up.
+        sqlx::query_scalar(
+            "SELECT task_id FROM input_reminder_scope
+            WHERE id=$1 AND employment_id=$2 AND purpose=$3 AND steps=$4 AND state='waiting'",
+        )
+        .bind(job.id)
+        .bind(host)
+        .bind(&job.purpose)
+        .bind(job.steps + 1)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+    } else if job.purpose == "meeting" || matches!(command, Some(Coordination::RequestInput { .. }))
+    {
         None
     } else if job.purpose == "agenda" {
         sqlx::query_scalar("SELECT task_id FROM employee_plans WHERE job_id=$1 AND employment_id=$2 AND closed_at IS NULL FOR UPDATE")
@@ -118,6 +135,40 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
         )
     };
     match command {
+        Some(Coordination::RequestInput { request, progress }) => {
+            let receipt = match crate::input_reminders::request(tx, job, &request).await {
+                Ok(()) => "已向直接派工人提出资料请求。可继续其他工作。",
+                Err(StoreError::Constraint(_) | StoreError::StaleVersion) => {
+                    "当前任务无法发起资料请求，请核对任务范围。"
+                }
+                Err(error) => return Err(error),
+            };
+            resume(tx, job.id, &format!("{progress}\n{receipt}")).await
+        }
+        Some(Coordination::ForwardInputs {
+            task_id,
+            inputs,
+            progress,
+        }) => {
+            use sqlx::Acquire;
+            let parent = task.ok_or(StoreError::StaleVersion)?;
+            let mut save = tx.begin().await.map_err(db_error)?;
+            let receipt =
+                match crate::input_transfer::forward(&mut save, parent, host, task_id, &inputs)
+                    .await
+                {
+                    Ok(()) => {
+                        save.commit().await.map_err(db_error)?;
+                        "已安排转交。资料通过验收后，接收人可在任务中取得。"
+                    }
+                    Err(StoreError::Constraint(_) | StoreError::StaleVersion) => {
+                        save.rollback().await.map_err(db_error)?;
+                        "未转交。请核对直属任务、现有输入及其名称，也可以继续其他工作。"
+                    }
+                    Err(error) => return Err(error),
+                };
+            resume(tx, job.id, &format!("{progress}\n{receipt}")).await
+        }
         Some(Coordination::UpdateIntroduction {
             expected,
             introduction,
@@ -288,7 +339,7 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
             let changed = sqlx::query(
                 "UPDATE employee_plans SET closed_at=now(),outcome='cancelled'
                 WHERE id=$1 AND employment_id=$2 AND automatic AND task_id IS NOT DISTINCT FROM $3
-                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL AND consultation IS NULL
+                AND ready_at IS NULL AND closed_at IS NULL AND pattern_id IS NULL AND consultation IS NULL AND NOT input_reminder
                 AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=employee_plans.id)",
             )
             .bind(plan_id)
@@ -328,7 +379,7 @@ pub(super) async fn coordinate(tx: &mut Tx<'_>, job: &Job, raw: &str) -> StoreRe
                     .execute(&mut **tx)
                     .await
                     .map_err(db_error)?;
-                return crate::agenda::finish(tx, job.id, &progress).await;
+                return crate::agenda::finish(tx, job, &progress).await;
             }
             resume(
                 tx,

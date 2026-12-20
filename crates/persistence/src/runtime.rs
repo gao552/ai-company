@@ -133,6 +133,7 @@ async fn delegate(
         return Ok("failed");
     }
     let mut created = Vec::new();
+    let mut transfers = Vec::new();
     for (package, brief) in plan.packages.into_iter().zip(briefs) {
         let Target::Report(id) = package.owner else {
             unreachable!()
@@ -173,7 +174,24 @@ async fn delegate(
             )
             .await?;
         }
+        if !package.forward_inputs.is_empty() {
+            transfers.push((child, package.forward_inputs));
+        }
         created.push(child);
+    }
+    // Whole-delegation inheritance is determined only after all siblings exist.
+    for (child, inputs) in transfers {
+        crate::input_transfer::forward(
+            tx,
+            parent,
+            job.employment.into_uuid(),
+            child.into_uuid(),
+            &inputs,
+        )
+        .await?;
+    }
+    if context["delivery_keys"].is_array() {
+        crate::input_reminders::after_plan(tx, parent, job.employment.into_uuid()).await?;
     }
     if let Some(follow_up) = plan.follow_up {
         let plan = follow_up
@@ -450,7 +468,7 @@ impl RuntimeStore for Database {
                     _ => {}
                 }
                 if matches!(work, Work::Execute(_) | Work::Integrate(_)) {
-                    let values = crate::delivery::inputs(&mut tx, id, purpose)
+                    let values = crate::input_delivery::fixed_inputs(&mut tx, id, purpose)
                         .await?
                         .ok_or(StoreError::StaleVersion)?;
                     if values != serde_json::json!({}) {
@@ -555,7 +573,7 @@ impl RuntimeStore for Database {
 
     async fn ready_agents(&self) -> StoreResult<Vec<AgentId>> {
         let rows: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT agent_id FROM ready_runtime_jobs j
+            "SELECT agent_id FROM handoff_ready_jobs j
             WHERE j.id IN (SELECT id FROM eligible_workers($1))
             GROUP BY j.agent_id ORDER BY min(j.queue_position)",
         )
@@ -640,6 +658,7 @@ impl RuntimeStore for Database {
                 preparation = Some(plan);
             }
         }
+        let mut progress = step.progress.as_str();
         let state = match step.outcome {
             Outcome::FollowUp => {
                 crate::agenda::follow_up(&mut tx, job.id, &step.progress).await?;
@@ -647,7 +666,26 @@ impl RuntimeStore for Database {
             }
             Outcome::Coordinate => "waiting",
             Outcome::Done | Outcome::Wait if job.purpose == "plan" => {
-                delegate(&mut tx, job, step).await?
+                use sqlx::Acquire;
+                let mut batch = tx.begin().await.map_err(db_error)?;
+                match delegate(&mut batch, job, step).await {
+                    Ok(state) => {
+                        batch.commit().await.map_err(db_error)?;
+                        state
+                    }
+                    Err(StoreError::Constraint(reason))
+                        if reason == crate::input_transfer::INVALID_TRANSFER =>
+                    {
+                        batch.rollback().await.map_err(db_error)?;
+                        progress = "分工方案未通过校验。未创建子任务。请核对转交的输入名称与时机，整包委派保留已有开工条件。";
+                        if job.progress == progress {
+                            "failed"
+                        } else {
+                            "ready"
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Outcome::Done if matches!(job.purpose.as_str(), "execute" | "review") => {
                 let reply =
@@ -676,7 +714,7 @@ impl RuntimeStore for Database {
         sqlx::query(
             "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,team_lookup=NULL,
             input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session),
-            reviewed_conditions=$9
+            reviewed_conditions=$9,handoff_draft=NULL,handoff_waiting=false,handoff_versions=$10
             FROM scoped_runtime_jobs s WHERE s.id=j.id
             AND j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' RETURNING j.id",
         )
@@ -684,7 +722,7 @@ impl RuntimeStore for Database {
         .bind(job.employment.into_uuid())
         .bind(job.steps)
         .bind(state)
-        .bind(&step.progress)
+        .bind(progress)
         .bind(step.input_tokens)
         .bind(step.output_tokens)
         .bind(session)
@@ -692,16 +730,21 @@ impl RuntimeStore for Database {
         .bind(job.coordination.as_ref()
             .filter(|_| step.outcome==Outcome::Wait && matches!(job.purpose.as_str(),"unblock"|"integrate"))
             .map(|c| &c["project"]["conditions"]).filter(|v| v.is_object()))
+        .bind(job.coordination.as_ref()
+            .and_then(|c| c["handoff"]["versions"].as_object().map(|_| &c["handoff"]["versions"])))
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?
         .ok_or(StoreError::StaleVersion)?;
+        if state == "done" && matches!(job.purpose.as_str(), "execute" | "integrate") {
+            crate::input_delivery::reconcile(&mut *tx, Some(job.id)).await?;
+        }
         if let Some(plan) = preparation {
             crate::preparation::record(&mut tx, plan, job, step).await?;
         } else if step.outcome == Outcome::Coordinate {
             crate::dialogue::coordinate(&mut tx, job, &step.progress).await?;
         } else if job.purpose == "agenda" && step.outcome == Outcome::Done {
-            crate::agenda::finish(&mut tx, job.id, &step.progress).await?;
+            crate::agenda::finish(&mut tx, job, &step.progress).await?;
             sqlx::query("UPDATE employee_plans SET response=$2,note=NULL WHERE job_id=$1 AND consultation IS NOT NULL")
                 .bind(job.id).bind(&step.progress).execute(&mut *tx).await.map_err(db_error)?;
         } else if job.purpose == "meeting" {
@@ -721,6 +764,7 @@ impl Database {
     }
     async fn select_job(&self, agent: AgentId, automatic: bool) -> StoreResult<Option<Job>> {
         let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,
+            live.contents AS handoff_contents,live.versions AS handoff_versions,saved.handoff_draft,
             CASE WHEN j.purpose='execute' THEN (
                 SELECT jsonb_object_agg(r.input_name,r.value)
                 FROM resolved_inputs r JOIN tasks target ON target.id=r.target
@@ -834,7 +878,7 @@ impl Database {
               'pending_plans',coalesce((SELECT jsonb_agg(jsonb_build_object('id',pending.id,
                   'title',pending.title,'due_at',pending.due_at,'wake_on',pending.wake_on) ORDER BY pending.created_at)
                 FROM employee_plans pending WHERE pending.consultation IS NULL AND pending.employment_id=j.employment_id
-                  AND pending.closed_at IS NULL AND pending.ready_at IS NULL AND pending.automatic AND pending.pattern_id IS NULL
+                   AND pending.closed_at IS NULL AND pending.ready_at IS NULL AND pending.automatic AND pending.pattern_id IS NULL AND NOT pending.input_reminder
                   AND NOT EXISTS(SELECT FROM project_members m WHERE m.invitation=pending.id)
                   AND pending.task_id IS NOT DISTINCT FROM CASE WHEN j.purpose IN ('review','unblock')
                       THEN (SELECT parent_id FROM tasks WHERE id=j.task_id) ELSE j.task_id END),'[]'),
@@ -846,7 +890,9 @@ impl Database {
                     AND j.employment_id=ANY(m.accepted) AND d.has_minutes
                 ORDER BY d.closed_at DESC LIMIT 8) recent),'[]')
             ) END AS coordination
-            FROM ready_runtime_jobs j JOIN employments e ON e.id=j.employment_id
+            FROM handoff_ready_jobs j JOIN employments e ON e.id=j.employment_id
+            JOIN runtime_jobs saved ON saved.id=j.id
+            LEFT JOIN live_handoffs live ON live.target=j.task_id AND j.purpose IN ('execute','integrate')
             JOIN employee_professional_profiles wp ON wp.employment_id=e.id
             LEFT JOIN current_handbooks h ON h.employment_id=e.id
             JOIN agents a ON a.id=e.agent_id JOIN positions p ON p.id=e.position_id
@@ -901,6 +947,17 @@ impl Database {
         if let Some(team) = crate::team_memory::context(self, &job).await? {
             job.attach_team(team);
         }
+        if let Some(handoff) = crate::input_reminders::context(self, &job).await? {
+            if let Some(data) = job.coordination.as_mut() {
+                data["handoff"] = handoff;
+            }
+        }
+        crate::input_delivery::attach(
+            &mut job,
+            r.get("handoff_versions"),
+            r.get("handoff_contents"),
+            r.get("handoff_draft"),
+        )?;
         if matches!(job.purpose.as_str(), "meeting" | "kickoff" | "agenda")
             || job.prompt.contains("project_material")
             || job

@@ -17,6 +17,7 @@ use uuid::Uuid;
 impl Database {
     pub async fn advance_deliveries(&self) -> StoreResult<()> {
         self.schedule_meetings().await?;
+        crate::input_delivery::reconcile(self.pool(), None).await?;
         // A wake-up asks for a new decision. It cannot resolve a block, renew
         // a failed step, bypass a human request, or override a paused project.
         let epoch = std::env::var("AI_COMPANY_EXECUTION_EPOCH").ok();
@@ -118,6 +119,7 @@ impl Database {
             JOIN latest_submission s ON s.task_id=c.id
             JOIN task_events event ON event.task_id=w.parent_id AND event.version=$2
             WHERE w.parent_id=$1 AND event.action NOT IN ('return','iterate','iteration_requested')
+            AND NOT EXISTS(SELECT FROM forwarded_inputs WHERE target=$1 AND required_at='delivery')
             AND NOT EXISTS(SELECT 1 FROM task_bindings b WHERE b.target=$1
                 AND (b.kind<>'integer' OR (b.required_at='integrate' AND NOT EXISTS(
                     SELECT 1 FROM jsonb_each_text(s.outputs) o

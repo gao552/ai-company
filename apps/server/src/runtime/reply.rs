@@ -12,16 +12,16 @@ pub(super) fn applies(job: &Job) -> bool {
 
 const INVALID: &str = "工作回复未识别。";
 
-/// Plans and free-text tasks can also use private coordination commands.
+/// Plans and free-text tasks can also use standalone coordination commands.
 /// Never let a malformed command pass through as a public text deliverable.
-pub(super) fn people_step(
+pub(super) fn coordination_step(
     job: &Job,
     text: &str,
     input_tokens: i64,
     output_tokens: i64,
 ) -> Option<Step> {
     let request = text.contains("\"action\"")
-        && action::PEOPLE_ACTIONS
+        && action::STANDALONE_ACTIONS
             .iter()
             .any(|name| text.contains(name));
     let note = text.contains("\"note\"") && text.contains("\"employee\"");
@@ -31,7 +31,7 @@ pub(super) fn people_step(
     if let Some(value) = dsh::tool_request::decode(text) {
         let request = value["action"]
             .as_str()
-            .is_some_and(|name| action::PEOPLE_ACTIONS.contains(&name));
+            .is_some_and(|name| action::STANDALONE_ACTIONS.contains(&name));
         let note = value.get("note").is_some() && value.get("employee").is_some();
         if !request && !note {
             // Mentioning a command in an ordinary plan or message is harmless.
@@ -283,7 +283,119 @@ mod tests {
             assert_eq!(step.outcome, Outcome::Continue);
             assert!(!step.progress.contains("私有经验"));
         }
-        assert!(people_step(&job, r#"{"action":"message","body":"recall_team"}"#, 0, 0).is_none());
+        assert!(
+            coordination_step(&job, r#"{"action":"message","body":"recall_team"}"#, 0, 0).is_none()
+        );
+    }
+
+    #[test]
+    fn input_requests_and_late_forwarding_use_only_the_active_task() {
+        let mut job = job();
+        let child = uuid::Uuid::new_v4();
+        let ask =
+            json!({"action":"request_input","request":"需要预演核对口型","progress":"先整理素材"});
+        let send = json!({"action":"forward_inputs","task_id":child,
+            "inputs":[{"name":"animatic","required_at":"delivery"}],"progress":"核对交接"});
+        let decide = |j: &Job, v: &Value| action::decision(j, &v.to_string()).map(|v| v.0);
+        assert!(decide(&job, &ask).is_none());
+        job.coordination = Some(
+            json!({"handoff":{"inputs":[{"name":"animatic","ready":false}],
+            "children":[{"task_id":child}],"can_request":true,"reminder":true}}),
+        );
+        job.prompt = json!({"source":"personal","task_id":job.id}).to_string();
+        for purpose in [
+            "plan",
+            "execute",
+            "review",
+            "unblock",
+            "integrate",
+            "agenda",
+            "meeting",
+            "kickoff",
+        ] {
+            job.purpose = purpose.into();
+            assert_eq!(
+                decide(&job, &ask),
+                matches!(purpose, "plan" | "execute" | "integrate" | "agenda")
+                    .then_some(Outcome::Coordinate)
+            );
+            assert_eq!(
+                decide(&job, &send),
+                matches!(purpose, "agenda" | "review" | "unblock" | "integrate")
+                    .then_some(Outcome::Coordinate)
+            );
+        }
+        job.purpose = "agenda".into();
+        assert!(action::handoff_guide(&job).contains("done"));
+        assert_eq!(
+            decide(&job, &json!({"action":"done","progress":"留待整合"})),
+            Some(Outcome::Done)
+        );
+        for (command, key, value) in [
+            (&ask, "request", json!(" ")),
+            (&ask, "request", json!("字".repeat(501))),
+            (&ask, "recipient", json!(child)),
+            (&send, "task_id", json!(job.id)),
+            (&send, "inputs", json!([])),
+            (
+                &send,
+                "inputs",
+                json!([{"name":"outside","required_at":"delivery"}]),
+            ),
+            (
+                &send,
+                "inputs",
+                json!([send["inputs"][0], send["inputs"][0]]),
+            ),
+        ] {
+            let mut invalid = command.clone();
+            invalid[key] = value;
+            assert!(decide(&job, &invalid).is_none());
+        }
+        for source in ["research", "support", "project_invitation", "consultation"] {
+            job.prompt = json!({"source":source,"task_id":job.id}).to_string();
+            assert!(action::handoff_guide(&job).is_empty());
+            assert!(decide(&job, &ask).is_none());
+            assert!(decide(&job, &send).is_none());
+        }
+        job.prompt = json!({"source":"personal","task_id":null}).to_string();
+        assert!(decide(&job, &ask).is_none());
+        assert!(decide(&job, &send).is_none());
+    }
+
+    #[test]
+    fn input_actions_cannot_become_text_deliveries() {
+        let mut job = job();
+        let child = uuid::Uuid::new_v4();
+        job.coordination = Some(json!({"handoff":{"inputs":[{"name":"timeline"}],
+            "children":[{"task_id":child}],"can_request":true}}));
+        job.prompt = json!({"work_prompt":"音画同步"}).to_string();
+        let ask = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="tool">
+<｜DSML｜ parameter name="action" string="true">request_input</｜DSML｜ parameter>
+<｜DSML｜ parameter name="request" string="true">请发时间轴</｜DSML｜ parameter>
+<｜DSML｜ parameter name="progress" string="true">整理素材</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let send = format!(
+            r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="tool">
+<｜DSML｜ parameter name="action" string="true">forward_inputs</｜DSML｜ parameter>
+<｜DSML｜ parameter name="task_id" string="true">{child}</｜DSML｜ parameter>
+<｜DSML｜ parameter name="inputs" string="false">[{{"name":"timeline","required_at":"delivery"}}]</｜DSML｜ parameter>
+<｜DSML｜ parameter name="progress" string="true">安排交接</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#
+        );
+        let parse = |j: &Job, t: &str| super::super::parse_step_text(t, 1, 1, j).outcome;
+        assert_eq!(parse(&job, ask), Outcome::Coordinate);
+        assert_eq!(parse(&job, &send), Outcome::Continue);
+        job.purpose = "integrate".into();
+        assert_eq!(parse(&job, &send), Outcome::Coordinate);
+        assert_eq!(
+            parse(&job, &send.replace("timeline", "other")),
+            Outcome::Continue
+        );
     }
 
     #[test]
