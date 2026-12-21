@@ -662,14 +662,11 @@ async fn main() -> Result<()> {
         "starting ai-company-server"
     );
 
-    let database = Arc::new(
-        Database::connect(&config.database_url, config.database_max_connections)
-            .await
-            .context("failed to connect to PostgreSQL")?
-            .with_embeddings(embedding::load())
-            .with_training_root(std::env::var_os("AI_COMPANY_TRAINING_ROOT").map(Into::into))
-            .with_output_store(Arc::new(runtime::Workspace)),
-    );
+    let database = Database::connect(&config.database_url, config.database_max_connections)
+        .await
+        .context("failed to connect to PostgreSQL")?
+        .with_training_root(std::env::var_os("AI_COMPANY_TRAINING_ROOT").map(Into::into))
+        .with_output_store(Arc::new(runtime::Workspace));
 
     if args == ["seed-demo"] {
         anyhow::ensure!(
@@ -717,6 +714,11 @@ async fn main() -> Result<()> {
         }
         _ => anyhow::bail!("expected init-owner <name>, rotate-token, revoke-token or seed-demo"),
     }
+    let addr = SocketAddr::new(config.host, config.port);
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind {addr}"))?;
+    let database = Arc::new(database.with_embeddings(embedding::load()));
     let health: Arc<dyn HealthProbe> = database.clone();
     let app = router(AppState::new(health))
         .merge(ai_company_api::management(database.clone()))
@@ -724,10 +726,6 @@ async fn main() -> Result<()> {
         .merge(ai_company_api::owner_tasks(database.clone()))
         .merge(console::routes());
 
-    let addr = SocketAddr::new(config.host, config.port);
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {addr}"))?;
     tracing::info!(%addr, "ai-company-server is listening");
 
     // A company remains operational even without a configured inference worker.

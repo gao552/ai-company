@@ -2,7 +2,14 @@ use crate::runtime::{gateway, Settings};
 use ai_company_application::knowledge::Embeddings;
 use hyper::Uri;
 use serde_json::json;
-use std::{env, sync::Arc, time::Duration};
+use std::{env, process::Stdio, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::watch,
+};
+
+const LOCAL_MODEL: &str = "bge-small-zh-v1.5-onnx-int8-75c43b06";
 
 struct Gateway {
     uri: Uri,
@@ -14,8 +21,18 @@ pub(crate) fn load() -> Option<Arc<dyn Embeddings>> {
     let setting = |name| env::var(name).ok().filter(|s| !s.trim().is_empty());
     let url = setting("RUNTIME_EMBEDDING_URL");
     let model = setting("RUNTIME_EMBEDDING_MODEL");
-    if url.is_none() && model.is_none() {
+    if url.as_deref() == Some("off") {
         return None;
+    }
+    if url.is_none() && model.is_none() {
+        let (ready, receiver) = watch::channel(None);
+        tokio::spawn(async move {
+            if let Err(error) = run_local(&ready).await {
+                ready.send_replace(None);
+                tracing::warn!(%error, "local embedding service unavailable, keyword search remains available");
+            }
+        });
+        return Some(Arc::new(Local(receiver)));
     }
     let (Some(uri), Some(model)) = (url.and_then(|url| gateway(&url).ok()), model) else {
         tracing::warn!(
@@ -28,6 +45,91 @@ pub(crate) fn load() -> Option<Arc<dyn Embeddings>> {
         model,
         key: setting("RUNTIME_EMBEDDING_KEY"),
     }))
+}
+
+struct Local(watch::Receiver<Option<Arc<Gateway>>>);
+
+#[async_trait::async_trait]
+impl Embeddings for Local {
+    fn model(&self) -> &str {
+        LOCAL_MODEL
+    }
+
+    async fn embed(&self, inputs: &[String]) -> Option<Vec<Vec<f32>>> {
+        let mut receiver = self.0.clone();
+        let gateway =
+            tokio::time::timeout(Duration::from_secs(30), receiver.wait_for(Option::is_some))
+                .await
+                .ok()?
+                .ok()?
+                .clone()?;
+        gateway.embed(inputs).await
+    }
+}
+
+async fn run_local(ready: &watch::Sender<Option<Arc<Gateway>>>) -> anyhow::Result<()> {
+    let python = env::var_os("AI_COMPANY_EMBEDDING_PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let mut cmd = Command::new(python);
+    cmd.args([
+        "-I",
+        "-B",
+        "-u",
+        "-X",
+        "utf8",
+        "-c",
+        include_str!("embedding.py"),
+        LOCAL_MODEL,
+    ])
+    .arg(std::process::id().to_string())
+    .env_clear()
+    .stdin(if cfg!(windows) {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    })
+    .stdout(Stdio::piped())
+    .kill_on_drop(true);
+    for var in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "XDG_CACHE_HOME",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+    ] {
+        if let Some(value) = env::var_os(var) {
+            cmd.env(var, value);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.spawn()?;
+    // Preserve the Unix lifetime pipe across Child::wait. Windows watches the PID.
+    let _lifetime = child.stdin.take();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .await?;
+    let (port, key): (u16, String) = serde_json::from_str(&line)?;
+    let uri = gateway(&format!("http://127.0.0.1:{port}/v1/embeddings"))?;
+    ready.send_replace(Some(Arc::new(Gateway {
+        uri,
+        model: LOCAL_MODEL.into(),
+        key: Some(key),
+    })));
+    tracing::info!(pid = child.id(), port, "local CPU embedding service ready");
+    let status = child.wait().await?;
+    anyhow::bail!("local embedding process exited with {status}")
 }
 
 #[async_trait::async_trait]

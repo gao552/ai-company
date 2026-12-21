@@ -14,7 +14,7 @@ async-trait.workspace = true
 base64 = "0.22"
 axum.workspace = true
 dotenvy.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 chrono.workspace = true
 uuid.workspace = true
 serde.workspace = true

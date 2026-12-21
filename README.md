@@ -882,7 +882,13 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 
 结果 `items` 按余弦相似度 `score` 从高到低排列，同一来源只展示最相近的片段。`source=knowledge` 可用 `id` 和 `version` 调用 `read_knowledge`，`source=training` 或 `work` 可用 `record` 调用 `read_evidence`。是否适用由员工核对。平台不会自动向工作会话推荐经历。
 
-先在服务进程环境中设置下表的 `RUNTIME_EMBEDDING_URL` 和 `RUNTIME_EMBEDDING_MODEL`，重启后生效。**只配置允许处理员工私有资料的可信网关**。首次主动检索会发送问题及本人可检索文本，之后复用已有向量，只补算新增或变更的片段。没有配置或向量服务暂不可用时返回 `available=false`，仍可用 `search`、`expand_topic` 和 `work_history`。详见[索引范围和更新方式](docs/knowledge_and_growth.md#与现有实现衔接)。
+**默认在本机运行。** 创建或打开公司时，服务在后台启动一个 [BGE-small-zh-v1.5 向量进程](apps/server/src/embedding.py)。全体员工共享同一份 CPU 模型，个人索引按员工隔离。关闭公司时向量进程自动退出。仅打开测试台页面、初始化所有者或轮换令牌不会启动模型。
+
+首次启动需要联网。测试台使用当前 Python，通过 pip 把缺少的分词和 ONNX Runtime 依赖装到用户缓存，从 Hugging Face 下载并校验固定版本的分词器和约 24 MB 的量化模型。Windows 缓存在 `%LOCALAPPDATA%\ai-company\embedding`，其他平台使用 `$XDG_CACHE_HOME/ai-company/embedding` 或 `~/.cache/ai-company/embedding`。缓存齐全后可离线重启。独立启动服务时默认使用 Windows 的 `python` 或其他平台的 `python3`，也可用 `AI_COMPANY_EMBEDDING_PYTHON` 指定解释器。
+
+本地模式下，问题和待索引文本只发往本机随机端口，推理不调用聊天模型。首次检索会建立本人的索引，之后只补算新增或变更的片段。模型尚未就绪或向量服务不可用时，检索返回 `available=false`，仍可使用 `search`、`expand_topic` 和 `work_history`。详见[索引范围和更新方式](docs/knowledge_and_growth.md#与现有实现衔接)。
+
+运行 `python -X utf8 tests/local_embedding.py` 可在临时 PostgreSQL 实例中验证真实模型检索、关闭公司和离线重启。
 
 ## 第二阶段 · 公共文档 v1
 
@@ -1158,8 +1164,8 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 | RUNTIME_MODEL_URL | 空 | 完整 HTTP Chat Completions 接口地址，只用于受信任的本地或内网网关，HTTP 本身不加密 |
 | RUNTIME_MODEL | 空 | 通过网关推理时指定模型名 |
 | RUNTIME_MODEL_KEY | 空 | 可选 Bearer 凭据，避免写入仓库 |
-| RUNTIME_EMBEDDING_URL | 空 | 独立的 Embeddings HTTP 接口完整地址，如 `http://127.0.0.1:8081/v1/embeddings`。网关接受 `model` 和字符串数组 `input`，返回 `data` 数组，每项含 `index` 和浮点数组 `embedding` |
-| RUNTIME_EMBEDDING_MODEL | 空 | 向量模型名。更换模型权重时使用新的模型名，以便重建向量 |
+| RUNTIME_EMBEDDING_URL | 空 | 与模型名均为空时自动启动本地模型，填 `off` 关闭语义检索。指定完整 HTTP 地址和模型名则使用外部服务，**只配置允许处理员工私有资料的可信网关** |
+| RUNTIME_EMBEDDING_MODEL | 空 | 外部向量服务的模型名。网关接受 `model` 和字符串数组 `input`，返回 `data` 数组，每项含 `index` 和浮点数组 `embedding`。更换模型权重时使用新的模型名，以便重建向量 |
 | RUNTIME_EMBEDDING_KEY | 空 | 向量服务的可选 Bearer 凭据，独立于聊天模型凭据 |
 | RUNTIME_CONCURRENCY | 2 | 共享槽位数 |
 | RUNTIME_SLICE_SECONDS | 300 | 员工连续决策时间，已发出的请求可跨片完成 |

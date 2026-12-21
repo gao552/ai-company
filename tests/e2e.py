@@ -74,7 +74,7 @@ class OrganizationTests(unittest.TestCase):
         port = str(free_port())
         self.base = f"http://127.0.0.1:{port}"
         self.env = dict(os.environ, HOST="127.0.0.1", PORT=port, RUN_MIGRATIONS="true",
-                        MIGRATIONS_DIR=str(ROOT / "migrations"), RUST_LOG="warn",
+                        MIGRATIONS_DIR=str(ROOT / "migrations"), RUST_LOG="warn", RUNTIME_EMBEDDING_URL="off",
                         DATABASE_URL=f"postgres://tester:{self.password}@127.0.0.1:{self.port}/{db}")
         self.process = None
         self.addCleanup(self.stop)
@@ -82,8 +82,8 @@ class OrganizationTests(unittest.TestCase):
     def cli(self, *args):
         return subprocess.check_output([self.exe, *args], cwd=ROOT, env=self.env).decode().strip()
 
-    def start(self):
-        self.process = subprocess.Popen([self.exe], cwd=ROOT, env=self.env)
+    def start(self, *, stderr=None):
+        self.process = subprocess.Popen([self.exe], cwd=ROOT, env=self.env, stderr=stderr)
         for _ in range(100):
             self.assertIsNone(self.process.poll())
             try:

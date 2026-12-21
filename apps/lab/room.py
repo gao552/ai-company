@@ -301,6 +301,7 @@ class Lab(CompanyLifecycle):
             DATABASE_URL=f"postgres://tester:{dbpass}@127.0.0.1:{pgport}/room",
             MIGRATIONS_DIR=str(ROOT / "migrations"),
             AI_COMPANY_RESEARCH_PYTHON=sys.executable,
+            AI_COMPANY_EMBEDDING_PYTHON=sys.executable,
             AI_COMPANY_RESEARCH_READER=str(HERE / "premeeting_reader.py"),
             RUNTIME_MODEL=MODEL,
             RUNTIME_MODEL_URL=endpoint,
