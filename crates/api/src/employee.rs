@@ -788,7 +788,7 @@ async fn current_work<S: RuntimeStore>(
     let context =
         serde_json::from_str::<Value>(&job.assignment_for_employee()).unwrap_or(Value::Null);
     Ok(Json(
-        json!({"id":job.id,"step":job.steps,"purpose":job.purpose,"actions":ai_company_application::action::available(&job),
+        json!({"id":job.id,"step":job.steps,"purpose":if job.is_knowledge() { "knowledge" } else { &job.purpose },"actions":ai_company_application::action::available(&job),
         "assignment":context,"coordination":job.coordination,"progress":job.progress}),
     ))
 }

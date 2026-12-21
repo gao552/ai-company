@@ -1,8 +1,9 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
-    knowledge::{Direction, Knowledge, KnowledgeStore, Relation},
+    knowledge::{Direction, Knowledge, KnowledgeStore, Reading, Relation},
     memory::{MemoryError, Result},
     ports::{StoreError, StoreResult},
+    runtime::{Job, Outcome, Step},
 };
 use ai_company_domain::EmploymentId;
 use async_trait::async_trait;
@@ -24,13 +25,75 @@ impl KnowledgeStore for Database {
     }
 }
 
-pub(super) async fn coordinate(
+// Advance the original job's budget and version without replacing its work or progress.
+pub(super) async fn checkpoint(
     db: &Database,
     tx: &mut Tx<'_>,
-    job: &ai_company_application::runtime::Job,
-    command: &Knowledge,
-    memo: Option<String>,
+    job: &Job,
+    step: &Step,
+    reading: Option<Reading>,
+    session: Option<&[u8]>,
 ) -> StoreResult<()> {
+    let active = job.is_knowledge();
+    let (state, takeaway) = match &reading {
+        Some(Reading::OpenKnowledge { .. })
+            if ai_company_application::action::available(job).contains(&"open_knowledge") =>
+        {
+            ("ready", None)
+        }
+        Some(Reading::Knowledge { .. }) if active => ("ready", None),
+        Some(Reading::FinishKnowledge { takeaway }) if active => (
+            "ready",
+            takeaway.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ),
+        None if active && step.outcome == Outcome::Failed => ("failed", None),
+        _ => return Err(StoreError::StaleVersion),
+    };
+    let previous: Option<Value> = sqlx::query_scalar(
+        "UPDATE runtime_jobs j SET state=$5,steps=j.steps+1,queue_position=DEFAULT,
+            input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),
+            team_lookup=CASE WHEN (j.team_lookup->>'step')::bigint=j.steps
+                THEN jsonb_set(j.team_lookup,'{step}',to_jsonb(j.steps+1)) END,
+            tool_session=coalesce($8,j.tool_session),knowledge_takeaway=$9
+         FROM scoped_runtime_jobs s LEFT JOIN knowledge_sessions k ON k.job_id=s.id
+         WHERE s.id=j.id AND j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.purpose=$4
+            AND j.state='ready' AND (k.job_id IS NOT NULL)=$10 RETURNING k.result",
+    )
+    .bind(job.id)
+    .bind(job.employment.into_uuid())
+    .bind(job.steps)
+    .bind(&job.purpose)
+    .bind(state)
+    .bind(step.input_tokens)
+    .bind(step.output_tokens)
+    .bind(session.filter(|_| !active))
+    .bind(takeaway)
+    .bind(active)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(StoreError::StaleVersion)?;
+    let (command, memo) = match reading {
+        Some(Reading::OpenKnowledge { question }) => {
+            sqlx::query("INSERT INTO knowledge_sessions(job_id,question) VALUES ($1,$2)")
+                .bind(job.id)
+                .bind(question)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
+            return Ok(());
+        }
+        Some(Reading::FinishKnowledge { .. }) => {
+            sqlx::query("DELETE FROM knowledge_sessions WHERE job_id=$1")
+                .bind(job.id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
+            return Ok(());
+        }
+        Some(Reading::Knowledge { request, memo }) => (request, memo),
+        None => return Ok(()),
+    };
     let owner: Uuid = sqlx::query_scalar(
         "SELECT agent_id FROM employments WHERE id=$1 AND status='active' FOR SHARE",
     )
@@ -40,7 +103,7 @@ pub(super) async fn coordinate(
     .map_err(db_error)?
     .ok_or(StoreError::StaleVersion)?;
     let mut save = tx.begin().await.map_err(db_error)?;
-    let mut result = match db.apply_knowledge(&mut save, owner, command).await {
+    let mut result = match db.apply_knowledge(&mut save, owner, &command).await {
         Ok(value) => {
             save.commit().await.map_err(db_error)?;
             value
@@ -48,16 +111,15 @@ pub(super) async fn coordinate(
         Err(MemoryError::Store(error)) => return Err(error),
         Err(_) => {
             save.rollback().await.map_err(db_error)?;
-            json!({"error":"操作未生效，请核对本人条目、版本或依据记录。可继续工作。"})
+            json!({"error":"操作未生效，请核对本人条目、版本或依据记录。可继续查阅。"})
         }
     };
-    let previous = job
-        .coordination
-        .as_ref()
-        .map(|c| &c["knowledge"])
-        .unwrap_or(&Value::Null);
-    command.keep_context(previous, memo, &mut result);
-    sqlx::query("UPDATE runtime_jobs SET knowledge_result=$2 WHERE id=$1")
+    command.keep_context(
+        &previous.ok_or(StoreError::StaleVersion)?,
+        memo,
+        &mut result,
+    );
+    sqlx::query("UPDATE knowledge_sessions SET result=$2 WHERE job_id=$1")
         .bind(job.id)
         .bind(result)
         .execute(&mut **tx)

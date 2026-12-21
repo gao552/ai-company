@@ -327,6 +327,12 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn is_knowledge(&self) -> bool {
+        self.coordination
+            .as_ref()
+            .is_some_and(|c| c["knowledge"].is_object())
+    }
+
     /// The directory is for contacting people, including those who cannot be assigned
     /// work. Page it independently so it cannot reintroduce the full staff list.
     pub fn attach_team(&mut self, team: serde_json::Value) {

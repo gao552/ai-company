@@ -589,6 +589,9 @@ impl RuntimeStore for Database {
     }
 
     async fn tool_session(&self, job: &Job) -> StoreResult<Option<Vec<u8>>> {
+        if job.is_knowledge() {
+            return Ok(None);
+        }
         sqlx::query_scalar("SELECT j.tool_session FROM runtime_jobs j JOIN scoped_runtime_jobs s ON s.id=j.id
             WHERE j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' AND j.purpose=$4")
             .bind(job.id).bind(job.employment.into_uuid()).bind(job.steps).bind(&job.purpose)
@@ -672,6 +675,15 @@ impl Database {
                 preparation = Some(plan);
             }
         }
+        let reading = if step.outcome == Outcome::Coordinate {
+            ai_company_application::knowledge::Reading::parse(&step.progress)
+        } else {
+            None
+        };
+        if job.is_knowledge() || reading.is_some() {
+            crate::knowledge::checkpoint(self, &mut tx, job, step, reading, session).await?;
+            return tx.commit().await.map_err(db_error);
+        }
         let mut progress = step.progress.as_str();
         let state = match step.outcome {
             Outcome::FollowUp => {
@@ -726,10 +738,11 @@ impl Database {
             Outcome::Failed => "failed",
         };
         sqlx::query(
-            "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,team_lookup=NULL,knowledge_result=NULL,
+            "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,team_lookup=NULL,knowledge_takeaway=NULL,
             input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session),
             reviewed_conditions=$9,handoff_draft=NULL,handoff_waiting=false,handoff_versions=$10
             FROM scoped_runtime_jobs s WHERE s.id=j.id
+            AND NOT EXISTS(SELECT FROM knowledge_sessions k WHERE k.job_id=j.id)
             AND j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' RETURNING j.id",
         )
         .bind(job.id)
@@ -804,7 +817,8 @@ impl Database {
                     WHERE h.requester_employment_id=e.id AND h.requesting_department_id=s.department_id
                     AND h.status='pending' AND h.related_task_id IS NULL ORDER BY h.created_at))
              FROM recruitment_scope s WHERE s.job=j.id) AS recruitment,
-            CASE WHEN j.purpose IN ('meeting','kickoff') AND j.assignment IS JSON OBJECT THEN
+            CASE WHEN k.job_id IS NOT NULL THEN jsonb_build_object('question',k.question)::text
+            WHEN j.purpose IN ('meeting','kickoff') AND j.assignment IS JSON OBJECT THEN
                 (j.assignment::jsonb || jsonb_build_object('my_profile',wp.profile)
                  || coalesce((SELECT jsonb_build_object('private_preparation',jsonb_build_object(
                         'topic',prep.title,'note',prep.note,'ready',prep.outcome IS NOT DISTINCT FROM 'done'))
@@ -851,11 +865,12 @@ impl Database {
                     (SELECT context FROM preparation_context WHERE id=ap.id)) ELSE '{}'::jsonb END
                 )::text FROM employee_plans ap LEFT JOIN work_patterns w ON w.id=ap.pattern_id WHERE ap.job_id=j.id AND ap.employment_id=j.employment_id
             ) ELSE j.assignment END AS work_context,
-            CASE WHEN j.purpose='agenda' OR (j.purpose IN ('plan','execute','review','integrate','unblock')
+            CASE WHEN k.job_id IS NOT NULL THEN jsonb_build_object('knowledge',k.result)
+            WHEN j.purpose='agenda' OR (j.purpose IN ('plan','execute','review','integrate','unblock')
                 AND EXISTS(SELECT FROM tasks WHERE id=j.task_id AND autonomous))
             THEN jsonb_build_object(
               'my_profile',wp.profile,
-              'knowledge',saved.knowledge_result,
+              'knowledge_takeaway',saved.knowledge_takeaway,
               'project',(SELECT jsonb_build_object('id',s.project_id,'name',project.name,'lead',project.lead,
                  'policy',(SELECT to_jsonb(pol)-'project_id' FROM project_policies pol WHERE pol.project_id=s.project_id),
                  'conditions',CASE WHEN j.purpose IN ('unblock','integrate') THEN task_review_conditions(j.task_id,$4) END,
@@ -919,6 +934,7 @@ impl Database {
             ) END AS coordination
             FROM handoff_ready_jobs j JOIN employments e ON e.id=j.employment_id
             JOIN runtime_jobs saved ON saved.id=j.id
+            LEFT JOIN knowledge_sessions k ON k.job_id=j.id
             LEFT JOIN live_handoffs live ON live.target=j.task_id AND j.purpose IN ('execute','integrate')
             JOIN employee_professional_profiles wp ON wp.employment_id=e.id
             LEFT JOIN current_handbooks h ON h.employment_id=e.id
@@ -930,7 +946,23 @@ impl Database {
                     WHERE a.job_id=j.id AND w.agent_id IS NOT NULL),j.queue_position LIMIT 1")
             .bind(agent.into_uuid()).bind(automatic).bind(self.occupied()).bind(std::env::var("AI_COMPANY_EXECUTION_EPOCH").ok()).fetch_optional(self.pool()).await.map_err(db_error)?;
         let Some(r) = row else { return Ok(None) };
-        let mut prompt: String = r.get("work_context");
+        let mut job = Job {
+            images: vec![],
+            id: r.get("id"),
+            employment: EmploymentId::from_uuid(r.get("employment_id")),
+            name: r.get("name"),
+            position: r.get("title"),
+            prompt: r.get("work_context"),
+            coordination: r.get("coordination"),
+            progress: r.get("progress"),
+            purpose: r.get("purpose"),
+            steps: r.get("steps"),
+        };
+        if job.is_knowledge() {
+            job.progress.clear();
+            return Ok(Some(job));
+        }
+        let mut prompt = job.prompt;
         if let Some(accepted) = r.get::<Option<serde_json::Value>, _>("leaf_inputs") {
             let mut data: serde_json::Value =
                 serde_json::from_str(&prompt).map_err(|_| StoreError::StaleVersion)?;
@@ -959,18 +991,7 @@ impl Database {
             data["recruitment"] = scope;
             prompt = data.to_string();
         }
-        let mut job = Job {
-            images: vec![],
-            id: r.get("id"),
-            employment: EmploymentId::from_uuid(r.get("employment_id")),
-            name: r.get("name"),
-            position: r.get("title"),
-            prompt: ContextBuilder::with_handbook(prompt, r.get("handbook")),
-            coordination: r.get("coordination"),
-            progress: r.get("progress"),
-            purpose: r.get("purpose"),
-            steps: r.get("steps"),
-        };
+        job.prompt = ContextBuilder::with_handbook(prompt, r.get("handbook"));
         if let Some(team) = crate::team_memory::context(self, &job).await? {
             job.attach_team(team);
         }

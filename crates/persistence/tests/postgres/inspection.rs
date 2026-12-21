@@ -55,7 +55,7 @@ async fn act(db: &Database, job: &Job, command: Value) {
     db.checkpoint(job, &step(outcome, progress)).await.unwrap();
 }
 
-async fn personal_agenda(db: &Database, employee: EmploymentId) -> (AgentId, Job) {
+pub(super) async fn personal_agenda(db: &Database, employee: EmploymentId) -> (AgentId, Job) {
     db.create_plan(
         employee,
         NewPlan {
@@ -123,19 +123,27 @@ async fn knowledge_action_can_cite_the_inspected_preview_before_delivery() {
             json!({"action":"show_progress","outputs":{"mix":"第二版原声"},"progress":"继续调整"}),
         )
         .await;
+        let worker = db.next_job(f.worker).await.unwrap().unwrap();
+        act(
+            db,
+            &worker,
+            json!({"action":"open_knowledge","question":"回查混音检查意见"}),
+        )
+        .await;
         let lookup = async |request: Value| {
             let job = db.next_job(f.worker).await.unwrap().unwrap();
-            act(
-                db,
-                &job,
-                json!({"action":"knowledge","request":request,"progress":"继续调整"}),
-            )
-            .await;
+            act(db, &job, json!({"action":"knowledge","request":request})).await;
             let next = db.next_job(f.worker).await.unwrap().unwrap();
             assert!(!next.progress.contains("脚步声"));
             next.coordination.unwrap()["knowledge"].clone()
         };
         let result = lookup(json!({"op":"work_history","query":"脚步声"})).await;
+        db.pause(worker.employment, worker.id).await.unwrap();
+        db.resume_execution(worker.employment, worker.id)
+            .await
+            .unwrap();
+        let resumed = db.next_job(f.worker).await.unwrap().unwrap();
+        assert_eq!(resumed.coordination.unwrap()["knowledge"], result);
         let hit = &result["items"][0];
         assert_eq!(hit["kind"], "inspection");
         assert_eq!(hit["preview_version"], 1);
@@ -155,6 +163,11 @@ async fn knowledge_action_can_cite_the_inspected_preview_before_delivery() {
         .await;
         let saved = lookup(json!({"op":"read_knowledge","id":note["id"]})).await;
         assert_eq!(saved["evidence"][0]["record"], *record);
+        let reading = db.next_job(f.worker).await.unwrap().unwrap();
+        act(db, &reading, json!({"action":"finish_knowledge"})).await;
+        let restored = db.next_job(f.worker).await.unwrap().unwrap();
+        assert_eq!(restored.progress, worker.progress);
+        assert_eq!(inspection(&restored), inspection(&worker));
         assert_eq!(task_record(db, task).await, before);
     }
     with_db(check).await;

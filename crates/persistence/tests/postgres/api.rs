@@ -1152,6 +1152,52 @@ async fn founding_is_owner_only_atomic_and_gates_opening() {
 }
 
 #[tokio::test]
+async fn knowledge_session_restricts_the_employee_work_api_until_return() {
+    use ai_company_application::employee::EmployeeCredentialStore;
+    async fn check(db: &Database) {
+        let (org, _, boss) = super::employees::setup(db).await;
+        let owner = org.company().await.unwrap().owner_id;
+        let (_, job) = super::inspection::personal_agenda(db, boss).await;
+        let me = Client {
+            app: ai_company_api::employee_tools(Arc::new(db.clone())),
+            token: db.issue_employee_token(owner, boss, 3600).await.unwrap(),
+        };
+        let work = "/employee/v1/work";
+        let reply = format!("{work}/{}", job.id);
+        let before = me.get(work).await;
+        assert!(before["actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("open_knowledge")));
+        let open =
+            json!({"step":job.steps,"decision":{"action":"open_knowledge","question":"夜景"}});
+        me.post(&reply, "", open.clone()).await;
+        me.request("POST", &reply, "", None, open, 409).await;
+        let reading = me.get(work).await;
+        assert_eq!(reading["purpose"], "knowledge");
+        assert_eq!(reading["actions"], json!(["knowledge", "finish_knowledge"]));
+        assert_eq!(reading["assignment"], json!({"question":"夜景"}));
+        assert_eq!(reading["coordination"], json!({"knowledge":{}}));
+        let denied = json!({"step":reading["step"],"decision":{"action":"done","progress":"完成"}});
+        me.request("POST", &reply, "", None, denied, 422).await;
+        me.post(&reply, "", json!({"step":reading["step"],"decision":{"action":"finish_knowledge","takeaway":"核对台阶"}})).await;
+        let after = me.get(work).await;
+        assert_eq!(after["purpose"], "agenda");
+        for field in ["plan_id", "title", "source"] {
+            assert_eq!(after["assignment"][field], before["assignment"][field]);
+        }
+        assert_eq!(after["coordination"]["knowledge_takeaway"], "核对台阶");
+        me.post(
+            &reply,
+            "",
+            json!({"step":after["step"],"decision":{"action":"done","progress":"已办"}}),
+        )
+        .await;
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn knowledge_nodes_keep_their_links_and_history_across_rehire() {
     use super::employees::{profile, setup};
     use ai_company_application::{employee::EmployeeCredentialStore, organization::Assignment};

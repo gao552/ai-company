@@ -225,6 +225,18 @@ impl Settings {
     }
 
     fn prompts(&self, job: &Job) -> Result<(String, String)> {
+        if job.is_knowledge() {
+            let question = serde_json::from_str::<Value>(&job.prompt)?;
+            return Ok((
+                format!(
+                    "你是{}。{}",
+                    job.name,
+                    ai_company_application::knowledge::GUIDE
+                ),
+                json!({"question":question["question"],"coordination":job.coordination})
+                    .to_string(),
+            ));
+        }
         if ai_company_application::action::is_preparation(job) {
             return Ok(research::prompts(job));
         }
@@ -281,8 +293,8 @@ impl Settings {
             system.push_str(&ai_company_application::action::inspection_guide(job));
             system.push_str(&ai_company_application::action::handoff_guide(job));
             system.push_str(&ai_company_application::action::people_guide(&actions));
-            if actions.contains(&"knowledge") {
-                system.push_str(ai_company_application::knowledge::GUIDE);
+            if actions.contains(&"open_knowledge") {
+                system.push_str(ai_company_application::knowledge::OPEN_GUIDE);
             }
             system.push_str(&format!(
                 " my_profile 是你的任职、岗位职责和个人工作偏好，均不改变授权。可选操作 {}。",
@@ -745,7 +757,9 @@ minutes 是启动会记录，原任务约定和权限不变。
     }
 
     fn job_tier(job: &Job) -> CapabilityTier {
-        if Self::support_check(job)
+        if job.is_knowledge() {
+            CapabilityTier::NoTools
+        } else if Self::support_check(job)
             || ContextBuilder::model_input(job).is_some()
             || is_engineering_integrate(job)
         {
@@ -873,6 +887,7 @@ minutes 是启动会记录，原任务约定和权限不变。
         checkpoint: Option<&[u8]>,
     ) -> Result<(Step, Option<Vec<u8>>)> {
         let tier = Self::job_tier(job);
+        let reading = job.is_knowledge();
         let independent = Self::support_check(job);
         let mut view = inspection::prepare(job, inspection::read_only(job)).await?;
         let mut inspection_images = view
@@ -881,7 +896,7 @@ minutes 是启动会记录，原任务约定和权限不变。
             .unwrap_or_default();
         let job = view.as_ref().map_or(job, |v| &v.job);
         let mut session = match checkpoint {
-            _ if independent => RuntimeSession::default(),
+            _ if independent || reading => RuntimeSession::default(),
             Some(bytes) => RuntimeSession::from_bytes(bytes, runtime.backend_id()),
             None => RuntimeSession {
                 backend: runtime.backend_id().to_owned(),
@@ -1017,14 +1032,19 @@ minutes 是启动会记录，原任务约定和权限不变。
             .then_some(followup_text.as_str());
         let expect_json_object =
             independent || tier != CapabilityTier::WorkspaceExec || delivery_keys(job).is_some();
-        let close_session_on_finish = matches!(
-            job.purpose.as_str(),
-            "meeting" | "kickoff" | "reflect" | "agenda"
-        );
+        let close_session_on_finish = reading
+            || matches!(
+                job.purpose.as_str(),
+                "meeting" | "kickoff" | "reflect" | "agenda"
+            );
 
         let job_id = job.id;
         let base_steps = job.steps;
-        let job_id_str = job.id.to_string();
+        let job_id_str = if reading {
+            format!("knowledge-{job_id}-{}", job.steps)
+        } else {
+            job.id.to_string()
+        };
         let on_event = |event: RuntimeEvent| match event {
             RuntimeEvent::ToolCall { step, tool } => {
                 let clean: String = tool
@@ -1091,7 +1111,10 @@ minutes 是启动会记录，原任务约定和权限不变。
                         && tier != CapabilityTier::NoTools
                         && !job.progress.trim().is_empty())
                     .then_some(job.progress.as_str()),
-                    coordination: job.coordination.as_ref().filter(|_| !independent),
+                    coordination: job
+                        .coordination
+                        .as_ref()
+                        .filter(|_| !independent && !reading),
                     workspace_dir: scratch
                         .as_ref()
                         .map(|s| s.0.as_path())
@@ -1109,7 +1132,7 @@ minutes 是启动会记录，原任务约定和权限不变。
             .await?;
         db.check_execution(job).await?;
 
-        if independent {
+        if independent || reading {
             let text = dsh::unwrap_json_response(&output.text).unwrap_or(output.text);
             let reply = if output.completed { text.as_str() } else { "" };
             return Ok((
@@ -1217,6 +1240,9 @@ minutes 是启动会记录，原任务约定和权限不变。
             router.ensure_ready(runtime).await?;
         }
         let (mut step, session) = self.perform(db, job, selected, checkpoint).await?;
+        if job.is_knowledge() {
+            return Ok((step, None));
+        }
         inspection::resolve(
             job,
             &mut step,
@@ -2060,6 +2086,17 @@ fn check_hold(job: &Job, answer: &Value, step: &mut Step) -> bool {
 }
 
 fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &Job) -> Step {
+    if job.is_knowledge() {
+        let (outcome, progress) = dsh::tool_request::decode(content)
+            .and_then(|v| ai_company_application::action::decision(job, &v.to_string()))
+            .unwrap_or((Outcome::Failed, String::new()));
+        return Step {
+            outcome,
+            progress,
+            input_tokens,
+            output_tokens,
+        };
+    }
     if ai_company_application::action::is_preparation(job) {
         return research::parse(job, content, input_tokens, output_tokens);
     }
@@ -2475,6 +2512,65 @@ mod context_tests {
             }).to_string(),
             progress: "old-progress".to_owned(),
             steps: 7,
+        }
+    }
+
+    #[test]
+    fn knowledge_turn_excludes_the_work_prompt_and_rejects_work_decisions() {
+        let settings = Settings {
+            execution_epoch: None,
+            endpoint: None,
+            model: "offline".into(),
+            harness: None,
+            key: None,
+            thinking: None,
+            effort: None,
+            slots: 1,
+            slice: Duration::from_secs(1),
+            timeout: Duration::from_secs(3),
+        };
+        let mut job = recovery_job();
+        job.coordination = Some(json!({"knowledge_takeaway":"核对边界"}));
+        let (system, user) = settings.prompts(&job).unwrap();
+        assert!(system.contains("open_knowledge") && !system.contains("save_knowledge"));
+        assert!(user.contains("核对边界"));
+        let open = json!({"action":"open_knowledge","question":"雨夜反光"}).to_string();
+        assert_eq!(
+            parse_step_text(&open, 1, 2, &job).outcome,
+            Outcome::Coordinate
+        );
+
+        job.coordination = Some(json!({"knowledge":{"memo":"私有摘记"}}));
+        job.prompt = json!({"question":"雨夜反光"}).to_string();
+        for purpose in ["execute", "review", "plan", "agenda"] {
+            job.purpose = purpose.into();
+            assert_eq!(Settings::job_tier(&job), CapabilityTier::NoTools);
+            let (system, user) = settings.prompts(&job).unwrap();
+            assert!(system.contains("finish_knowledge") && !system.contains("open_knowledge"));
+            assert_eq!(
+                serde_json::from_str::<Value>(&user).unwrap(),
+                json!({
+                    "question":"雨夜反光","coordination":{"knowledge":{"memo":"私有摘记"}}
+                })
+            );
+            for invalid in [
+                json!({"action":"approve"}),
+                json!({"action":"done","progress":"私有摘记"}),
+                json!({"action":"knowledge","request":{"op":"search"},"progress":"旧操作"}),
+                json!({"action":"finish_knowledge","takeaway":"长".repeat(801)}),
+            ] {
+                let step = parse_step_text(&invalid.to_string(), 1, 2, &job);
+                assert_eq!(step.outcome, Outcome::Failed);
+                assert!(step.progress.is_empty());
+            }
+            for valid in [
+                json!({"action":"knowledge","request":{"op":"search","query":"路灯"}}),
+                json!({"action":"finish_knowledge"}),
+            ] {
+                let step = parse_step_text(&valid.to_string(), 1, 2, &job);
+                assert_eq!(step.outcome, Outcome::Coordinate);
+                assert_eq!((step.input_tokens, step.output_tokens), (1, 2));
+            }
         }
     }
 

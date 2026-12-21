@@ -65,11 +65,6 @@ pub enum GoalSource {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
-    Knowledge {
-        request: crate::knowledge::Knowledge,
-        memo: Option<String>,
-        progress: String,
-    },
     ShowProgress {
         outputs: crate::delivery::Outputs,
         progress: String,
@@ -203,7 +198,9 @@ fn team_purpose(purpose: &str) -> bool {
     matches!(purpose, "plan" | "review" | "integrate" | "unblock")
 }
 
+const OPEN_KNOWLEDGE: &str = "open_knowledge";
 const KNOWLEDGE: &str = "knowledge";
+const FINISH_KNOWLEDGE: &str = "finish_knowledge";
 const UPDATE_INTRODUCTION: &str = "update_introduction";
 const RECALL_TEAM: &str = "recall_team";
 const REMEMBER_COLLEAGUE: &str = "remember_colleague";
@@ -215,7 +212,9 @@ const INSPECT_WORK: &str = "inspect_work";
 const LIST_INSPECTIONS: &str = "list_inspections";
 const INSPECTION_FEEDBACK: &str = "inspection_feedback";
 pub const STANDALONE_ACTIONS: &[&str] = &[
+    OPEN_KNOWLEDGE,
     KNOWLEDGE,
+    FINISH_KNOWLEDGE,
     UPDATE_INTRODUCTION,
     RECALL_TEAM,
     REMEMBER_COLLEAGUE,
@@ -323,18 +322,6 @@ impl Coordination {
             return None;
         }
         match &command {
-            Self::Knowledge {
-                request,
-                memo,
-                progress,
-            } if request.valid()
-                && valid(progress)
-                && memo
-                    .as_ref()
-                    .is_none_or(|m| !m.contains('\0') && m.chars().count() <= 800) =>
-            {
-                Some(command)
-            }
             Self::ShowProgress { outputs, progress }
                 if matches!(purpose, "execute" | "integrate")
                     && valid(progress)
@@ -517,6 +504,9 @@ impl Coordination {
 }
 
 pub fn available(job: &Job) -> Vec<&'static str> {
+    if job.is_knowledge() {
+        return vec![KNOWLEDGE, FINISH_KNOWLEDGE];
+    }
     if is_preparation(job) {
         let mut choices = vec!["continue", "pause", "recall", "revisit", "done"];
         let work = assignment(job);
@@ -550,7 +540,7 @@ pub fn available(job: &Job) -> Vec<&'static str> {
             return actions;
         }
         if matches!(job.purpose.as_str(), "agenda" | "execute") || team_purpose(&job.purpose) {
-            result.push(KNOWLEDGE);
+            result.push(OPEN_KNOWLEDGE);
         }
         if job.purpose == "execute" || team_purpose(&job.purpose) {
             result.push(UPDATE_INTRODUCTION);
@@ -717,7 +707,9 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                     | INSPECTION_FEEDBACK
                     | REQUEST_INPUT
                     | FORWARD_INPUTS
+                    | OPEN_KNOWLEDGE
                     | KNOWLEDGE
+                    | FINISH_KNOWLEDGE
                     | UPDATE_INTRODUCTION
                     | RECALL_TEAM
                     | REMEMBER_COLLEAGUE
@@ -746,6 +738,10 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
     let action = data["action"].as_str()?;
     if !available(job).contains(&action) {
         return None;
+    }
+    if action == OPEN_KNOWLEDGE || job.is_knowledge() {
+        crate::knowledge::Reading::parse(raw)?;
+        return Some((Outcome::Coordinate, raw.into()));
     }
     if is_preparation(job) {
         let command = Preparation::parse(raw)?;

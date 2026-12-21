@@ -30,7 +30,9 @@ async fn finish(db: &Database, job: &Job, result: Value) {
 }
 
 async fn coordinate(db: &Database, actor: AgentId, job: &Job, mut request: Value) -> Job {
-    request["progress"] = json!("确认中");
+    if !job.is_knowledge() && request["action"] != "open_knowledge" {
+        request["progress"] = json!("确认中");
+    }
     let (outcome, progress) = action::decision(job, &request.to_string()).unwrap();
     assert_eq!(outcome, Outcome::Coordinate);
     db.checkpoint(
@@ -454,7 +456,7 @@ async fn team_review_can_skip_notes_then_recall_the_actual_delivery() {
 }
 
 #[tokio::test]
-async fn knowledge_action_returns_a_private_single_turn_result() {
+async fn knowledge_session_restores_work_with_only_the_chosen_takeaway() {
     async fn check(db: &Database) {
         let (org, root, boss) = setup(db).await;
         let (pm, lead) = org
@@ -468,8 +470,49 @@ async fn knowledge_action_returns_a_private_single_turn_result() {
             .await
             .unwrap();
         let plan = project_plan(db, lead.snapshot().id, &[]).await;
+        let step = |outcome, text: &str| Step {
+            outcome,
+            progress: text.into(),
+            input_tokens: 17,
+            output_tokens: 3,
+        };
+        let lookup = json!({"action":"recall_team","query":"灯光","progress":"已确定分工"});
+        db.checkpoint(&plan, &step(Outcome::Coordinate, &lookup.to_string()))
+            .await
+            .unwrap();
+        let plan = db.next_job(pm.id).await.unwrap().unwrap();
+        assert_eq!(team(&plan)["query"], "灯光");
+        let open = json!({"action":"open_knowledge","question":"如何检查路灯反光？"});
         let save = json!({"action":"knowledge","memo":"私有草稿","request":{"op":"save_knowledge","title":"夜灯","content":"私有提醒"}});
-        let job = coordinate(db, pm.id, &plan, save).await;
+        assert!(action::decision(&plan, &save.to_string()).is_none());
+        let (outcome, raw) = action::decision(&plan, &open.to_string()).unwrap();
+        db.checkpoint_session(&plan, &step(outcome, &raw), Some(b"original"))
+            .await
+            .unwrap();
+        let reading = db.next_job(pm.id).await.unwrap().unwrap();
+        assert_eq!(reading.id, plan.id);
+        assert_eq!(reading.employment, plan.employment);
+        assert_eq!(
+            action::available(&reading),
+            ["knowledge", "finish_knowledge"]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&reading.prompt).unwrap(),
+            json!({"question":open["question"]})
+        );
+        assert_eq!(reading.coordination, Some(json!({"knowledge":{}})));
+        assert!(reading.images.is_empty() && reading.progress.is_empty());
+        assert!(db.tool_session(&reading).await.unwrap().is_none());
+        assert!(action::decision(&reading, &open.to_string()).is_none());
+        assert!(db
+            .checkpoint(&reading, &step(Outcome::Done, "越界提交"))
+            .await
+            .is_err());
+        assert!(db
+            .checkpoint(&plan, &step(Outcome::Continue, "过期"))
+            .await
+            .is_err());
+        let job = coordinate(db, pm.id, &reading, save).await;
         let key = &job.coordination.as_ref().unwrap()["knowledge"]["id"];
         assert!(key.is_string());
         let read = json!({"action":"knowledge","request":{"op":"read_knowledge","id":key}});
@@ -482,8 +525,48 @@ async fn knowledge_action_returns_a_private_single_turn_result() {
             job.coordination.as_ref().unwrap()["knowledge"]["content"],
             "私有提醒"
         );
-        let job = coordinate(db, pm.id, &job, json!({"action":"recall_team"})).await;
-        assert!(job.coordination.as_ref().unwrap()["knowledge"].is_null());
+        db.checkpoint_session(&job, &step(Outcome::Failed, "私有错误"), Some(b"private"))
+            .await
+            .unwrap();
+        let status = db.status(plan.employment, plan.id).await.unwrap().unwrap();
+        assert_eq!(status.state, "failed");
+        assert_eq!(status.progress, plan.progress);
+        assert_eq!((status.input_tokens, status.output_tokens), (51, 9));
+        db.resume(plan.employment, plan.id).await.unwrap();
+        let resumed = db.next_job(pm.id).await.unwrap().unwrap();
+        assert_eq!(resumed.coordination, job.coordination);
+        let work = coordinate(
+            db,
+            pm.id,
+            &resumed,
+            json!({"action":"finish_knowledge","takeaway":"检查台阶边缘"}),
+        )
+        .await;
+        assert_eq!(work.progress, plan.progress);
+        assert_eq!(work.prompt, plan.prompt);
+        assert_eq!(team(&work), team(&plan));
+        assert_eq!(db.tool_session(&work).await.unwrap().unwrap(), b"original");
+        let context = work.coordination.as_ref().unwrap();
+        assert_eq!(context["knowledge_takeaway"], "检查台阶边缘");
+        assert!(context.get("knowledge").is_none());
+        assert!(!context.to_string().contains("私有"));
+        let reading = coordinate(db, pm.id, &work, open).await;
+        assert_eq!(reading.coordination, Some(json!({"knowledge":{}})));
+        let found = coordinate(
+            db,
+            pm.id,
+            &reading,
+            json!({"action":"knowledge","request":{"op":"search","query":"夜灯"}}),
+        )
+        .await;
+        assert_eq!(
+            found.coordination.as_ref().unwrap()["knowledge"]["items"][0]["id"],
+            *key
+        );
+        let work = coordinate(db, pm.id, &found, json!({"action":"finish_knowledge"})).await;
+        assert_eq!(work.progress, plan.progress);
+        assert!(work.coordination.as_ref().unwrap()["knowledge_takeaway"].is_null());
+        assert!(action::available(&work).contains(&"recall_team"));
     }
     with_db(check).await;
 }
