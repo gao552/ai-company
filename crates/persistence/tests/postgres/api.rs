@@ -1215,6 +1215,19 @@ async fn study_in_a_personal_plan_keeps_notes_private_and_resumes() {
                 .await;
             me.get(work).await
         };
+        let interrupted = db.start_attempt(&job).await.unwrap();
+        let call = uuid::Uuid::new_v4();
+        interrupted
+            .tool_started(call, "secret argument", chrono::Utc::now())
+            .await
+            .unwrap();
+        db.interrupt_unfinished_work().await.unwrap();
+        let metadata:(String,String,String)=sqlx::query_as("SELECT a.outcome,c.tool,c.outcome FROM work_attempts a JOIN work_tool_calls c ON c.attempt_id=a.id WHERE c.id=$1")
+            .bind(call).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            metadata,
+            ("interrupted".into(), "other".into(), "interrupted".into())
+        );
         let first = send(job.steps, json!({"action":"open_study","question":"夜景"})).await;
         assert_eq!(first["purpose"], "study");
         assert_eq!(first["assignment"], json!({"question":"夜景"}));
@@ -1281,6 +1294,18 @@ async fn study_in_a_personal_plan_keeps_notes_private_and_resumes() {
         )
         .await;
         assert_eq!(finished["coordination"]["knowledge_takeaway"], "核对照明");
+        let trace:Value=sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a) ORDER BY step) FROM work_attempts a WHERE job_id=$1 AND scope='study'").bind(job.id).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(trace.as_array().unwrap().len(), 7);
+        assert!(!trace.to_string().contains("私人草稿"));
+        let search: String = sqlx::query_scalar(
+            "SELECT c.outcome FROM work_tool_calls c
+            JOIN work_attempts a ON a.id=c.attempt_id WHERE a.job_id=$1 AND c.tool='search'",
+        )
+        .bind(job.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(search, "denied");
     }
     with_db(check).await;
 }

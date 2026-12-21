@@ -106,14 +106,15 @@ impl Access<'_> {
         let name = params["tool"].as_str().context("missing tool name")?;
         let args = &params["arguments"];
         let event = || {
-            emit(RuntimeEvent::ToolCall {
-                step: 1,
-                tool: if name == "read_image" && args.get("question").is_some() {
-                    "inspect_images".into()
+            RuntimeEvent::start_tool(
+                emit,
+                1,
+                if name == "read_image" && args.get("question").is_some() {
+                    "inspect_images"
                 } else {
-                    name.to_owned()
+                    name
                 },
-            })
+            )
         };
         match self {
             Self::Container {
@@ -126,7 +127,7 @@ impl Access<'_> {
                 || (name == "result" && tools.permitted("shell"))
                 || (name == "coordination" && req.coordination.is_some()) =>
             {
-                event();
+                let id = event();
                 let result = match name {
                     "read_image" => {
                         let (data, images) = cache
@@ -135,6 +136,7 @@ impl Access<'_> {
                                 runtime.observe(question, images, emit)
                             })
                             .await?;
+                        RuntimeEvent::finish_tool(emit, id, &data);
                         return Ok(feedback(data, images));
                     }
                     "read_context" => {
@@ -147,16 +149,19 @@ impl Access<'_> {
                     "shell" => cache.outputs.preview(tools.call(name, args).await?, args),
                     _ => tools.call(name, args).await?,
                 };
+                RuntimeEvent::finish_tool(emit, id, &result);
                 Ok(feedback(result, Vec::new()))
             }
             Self::Evidence(root) if name == "read_evidence" => {
-                event();
-                Ok(match evidence(*root, args) {
+                let id = event();
+                let result = match evidence(*root, args) {
                     Ok(content) => json!({"success":true,"contentItems":[content]}),
                     Err(_) => {
                         json!({"success":false,"contentItems":[{"type":"inputText","text":"该文件不可读或超出快照限制"}]})
                     }
-                })
+                };
+                RuntimeEvent::finish_tool(emit, id, &result);
+                Ok(result)
             }
             _ => anyhow::bail!("Codex 请求了未经授权的工具，已终止本轮"),
         }

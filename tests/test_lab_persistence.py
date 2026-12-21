@@ -146,6 +146,13 @@ class LabPersistenceTest(unittest.TestCase):
             # a chair call. A closed calendar and the conclusion survive restart.
             wait_for(lambda: bool(lab1.snapshot()["requests"]))
             snap_before = lab1.snapshot()
+            planning = [a for a in snap_before["attempts"] if a["scope"] == "plan"]
+            self.assertGreaterEqual(len(planning), 3)
+            self.assertEqual([a["step"] for a in planning[:3]], [1, 2, 3])
+            self.assertTrue(all(a["started_at"] and a["finished_at"] and a["outcome"] for a in planning[:3]))
+            self.assertEqual(planning[0]["input_tokens"], 10)
+            self.assertEqual(planning[0]["tools"], [])
+            self.assertIn("active_steps", lab1.monitoring())
             self.assertEqual(len(snap_before["plans"]), 1)
             self.assertIsNone(snap_before["plans"][0]["ready"])
             self.assertNotIn("仅本人可读的计划内容", json.dumps(snap_before, ensure_ascii=False))
@@ -225,6 +232,7 @@ class LabPersistenceTest(unittest.TestCase):
             self.assertEqual(lab2.download(sheet["id"]), b"private excerpt")
             self.assertNotIn("private excerpt", json.dumps(snap_after))
             self.assertEqual(snap_after["plans"], snap_before["plans"])
+            self.assertEqual([a for a in snap_after["attempts"] if a["scope"] == "plan"], planning)
             self.assertEqual(snap_after["dialogues"], [dialogue])
             self.assertEqual(snap_after["meetings"], [])
             self.assertIn("协作演示", snap_after["requirement"] + snap_after["rounds"][0]["text"])

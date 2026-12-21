@@ -672,14 +672,29 @@ impl DshHarness {
             full
         };
 
+        let mut native = crate::runtime::NativeCalls::default();
+        let mut report = |step, update: &Value| {
+            let id = &update["toolCallId"];
+            if update["sessionUpdate"] == "tool_call" {
+                native.start(
+                    on_event,
+                    step,
+                    id,
+                    update["kind"].as_str().unwrap_or("other"),
+                );
+            }
+            if matches!(
+                update["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            ) {
+                native.finish(on_event, id, update);
+            }
+        };
         let mut step_counter = 1u64;
         let started = Instant::now();
         let mut res = conn
-            .prompt(&sid, &prompt, req.images, |tool| {
-                on_event(RuntimeEvent::ToolCall {
-                    step: step_counter,
-                    tool,
-                });
+            .prompt(&sid, &prompt, req.images, |update| {
+                report(step_counter, update)
             })
             .await?;
 
@@ -701,12 +716,7 @@ impl DshHarness {
                     &sid,
                     "你的上一条回复不是合法 JSON 对象。请严格按上述格式要求，仅输出单个合法 JSON 对象，不要附加任何说明或代码围栏。",
                     &[],
-                    |tool| {
-                        on_event(RuntimeEvent::ToolCall {
-                            step: step_counter,
-                            tool,
-                        });
-                    },
+                    |update| report(step_counter,update),
                 )
                 .await?;
             let (rin, rout) = emit_session_jsonl_usage(
@@ -991,6 +1001,7 @@ impl DshHarness {
         let mut completed = false;
         let mut total_input: i64 = 0;
         let mut total_output: i64 = 0;
+        let mut native = crate::runtime::NativeCalls::default();
         let mut current_step: u64 = 1;
         let mut step_started = Instant::now();
         let mut error_message: Option<String> = None;
@@ -1044,13 +1055,16 @@ impl DshHarness {
                 },
                 Some("tool_call") => {
                     if let Some(name) = ev["tool"].as_str() {
-                        on_event(RuntimeEvent::ToolCall {
-                            step: current_step,
-                            tool: name.to_owned(),
-                        });
+                        native.start(
+                            on_event,
+                            current_step,
+                            ev.get("toolCallId").unwrap_or(&ev["id"]),
+                            name,
+                        );
                     }
                 }
                 Some("tool_result") => {
+                    native.finish(on_event, ev.get("toolCallId").unwrap_or(&ev["id"]), &ev);
                     if ev["status"].as_str() == Some("error") {
                         let code = ev["error"]["code"].as_str().unwrap_or_default();
                         let text = ev["result"].as_str().unwrap_or_default();

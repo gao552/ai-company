@@ -646,6 +646,7 @@ minutes 是启动会记录，原任务约定和权限不变。
         job: &Job,
         harness: &Harness,
         checkpoint: Option<&[u8]>,
+        observe: ai_company_harness::runtime::EventCallback<'_>,
     ) -> Result<(Step, Option<Vec<u8>>)> {
         let mut session: Session = match checkpoint {
             Some(bytes) => serde_json::from_slice(bytes)?,
@@ -686,10 +687,15 @@ minutes 是启动会记录，原任务约定和权限不变。
         let empty_workspace = session.files().is_empty();
         let tool_started = Instant::now();
         let result = harness
-            .advance(&mut session, &raw, || async move {
-                db.check_execution(job).await?;
-                Ok(())
-            })
+            .advance_observed(
+                &mut session,
+                &raw,
+                || async move {
+                    db.check_execution(job).await?;
+                    Ok(())
+                },
+                observe,
+            )
             .await;
         if raw["choices"][0]["message"]["tool_calls"]
             .as_array()
@@ -717,16 +723,6 @@ minutes 是启动会记录，原任务约定和权限不变。
                 }
             }
             Err(_) => return Ok((step, None)),
-        }
-        if let Some(calls) = raw["choices"][0]["message"]["tool_calls"].as_array() {
-            for call in calls {
-                if let Some(name) = call["function"]["name"].as_str().filter(|n| {
-                    n.len() <= 64 && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                }) {
-                    // Trace tool names only, never arguments or private results.
-                    tracing::debug!(target:"company_lab","tool-call {} {} {}",job.id,job.steps+1,name);
-                }
-            }
         }
         let saved = if let Some(epoch) = &self.execution_epoch {
             let mut value = serde_json::to_value(&session)?;
@@ -911,6 +907,7 @@ minutes 是启动会记录，原任务约定和权限不变。
         job: &Job,
         runtime: &dyn AgentRuntime,
         checkpoint: Option<&[u8]>,
+        observe: ai_company_harness::runtime::EventCallback<'_>,
     ) -> Result<(Step, Option<Vec<u8>>)> {
         let tier = Self::job_tier(job);
         let reading = job.is_knowledge();
@@ -1071,35 +1068,13 @@ minutes 是启动会记录，原任务约定和权限不变。
             );
 
         let job_id = job.id;
-        let base_steps = job.steps;
         let job_id_str = if reading {
             format!("knowledge-{job_id}-{}", job.steps)
         } else {
             job.id.to_string()
         };
         let on_event = |event: RuntimeEvent| match event {
-            RuntimeEvent::ToolCall { step, tool } => {
-                let clean: String = tool
-                    .chars()
-                    .take(64)
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                if !clean.is_empty() {
-                    tracing::debug!(
-                        target: "company_lab",
-                        "tool-call {} {} {}",
-                        job_id,
-                        base_steps + step as i64,
-                        clean
-                    );
-                }
-            }
+            RuntimeEvent::ToolCall { .. } | RuntimeEvent::ToolResult { .. } => observe(event),
             RuntimeEvent::StepUsage(u) => log_runtime_usage(job, &u, false),
         };
 
@@ -1267,9 +1242,10 @@ minutes 是启动会记录，原任务约定和权限不变。
         job: &Job,
         selected: Result<Option<&dyn AgentRuntime>>,
         checkpoint: Option<&[u8]>,
+        observe: ai_company_harness::runtime::EventCallback<'_>,
     ) -> Result<(Step, Option<Vec<u8>>)> {
         let selected = selected?;
-        let (mut step, session) = self.perform(db, job, selected, checkpoint).await?;
+        let (mut step, session) = self.perform(db, job, selected, checkpoint, observe).await?;
         if job.is_knowledge() {
             return Ok((step, None));
         }
@@ -1282,7 +1258,7 @@ minutes 是启动会记录，原任务约定和权限不变。
         if ai_company_application::action::is_preparation(job) && step.outcome == Outcome::Continue
         {
             db.check_execution(job).await?;
-            research::observe(&mut step).await?;
+            research::observe(&mut step, observe).await?;
         }
         if job.purpose == "execute" && step.outcome == Outcome::Done && delivery_keys(job).is_some()
         {
@@ -1301,9 +1277,10 @@ minutes 是启动会记录，原任务约定和权限不变。
         job: &Job,
         selected: Option<&dyn AgentRuntime>,
         checkpoint: Option<&[u8]>,
+        observe: ai_company_harness::runtime::EventCallback<'_>,
     ) -> Result<(Step, Option<Vec<u8>>)> {
         if let Some(runtime) = selected {
-            let turn = self.runtime_turn(db, job, runtime, checkpoint);
+            let turn = self.runtime_turn(db, job, runtime, checkpoint, observe);
             tokio::pin!(turn);
             loop {
                 tokio::select! {
@@ -1317,7 +1294,7 @@ minutes 是启动会记录，原任务约定和权限不变。
             .as_ref()
             .filter(|_| ContextBuilder::model_input(job).is_some())
         {
-            let turn = self.tool_turn(db, job, builtin, checkpoint);
+            let turn = self.tool_turn(db, job, builtin, checkpoint, observe);
             tokio::pin!(turn);
             loop {
                 tokio::select! {
@@ -2312,89 +2289,133 @@ fn scope_checkpoint(
 
 async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<()> {
     let start = Instant::now();
-    while let Some(mut job) = db.automatic_job(agent).await? {
+    while let Some(job) = db.automatic_job(agent).await? {
         let Some(_permit) = db.automation_permit(&job).await? else {
             break;
         };
-        let saved = if config.harness.is_some() || config.execution_epoch.is_some() {
-            db.tool_session(&job).await?
-        } else {
-            None
-        };
-        let checkpoint = scope_checkpoint(&mut job, saved, config.execution_epoch.as_deref());
-        let selected = config.select_runtime(&job).await;
-        if let Ok(runtime) = &selected {
-            if !config.associate(db, &mut job, *runtime).await? {
+        let tracked = db.start_attempt(&job).await?;
+        match run_attempt(&tracked, config, job).await {
+            Ok(Some(Outcome::Continue)) if start.elapsed() < config.slice => {}
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                tracked.abandon_attempt("superseded").await?;
                 break;
             }
-        }
-        let limit = match selected.as_ref() {
-            Ok(Some(runtime)) => runtime.timeout_for(Settings::job_tier(&job)),
-            _ => Some(config.timeout),
-        };
-        let dispatch = config.dispatch(db, &job, selected, checkpoint.as_deref());
-        let result = match limit {
-            Some(duration) => timeout(duration, dispatch).await.map_err(|_| duration),
-            None => Ok(dispatch.await),
-        };
-        let (step, session) = match result {
-            Ok(Ok(step)) => step,
-            Ok(Err(error)) => {
-                tracing::warn!(job=%job.id, error=%error, "model request failed, pausing job");
-                let detail: String = format!("{error:#}").chars().take(1000).collect();
-                let progress = if job.progress.trim().is_empty() {
-                    format!("执行失败：{detail}")
-                } else {
-                    let prev: String = job.progress.chars().take(1000).collect();
-                    format!("{prev}\n[执行失败] {detail}")
-                };
-                (
-                    Step {
-                        outcome: Outcome::Failed,
-                        progress,
-                        input_tokens: 0,
-                        output_tokens: 0,
-                    },
-                    None,
-                )
+            Err(error) => {
+                tracked.abandon_attempt("checkpoint_error").await?;
+                return Err(error);
             }
-            Err(limit) => {
-                tracing::warn!(job=%job.id, timeout_secs=limit.as_secs(), "model request timed out, pausing job");
-                let note = format!("执行超时（>{} 秒），已暂停等待处理。", limit.as_secs());
-                let progress = if job.progress.trim().is_empty() {
-                    note
-                } else {
-                    let prev: String = job.progress.chars().take(1000).collect();
-                    format!("{prev}\n[执行超时] {note}")
-                };
-                (
-                    Step {
-                        outcome: Outcome::Failed,
-                        progress,
-                        input_tokens: 0,
-                        output_tokens: 0,
-                    },
-                    None,
-                )
-            }
-        };
-        let preview = inspection::named_files(
-            &job,
-            &step,
-            session.as_deref(),
-            config.execution_epoch.is_some(),
-        );
-        db.checkpoint_with_preview(&job, &step, session.as_deref(), preview.as_ref())
-            .await?;
-        tracing::info!(job=%job.id,outcome=?step.outcome,input=step.input_tokens,output=step.output_tokens,"decision checkpoint");
-        if job.purpose == "meeting"
-            || step.outcome != Outcome::Continue
-            || start.elapsed() >= config.slice
-        {
-            break;
         }
     }
     Ok(())
+}
+
+async fn run_attempt(db: &Database, config: &Settings, mut job: Job) -> Result<Option<Outcome>> {
+    let saved = if config.harness.is_some() || config.execution_epoch.is_some() {
+        db.tool_session(&job).await?
+    } else {
+        None
+    };
+    let checkpoint = scope_checkpoint(&mut job, saved, config.execution_epoch.as_deref());
+    let selected = config.select_runtime(&job).await;
+    if let Ok(runtime) = &selected {
+        if !config.associate(db, &mut job, *runtime).await? {
+            return Ok(None);
+        }
+    }
+    let limit = match selected.as_ref() {
+        Ok(Some(runtime)) => runtime.timeout_for(Settings::job_tier(&job)),
+        _ => Some(config.timeout),
+    };
+
+    // Callbacks are synchronous. Drain in order while the model is running
+    // and before committing the step, without holding a database connection.
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let execute = async {
+        let observe = move |event| {
+            let _ = sender.send((chrono::Utc::now(), event));
+        };
+        let dispatch = config.dispatch(db, &job, selected, checkpoint.as_deref(), &observe);
+        match limit {
+            Some(duration) => timeout(duration, dispatch).await.map_err(|_| duration),
+            None => Ok(dispatch.await),
+        }
+    };
+    let persist = async {
+        while let Some((at, event)) = events.recv().await {
+            let saved = match event {
+                RuntimeEvent::ToolCall { id, tool, .. } => db.tool_started(id, &tool, at).await,
+                RuntimeEvent::ToolResult { id, status, exit } => {
+                    db.tool_finished(id, status, exit, at).await
+                }
+                RuntimeEvent::StepUsage(_) => continue,
+            };
+            if let Err(error) = saved {
+                tracing::warn!(job=%job.id,%error,"tool event not saved");
+            }
+        }
+    };
+    let (result, _) = tokio::join!(execute, persist);
+    let failure = match &result {
+        Err(_) => Some("timeout"),
+        Ok(Err(_)) => Some("runtime_error"),
+        _ => None,
+    };
+    let (step, session) = match result {
+        Ok(Ok(step)) => step,
+        Ok(Err(error)) => {
+            tracing::warn!(job=%job.id, error=%error, "model request failed, pausing job");
+            let detail: String = format!("{error:#}").chars().take(1000).collect();
+            let progress = if job.progress.trim().is_empty() {
+                format!("执行失败：{detail}")
+            } else {
+                let prev: String = job.progress.chars().take(1000).collect();
+                format!("{prev}\n[执行失败] {detail}")
+            };
+            (
+                Step {
+                    outcome: Outcome::Failed,
+                    progress,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                None,
+            )
+        }
+        Err(limit) => {
+            tracing::warn!(job=%job.id, timeout_secs=limit.as_secs(), "model request timed out, pausing job");
+            let note = format!("执行超时（>{} 秒），已暂停等待处理。", limit.as_secs());
+            let progress = if job.progress.trim().is_empty() {
+                note
+            } else {
+                let prev: String = job.progress.chars().take(1000).collect();
+                format!("{prev}\n[执行超时] {note}")
+            };
+            (
+                Step {
+                    outcome: Outcome::Failed,
+                    progress,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                None,
+            )
+        }
+    };
+    let preview = inspection::named_files(
+        &job,
+        &step,
+        session.as_deref(),
+        config.execution_epoch.is_some(),
+    );
+    db.checkpoint_attempt(&job, &step, session.as_deref(), preview.as_ref(), failure)
+        .await?;
+    tracing::info!(job=%job.id,outcome=?step.outcome,input=step.input_tokens,output=step.output_tokens,"decision checkpoint");
+    Ok(Some(if job.purpose == "meeting" {
+        Outcome::Done
+    } else {
+        step.outcome
+    }))
 }
 
 pub async fn run(db: Arc<Database>, config: Settings) {
@@ -3886,7 +3907,13 @@ mod context_tests {
                 timeout: Duration::from_secs(3),
             };
             settings
-                .runtime_turn(&db, &job, &Observer(expected), checkpoint.as_deref())
+                .runtime_turn(
+                    &db,
+                    &job,
+                    &Observer(expected),
+                    checkpoint.as_deref(),
+                    &|_| {},
+                )
                 .await
                 .unwrap();
         }
@@ -3974,7 +4001,7 @@ mod context_tests {
             timeout: Duration::from_secs(3),
         };
         let (step, _) = settings
-            .runtime_turn(&db, &job, &Observer, None)
+            .runtime_turn(&db, &job, &Observer, None, &|_| {})
             .await
             .unwrap();
         assert_eq!(step.outcome, Outcome::Done);
@@ -4100,7 +4127,7 @@ mod context_tests {
             timeout: Duration::from_secs(3),
         };
         let (step, session) = settings
-            .runtime_turn(&db, &check, &Check, None)
+            .runtime_turn(&db, &check, &Check, None, &|_| {})
             .await
             .unwrap();
         assert_eq!(step.outcome, Outcome::Done);
@@ -4406,6 +4433,20 @@ mod context_tests {
         assert_eq!(status.state, "done");
         assert_eq!(status.progress, "完成");
         assert_eq!((status.input_tokens, status.output_tokens), (9, 6));
+        let steps: Vec<(i64,String,i64)> = sqlx::query_as("SELECT a.step,a.job_state,count(c.id)
+             FROM work_attempts a LEFT JOIN work_tool_calls c ON c.attempt_id=a.id AND c.outcome='ok'
+             AND c.finished_at>=c.started_at WHERE a.job_id=$1 AND a.finished_at>=a.started_at
+             GROUP BY a.id ORDER BY a.step").bind(id).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                // The explicit pause above already consumed step 1.
+                (2, "waiting".into(), 4),
+                (3, "waiting".into(), 0),
+                (4, "waiting".into(), 1),
+                (5, "done".into(), 0)
+            ]
+        );
         assert_eq!(
             db.work_files(employee, task.id).await.unwrap()[0]["files"]["demo.txt"],
             "已修改"

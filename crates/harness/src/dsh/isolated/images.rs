@@ -103,16 +103,14 @@ impl Viewer {
         pool: &AcpTierPool,
         seq: &mut u64,
         on_event: EventCallback<'_>,
-    ) -> Result<(String, Vec<RuntimeImage>)> {
-        let (data, images) = self
-            .read_images(tools, request, |prompt, images| async move {
-                match Self::observe(pool, &prompt, &images, seq, on_event).await {
-                    Err(error) if error.is::<AcpServiceError>() => Ok(Observation::default()),
-                    other => other,
-                }
-            })
-            .await?;
-        Ok((tool_feedback(data).0, images))
+    ) -> Result<(Value, Vec<RuntimeImage>)> {
+        self.read_images(tools, request, |prompt, images| async move {
+            match Self::observe(pool, &prompt, &images, seq, on_event).await {
+                Err(error) if error.is::<AcpServiceError>() => Ok(Observation::default()),
+                other => other,
+            }
+        })
+        .await
     }
 
     // Shared by both isolated backends. Only the selected files and the

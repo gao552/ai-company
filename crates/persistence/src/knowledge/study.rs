@@ -48,6 +48,16 @@ pub(crate) async fn observe(
         obs.result = json!({"error":"parent 必须是本次学习已有的子问题记录。"});
         return Ok(obs);
     }
+    let call = match request {
+        Study::Practice { tool, .. } => Some(tool.as_str()),
+        Study::Search { .. } => Some("search"),
+        Study::Fetch { .. } => Some("fetch"),
+        _ => None,
+    };
+    let id = Uuid::new_v4();
+    if let Some(name) = call {
+        db.tool_started(id, name, chrono::Utc::now()).await?;
+    }
     let tools = db.study_tools.as_deref();
     obs.result = match request {
         Study::Practice { tool, args, .. } => {
@@ -79,6 +89,21 @@ pub(crate) async fn observe(
         }
         _ => Value::Null,
     };
+    if call.is_some() {
+        let exit = obs.result["exit"]
+            .as_i64()
+            .and_then(|x| i32::try_from(x).ok());
+        let status = match obs.result["error"].as_str() {
+            Some(s) if s.contains("timeout") || s.contains("超时") => "timeout",
+            Some("未获准使用公网资料。") => "denied",
+            Some("未启用练习环境。") => "unavailable",
+            Some(_) => "failed",
+            None if exit.is_some_and(|x| x != 0) => "exit_error",
+            None => "ok",
+        };
+        db.tool_finished(id, status, exit, chrono::Utc::now())
+            .await?;
+    }
     Ok(obs)
 }
 

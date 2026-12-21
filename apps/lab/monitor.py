@@ -54,7 +54,7 @@ def main():
     parser = argparse.ArgumentParser(description="查看项目异常、等待、审批和求助，或在本人确认后答复。")
     parser.add_argument("--port", type=int, default=int(os.environ.get("LAB_PORT", "8765")))
     commands = parser.add_subparsers(dest="command")
-    commands.add_parser("watch", help="仅在待处理事项或连接状态变化时输出，Ctrl+C 停止")
+    commands.add_parser("watch", help="仅在执行步骤、工具、待处理事项或连接状态变化时输出，Ctrl+C 停止")
     answer = commands.add_parser("reply", help="答复一次指定的求助")
     answer.add_argument("id", type=UUID)
     answer.add_argument("step", type=int)

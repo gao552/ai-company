@@ -176,39 +176,41 @@ impl DshHarness {
             // Limit consecutive format failures, not every repair over an entire job.
             attempts = 0;
             let name = obj["tool"].as_str().unwrap_or_default();
-            on_event(RuntimeEvent::ToolCall {
+            let id = RuntimeEvent::start_tool(
+                on_event,
                 step,
-                tool: if name == "read_image" && obj.get("question").is_some() {
-                    "inspect_images".to_owned()
+                if name == "read_image" && obj.get("question").is_some() {
+                    "inspect_images"
                 } else if tools.permitted(name)
                     || name == "read_context"
                     || (name == "result" && !readonly)
                     || (name == "coordination" && req.coordination.is_some())
                 {
-                    name.to_owned()
+                    name
                 } else {
-                    "denied".to_owned()
+                    "denied"
                 },
-            });
-            (text, images) = match name {
-                "read_image" => viewer.read(&tools, &obj, pool, &mut seq, on_event).await?,
-                "result" if !readonly => tool_feedback(outputs.page(&obj)),
-                "read_context" => {
-                    tool_feedback(outputs.recall(&obj, req.user_prompt, req.saved_progress))
+            );
+            let mut attached = Vec::new();
+            let response = match name {
+                "read_image" => {
+                    let (data, frames) =
+                        viewer.read(&tools, &obj, pool, &mut seq, on_event).await?;
+                    attached = frames;
+                    data
                 }
-                "coordination" => tool_feedback(match req.coordination {
+                "result" if !readonly => outputs.page(&obj),
+                "read_context" => outputs.recall(&obj, req.user_prompt, req.saved_progress),
+                "coordination" => match req.coordination {
                     Some(data) => json!({"coordination": data}),
                     None => json!({"error":"本次工作没有可查的协作信息"}),
-                }),
-                _ => {
-                    let response = tools.call(name, &obj).await?;
-                    tool_feedback(if name == "shell" {
-                        outputs.preview(response, &obj)
-                    } else {
-                        response
-                    })
-                }
+                },
+                "shell" => outputs.preview(tools.call(name, &obj).await?, &obj),
+                _ => tools.call(name, &obj).await?,
             };
+            RuntimeEvent::finish_tool(on_event, id, &response);
+            (text, images) = tool_feedback(response);
+            images.extend(attached);
             if compacted.into_inner() {
                 text.insert_str(0, "历史已压缩。可按需调用 {\"action\":\"tool\",\"tool\":\"read_context\",\"section\":\"task\"} 回读任务，progress 查已保存进度，results 查本轮长输出编号。");
             }

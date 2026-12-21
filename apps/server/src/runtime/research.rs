@@ -67,12 +67,18 @@ pub(super) fn parse(job: &Job, content: &str, input_tokens: i64, output_tokens: 
     }
 }
 
-pub(super) async fn observe(step: &mut Step) -> Result<()> {
+pub(super) async fn observe(
+    step: &mut Step,
+    emit: ai_company_harness::runtime::EventCallback<'_>,
+) -> Result<()> {
     let Some(Preparation::Research { request, progress }) = Preparation::parse(&step.progress)
     else {
         anyhow::bail!("invalid reading request")
     };
+    use ai_company_harness::runtime::RuntimeEvent;
+    let id = RuntimeEvent::start_tool(emit, 1, request["kind"].as_str().unwrap_or("other"));
     let reading = read(&request).await;
+    RuntimeEvent::finish_tool(emit, id, &reading);
     step.progress = json!({"progress":progress,"reading":reading}).to_string();
     Ok(())
 }

@@ -618,8 +618,12 @@ impl RuntimeStore for Database {
     }
 
     async fn pause(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()> {
-        sqlx::query("UPDATE runtime_jobs j SET state='waiting',steps=j.steps+1,updated_at=now()
-            FROM scoped_runtime_jobs s WHERE j.id=s.id AND j.employment_id=$1 AND j.id=$2 AND j.purpose='execute' AND j.state='ready' RETURNING j.id")
+        sqlx::query("WITH paused AS (
+            UPDATE runtime_jobs j SET state='waiting',steps=j.steps+1,updated_at=now()
+            FROM scoped_runtime_jobs s WHERE j.id=s.id AND j.employment_id=$1 AND j.id=$2 AND j.purpose='execute' AND j.state='ready'
+            RETURNING j.id,j.steps,j.purpose,j.updated_at)
+            INSERT INTO work_attempts(job_id,step,scope,finished_at,action,outcome,job_state)
+            SELECT id,steps,purpose,updated_at,'pause','wait','waiting' FROM paused RETURNING job_id")
             .bind(actor.into_uuid()).bind(id).fetch_optional(self.pool()).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
         Ok(())
     }
@@ -666,6 +670,29 @@ impl Database {
         session: Option<&[u8]>,
         preview: Option<&ai_company_application::delivery::Outputs>,
     ) -> StoreResult<()> {
+        // Direct employee decisions can run a study tool during checkpointing.
+        if self.attempt.is_none() && job.study().is_some() && step.outcome == Outcome::Coordinate {
+            let tracked = self.start_attempt(job).await?;
+            let result = tracked
+                .checkpoint_attempt(job, step, session, preview, None)
+                .await;
+            if result.is_err() {
+                tracked.abandon_attempt("checkpoint_error").await?;
+            }
+            return result;
+        }
+        self.checkpoint_attempt(job, step, session, preview, None)
+            .await
+    }
+
+    pub async fn checkpoint_attempt(
+        &self,
+        job: &Job,
+        step: &Step,
+        session: Option<&[u8]>,
+        preview: Option<&ai_company_application::delivery::Outputs>,
+        failure: Option<&'static str>,
+    ) -> StoreResult<()> {
         use ai_company_application::knowledge::Reading;
         let reading = if step.outcome == Outcome::Coordinate {
             Reading::parse(&step.progress)
@@ -709,6 +736,7 @@ impl Database {
                 session,
             )
             .await?;
+            self.record_step(&mut tx, job, step, failure).await?;
             return tx.commit().await.map_err(db_error);
         }
         let mut progress = step.progress.as_str();
@@ -821,6 +849,7 @@ impl Database {
                 }
             }
         }
+        self.record_step(&mut tx, job, step, failure).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(())
     }

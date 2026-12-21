@@ -112,7 +112,18 @@ impl Harness {
         &self,
         session: &mut Session,
         response: &Value,
+        authorize: impl FnMut() -> F + Send,
+    ) -> Result<Turn> {
+        self.advance_observed(session, response, authorize, &|_| {})
+            .await
+    }
+
+    pub async fn advance_observed<F: std::future::Future<Output = Result<()>> + Send>(
+        &self,
+        session: &mut Session,
+        response: &Value,
         mut authorize: impl FnMut() -> F + Send,
+        emit: runtime::EventCallback<'_>,
     ) -> Result<Turn> {
         let choice = &response["choices"][0];
         let msg = &choice["message"];
@@ -167,6 +178,7 @@ impl Harness {
         for call in &pending {
             authorize().await?;
             let f = &call["function"];
+            let id = runtime::RuntimeEvent::start_tool(emit, 1, f["name"].as_str().unwrap());
             let viewing = f["name"] == "view_image";
             let result = if viewing && preview.is_some() {
                 Err("one preview per batch")
@@ -191,6 +203,7 @@ impl Harness {
                 Ok(value) => value,
                 Err(message) => json!({"error":message}),
             };
+            runtime::RuntimeEvent::finish_tool(emit, id, &value);
             batch
                 .push(json!({"role":"tool","tool_call_id":call["id"],"content":value.to_string()}));
         }

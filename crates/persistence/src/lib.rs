@@ -1,5 +1,6 @@
 //! SQLx/PostgreSQL 持久化实现。
 
+mod activity;
 mod agenda;
 mod approval;
 mod autonomous;
@@ -43,6 +44,7 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
+    attempt: Option<uuid::Uuid>,
     study_tools: Option<std::sync::Arc<dyn ai_company_application::study::StudyTools>>,
     study_limit: i32,
     training_root: Option<std::path::PathBuf>,
@@ -60,6 +62,7 @@ impl Database {
 
         Ok(Self {
             pool,
+            attempt: None,
             outputs: None,
             embeddings: None,
             study_tools: None,

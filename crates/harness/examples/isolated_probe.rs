@@ -57,6 +57,7 @@ async fn main() -> Result<()> {
             eprintln!("tool {tool}");
             events.lock().unwrap().push(tool);
         }
+        RuntimeEvent::ToolResult { .. } => {}
         RuntimeEvent::StepUsage(u) => {
             eprintln!("usage {} {} {}", u.step, u.input_tokens, u.output_tokens)
         }

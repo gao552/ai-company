@@ -720,6 +720,7 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
+    database.interrupt_unfinished_work().await?;
     let database = Arc::new(database.with_embeddings(embedding::load()));
     let health: Arc<dyn HealthProbe> = database.clone();
     let app = router(AppState::new(health))

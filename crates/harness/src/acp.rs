@@ -415,7 +415,7 @@ impl AcpConn {
         session_id: &str,
         text: &str,
         images: &[RuntimeImage],
-        mut on_tool: impl FnMut(String),
+        mut on_tool: impl FnMut(&Value),
     ) -> Result<AcpPromptResult> {
         let mut blocks = vec![json!({"type": "text", "text": text})];
         for img in images {
@@ -445,13 +445,7 @@ impl AcpConn {
                                 output_text.push_str(chunk);
                             }
                         }
-                        Some("tool_call") => {
-                            let name = update["title"]
-                                .as_str()
-                                .or_else(|| update["kind"].as_str())
-                                .unwrap_or("tool");
-                            on_tool(name.to_owned());
-                        }
+                        Some("tool_call" | "tool_call_update") => on_tool(update),
                         Some("usage_update") => {
                             if let Some(used) = update["used"].as_u64() {
                                 context_used = Some(used);

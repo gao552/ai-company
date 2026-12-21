@@ -306,8 +306,97 @@ pub struct RuntimeStepUsage {
 
 #[derive(Clone, Debug)]
 pub enum RuntimeEvent {
-    ToolCall { step: u64, tool: String },
+    ToolCall {
+        id: uuid::Uuid,
+        step: u64,
+        tool: String,
+    },
+    ToolResult {
+        id: uuid::Uuid,
+        status: &'static str,
+        exit: Option<i32>,
+    },
     StepUsage(RuntimeStepUsage),
+}
+
+impl RuntimeEvent {
+    pub fn start_tool(emit: EventCallback<'_>, step: u64, tool: &str) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        emit(Self::ToolCall {
+            id,
+            step,
+            tool: tool.to_owned(),
+        });
+        id
+    }
+
+    pub fn finish_tool(emit: EventCallback<'_>, id: uuid::Uuid, data: &Value) {
+        Self::report_result(emit, id, data, true)
+    }
+
+    fn report_result(emit: EventCallback<'_>, id: uuid::Uuid, data: &Value, brokered: bool) {
+        let exit = data["exit"]
+            .as_i64()
+            .or_else(|| data["exitCode"].as_i64())
+            .and_then(|x| i32::try_from(x).ok());
+        let status = match data["status"].as_str() {
+            Some("declined" | "denied" | "rejected") => "denied",
+            Some("cancelled" | "canceled" | "interrupted") => "interrupted",
+            Some("timeout" | "timed_out") => "timeout",
+            _ if exit.is_some_and(|code| code != 0) => "exit_error",
+            _ if data["error"].is_string() => match data["error"].as_str().unwrap() {
+                e if e.contains("timeout") || e.contains("超时") => "timeout",
+                "tool is not available in this stage" | "protected input or workspace root" => {
+                    "denied"
+                }
+                "tool unavailable" | "sandbox disabled" | "unsupported tool" => "unavailable",
+                "file not found" => "not_found",
+                "invalid relative path"
+                | "invalid workspace path"
+                | "unexpected argument or type"
+                | "missing string argument"
+                | "invalid arguments JSON"
+                | "arguments must be an object"
+                | "empty command"
+                | "empty query" => "invalid_input",
+                _ => "failed",
+            },
+            Some("failed" | "error") => "failed",
+            _ if !data["error"].is_null()
+                || data["success"] == false
+                || data["isError"] == true =>
+            {
+                "failed"
+            }
+            Some("completed" | "success" | "ok") => "ok",
+            _ if exit == Some(0) || data["success"] == true => "ok",
+            _ if brokered && data.get("status").is_none() => "ok",
+            _ => "unknown",
+        };
+        emit(Self::ToolResult { id, status, exit });
+    }
+}
+
+/// Match native notifications by their provider ID, never by tool name.
+/// Only locally generated IDs and public status fields leave the adapter.
+#[derive(Default)]
+pub(crate) struct NativeCalls(HashMap<String, uuid::Uuid>);
+
+impl NativeCalls {
+    pub(crate) fn start(&mut self, emit: EventCallback<'_>, step: u64, key: &Value, name: &str) {
+        if key.is_null() {
+            RuntimeEvent::start_tool(emit, step, name);
+        } else {
+            self.0
+                .entry(key.to_string())
+                .or_insert_with(|| RuntimeEvent::start_tool(emit, step, name));
+        }
+    }
+    pub(crate) fn finish(&mut self, emit: EventCallback<'_>, key: &Value, data: &Value) {
+        if let Some(id) = self.0.remove(&key.to_string()) {
+            RuntimeEvent::report_result(emit, id, data, false);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -465,6 +554,63 @@ impl RuntimeRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_outcomes_match_ids_and_keep_only_metadata() {
+        let events = std::sync::Mutex::new(Vec::new());
+        let emit = |e| events.lock().unwrap().push(e);
+        let mut native = NativeCalls::default();
+        let a = serde_json::json!("a");
+        let b = serde_json::json!("b");
+        native.start(&emit, 1, &a, "commandExecution");
+        native.start(&emit, 1, &a, "commandExecution"); // duplicate notification
+        native.start(&emit, 1, &b, "fileChange");
+        native.finish(&emit, &b, &serde_json::json!({"status":"completed"}));
+        native.finish(
+            &emit,
+            &a,
+            &serde_json::json!({"status":"completed","exitCode":7,"output":"private"}),
+        );
+        let events = events.lock().unwrap();
+        assert!(
+            matches!(&events[..],[RuntimeEvent::ToolCall{id:first,..},RuntimeEvent::ToolCall{id:second,..},
+            RuntimeEvent::ToolResult{id:b,status:"ok",..},RuntimeEvent::ToolResult{id:a,status:"exit_error",exit:Some(7)}] if first==a && second==b)
+        );
+        assert!(!format!("{events:?}").contains("private"));
+    }
+
+    #[test]
+    fn tool_outcomes_distinguish_missing_receipts_and_brokered_errors() {
+        for (reply, brokered, expected) in [
+            (serde_json::json!({}), false, "unknown"),
+            (serde_json::json!({"exit":0}), true, "ok"),
+            (
+                serde_json::json!({"error":"command timeout"}),
+                true,
+                "timeout",
+            ),
+            (
+                serde_json::json!({"error":"file not found"}),
+                true,
+                "not_found",
+            ),
+            (
+                serde_json::json!({"error":"tool is not available in this stage"}),
+                true,
+                "denied",
+            ),
+            (
+                serde_json::json!({"status":"completed","error":"private path"}),
+                false,
+                "failed",
+            ),
+        ] {
+            let emit = |e| {
+                assert!(matches!(e, RuntimeEvent::ToolResult {status, ..} if status == expected))
+            };
+            RuntimeEvent::report_result(&emit, uuid::Uuid::new_v4(), &reply, brokered);
+        }
+    }
 
     fn preview_request<'a>(
         images: &'a [RuntimeImage],

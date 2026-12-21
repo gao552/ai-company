@@ -29,7 +29,7 @@ SESSION = secrets.token_urlsafe(32)
 SNAPSHOT = """
 SELECT json_build_object(
  'jobs',(SELECT coalesce(json_agg(j ORDER BY j.queue_position),'[]') FROM
- (SELECT r.id,r.employment_id,r.task_id,r.purpose,r.meeting_id,r.dialogue_round,r.owner_request,
+ (SELECT r.id,r.employment_id,r.task_id,r.task_version,r.purpose,r.meeting_id,r.dialogue_round,r.owner_request,
  CASE WHEN r.state='ready' AND r.purpose IN ('meeting','kickoff')
       AND NOT EXISTS (SELECT 1 FROM ready_runtime_jobs q WHERE q.id=r.id)
       THEN 'queued' ELSE r.state END AS state,r.steps,r.updated_at,r.queue_position,
@@ -47,10 +47,17 @@ SELECT json_build_object(
       THEN r.progress::jsonb->'task_review' END AS task_review,
  EXISTS(SELECT 1 FROM scoped_runtime_jobs s WHERE s.id=r.id) AS current
  FROM selected_jobs r) j),
+ 'attempts',(SELECT coalesce(json_agg(x ORDER BY coalesce(x.started_at,x.finished_at),x.id),'[]') FROM
+ (SELECT a.id,a.job_id,r.employment_id,e.agent_id,r.task_id,r.task_version,a.step,a.scope,
+         a.started_at,a.finished_at,a.action,a.outcome,a.job_state,a.input_tokens,a.output_tokens,
+         (SELECT coalesce(json_agg(json_build_object('id',c.id,'tool',c.tool,'started_at',c.started_at,
+             'finished_at',c.finished_at,'outcome',c.outcome,'exit_code',c.exit_code)
+             ORDER BY c.started_at,c.id),'[]') FROM work_tool_calls c WHERE c.attempt_id=a.id) AS tools
+  FROM selected_jobs r JOIN work_attempts a ON a.job_id=r.id JOIN employments e ON e.id=r.employment_id) x),
  'tasks',(SELECT coalesce(json_agg(json_build_object('id',id,'parent',parent_id,'actor',coalesce(assignee,candidate),
  'title',objective,'version',version,'state',state,'delivery',delivery,
  'criteria',criteria,'outputs',brief->'outputs','spec_refs',brief->'spec_refs','source',brief->'source')),'[]') FROM tasks WHERE id IN (SELECT * FROM selected)),
- 'events',(SELECT coalesce(json_agg(json_build_object('time',occurred_at,'action',action,'task',task_id,
+ 'events',(SELECT coalesce(json_agg(json_build_object('time',occurred_at,'action',action,'task',task_id,'version',version,
  'actor',actor_employment,'note',left(note,4000)) ORDER BY occurred_at),'[]') FROM task_events WHERE task_id IN (SELECT * FROM selected)),
  'requests',(SELECT coalesce(json_agg(json_build_object('id',id,'actor',requester_employment_id,
  'title',role_title,'reason',reason,'version',version,'skills',skills_required,
@@ -801,6 +808,16 @@ class Lab(CompanyLifecycle):
             'reason',reason,'responsibilities',responsibilities,'skills',skills_required) ORDER BY id),'[]')
             FROM hiring_requests WHERE status='pending' AND
             (related_task_id IS NULL OR related_task_id IN (SELECT * FROM selected))"""))
+        active = self.query(self.scoped("""SELECT coalesce(json_agg(x ORDER BY x.id),'[]') FROM
+            (SELECT a.id,a.job_id,r.employment_id,r.task_id,r.task_version,a.step,a.scope,a.started_at,
+             (SELECT coalesce(json_agg(json_build_object('tool',c.tool,'started_at',c.started_at)
+                  ORDER BY c.started_at,c.id),'[]') FROM work_tool_calls c
+              WHERE c.attempt_id=a.id AND c.finished_at IS NULL) AS tools
+             FROM selected_jobs r JOIN work_attempts a ON a.job_id=r.id
+             JOIN scoped_runtime_jobs s ON s.id=r.id
+             WHERE a.finished_at IS NULL AND r.state='ready' AND a.step=r.steps+1) x"""))
+        for a in active:
+            a["name"] = self.people.get(a["employment_id"], {}).get("name", "")
         records = self.onboarding.records.copy()
         approvals = [r for r in hiring if r["id"] not in records]
         failed_training = [v["id"] for v in records.values() if v.get("state") == "failed"]
@@ -817,7 +834,7 @@ class Lab(CompanyLifecycle):
             for key in ("employee", "awaiting"):
                 w[key + "_name"] = self.people.get(w[key], {}).get("name") if w[key] else None
         return dict(project=self.project_id, phase=self.phase, pending=pending, approval=approvals,
-                    training_failed=failed_training, alerts=alerts, waits=waits,
+                    training_failed=failed_training, alerts=alerts, waits=waits, active_steps=active,
                     training_paused=[v["id"] for v in records.values() if v.get("state") == "paused"],
                     repeats=ops.get("repeats", []), stalled_tasks=ops.get("stalled_tasks", []),
                     no_progress=ops.get("no_progress", False),

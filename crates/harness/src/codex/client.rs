@@ -389,6 +389,7 @@ impl Client {
         mut access: Access<'_>,
         emit: EventCallback<'_>,
     ) -> Result<RuntimeOutcome> {
+        let mut tools = crate::runtime::NativeCalls::default();
         let mut usage = TurnUsage::new();
         let started_turn = self.request("turn/start", params).await?;
         let previous = self.previous_usage.take();
@@ -437,10 +438,7 @@ impl Client {
                             matches!(access, Access::Native),
                             "Codex 隔离模式意外使用了内置工具"
                         );
-                        emit(RuntimeEvent::ToolCall {
-                            step: 1,
-                            tool: name.into(),
-                        });
+                        tools.start(emit, 1, &item["id"], name);
                     }
                 }
                 "item/completed"
@@ -449,6 +447,7 @@ impl Client {
                 {
                     answer = item["text"].as_str().unwrap_or_default().to_owned();
                 }
+                "item/completed" => tools.finish(emit, &item["id"], item),
                 "thread/tokenUsage/updated"
                     if !resumed_replay(&access, self.study, previous.as_ref(), p) =>
                 {

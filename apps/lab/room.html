@@ -29,6 +29,7 @@ dialog{padding:26px;width:min(630px,94%);max-height:89vh;color:inherit}dialog::b
 @media(max-width:650px){.versionGrid{grid-template-columns:minmax(0,1fr)}#files{max-height:22vh}}
 .runtimePick{font-size:12px;padding:5px 7px;border-radius:7px;max-width:136px}
 .person{flex-wrap:wrap}
+.person .activity{order:4;flex:1 1 100%;padding-left:38px;line-height:1.55;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .person .runtimePick{margin-left:38px;order:5;max-width:calc(100% - 40px);flex:1 1 70%}
 .runtimeRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
 .runtimeRow small{margin-right:auto}
@@ -327,14 +328,94 @@ document.addEventListener('change',async e=>{
  el.disabled=true;
  try{await act('employee-harness',{...el.dataset,harness})}finally{el.disabled=false}
 });
+const waitingNames={dependency:'前置任务',input:'交付输入',child:'子任务',review:'验收',blocked:'解除阻塞',support:'协助',speaker:'发言',discussion:'会议'};
+const toolNames={shell:'执行命令',list:'列出文件',inspect_images:'查看多张图片',read_context:'回读上下文',run_python:'运行 Python',result:'回读输出',search:'搜索资料',fetch:'读取资料',other:'其他工具',denied:'未授权工具',read_evidence:'查阅验收快照',commandExecution:'执行命令',fileChange:'修改文件',imageView:'查看图片',view_image:'查看预览',read_image:'查看图片',read_file:'读取文件',read:'读取文件',write_file:'写入文件',write:'写入文件',edit_file:'编辑文件',edit:'编辑文件',search_files:'搜索文件',grep:'搜索内容',glob:'查找文件',read_shared_file:'读取共享文件',list_files:'列出文件',pwsh:'执行 PowerShell',bash:'执行命令'};
+const activityNames={study:'自主学习',knowledge:'查阅知识',pause:'暂停',open_study:'开始学习',finish_study:'结束学习',open_knowledge:'开始查阅',finish_knowledge:'结束查阅',schedule:'安排工作',meet:'发起会议',request_help:'请求协助',delegate:'分工',research:'调研',follow_up:'继续跟进',coordinate:'协调',continue:'继续',done:'本轮完成',wait:'等待',failed:'失败',ok:'成功',exit_error:'非零退出',timeout:'超时',denied:'未获授权',unavailable:'工具不可用',not_found:'文件不存在',invalid_input:'参数无效',unknown:'结果未上报',interrupted:'中断',checkpoint_error:'进度保存失败',runtime_error:'运行出错',superseded:'工作已失效'};
+const activityLabel=k=>activityNames[k]||title(k);
+function duration(start,end){
+ const ms=end?Date.parse(end):Date.now(), delta=Math.max(0,ms-Date.parse(start));
+ if(!Number.isFinite(delta))return '';
+ if(delta<1000)return delta+' 毫秒';
+ const n=Math.floor(delta/1000);
+ return (n>=3600?Math.floor(n/3600)+' 小时 ':'')+(n>=60?Math.floor(n/60)%60+' 分 ':'')+n%60+' 秒';
+}
+function activityDuration(a){
+ if(!a.started_at||['interrupted','unknown'].includes(a.outcome))return '';
+ return duration(a.started_at,a.finished_at);
+}
+function activeAttempt(j){
+ if(j?.current&&j.state==='ready')return state.attempts?.find(a=>!a.finished_at&&a.job_id===j.id&&a.step===j.steps+1);
+}
+function runningLabel(a){
+ if(a.tools.some(t=>!t.finished_at))return '工具执行中';
+ return a.scope==='study'?'学习中':a.scope==='knowledge'?'查阅中':'本轮运行中';
+}
+function jobLabel(j){
+ if(j.state==='ready'){
+  if(!j.current)return '已失效';
+  const a=activeAttempt(j);
+  if(a)return runningLabel(a);
+  const ops=state.operations;
+  if(ops?.jobs?.some(x=>x.id===j.id)){
+   if(ops.paused)return '项目已暂停';
+   if(ops.token_limit&&ops.tokens>=ops.token_limit)return '已达用量上限';
+  }
+  return '待调度';
+ }
+ if(j.owner_request)return '待你协助';
+ if(j.state==='failed')return '运行失败';
+ if(j.state==='queued')return '等待发言';
+ return title(j.state);
+}
+function employeeActivity(id){
+ const jobs=(state.jobs||[]).filter(j=>j.current&&j.employment_id===id&&j.state!=='done');
+ const wait=state.operations?.waits?.find(w=>w.employee===id);
+ const j=jobs.find(activeAttempt)||jobs.find(j=>j.state==='ready')||jobs.find(j=>j.owner_request)||jobs.find(j=>j.state==='failed')||jobs[0];
+ const task=state.tasks?.find(t=>t.id===(j?.task_id||wait?.task));
+ const details=[],a=activeAttempt(j);
+ let label=j?jobLabel(j):'空闲';
+ if(a){
+  details.push(activityLabel(a.scope)+' 第 '+a.step+' 步', '已运行 '+activityDuration(a));
+  for(const t of a.tools)if(!t.finished_at)details.push(t.tool+' '+activityDuration(t));
+ }else{
+  if(j)details.push(title(j.purpose),j.updated_at?'距更新 '+duration(j.updated_at):'');
+  if(wait&&(!j||j.state==='waiting'&&!j.owner_request)){
+   const person=wait.awaiting?state.people?.[wait.awaiting]?.name:'所有者';
+   label='等待'+(person||'同事')+' · '+(waitingNames[wait.kind]||'协作');
+  }
+ }
+ return {label,detail:[...details,task?.title].filter(Boolean).join(' · ')};
+}
+function activityEvents(attempts,lookup){
+ const events=[];
+ for(const a of attempts){
+  const step=activityLabel(a.scope)+' 第 '+a.step+' 步';
+  const who=name(a.employment_id)+' · ';
+  const task=[lookup(a.task_id),a.task_version?'v'+a.task_version:'','作业 '+a.job_id.slice(0,8)].filter(Boolean).join(' ');
+  const action=a.action&&a.action!==a.outcome&&a.action!=='failed'?activityLabel(a.action):'';
+  const result=a.finished_at?activityLabel(a.outcome):runningLabel(a);
+  const tokens=a.input_tokens!=null?'记账输入 '+countTokens(a.input_tokens)+' / 输出 '+countTokens(a.output_tokens)+' Token':'';
+  const detail=[task,action,a.job_state==='failed'&&a.outcome!=='failed'?'作业失败':a.job_state==='waiting'&&a.outcome!=='wait'?'转为等待':'',activityDuration(a),tokens].filter(Boolean).join(' · ');
+  events.push([a.finished_at||a.started_at,who+esc(step+' · '+result),detail,'']);
+  for(const t of a.tools){
+   const status=t.finished_at?activityLabel(t.outcome):'执行中';
+   const label=toolNames[t.tool]||t.tool;
+   const meta=[step,task,label===t.tool?'':t.tool,activityDuration(t),t.exit_code!=null?'退出码 '+t.exit_code:''].filter(Boolean).join(' · ');
+   events.push([t.finished_at||t.started_at,who+esc(label+' · '+status),meta,'']);
+  }
+ }
+ return events;
+}
 function people(){
  const preview=state.phase==='idle', roster=preview?[...departmentList().map(x=>['',{name:x.name||x.title||x.department+'负责人'}]),['p',{name:$('chiefName').value||$('chief').value||'公司总负责人'}]]:Object.entries(state.people||{});
  if(state.phase==='meeting')roster.sort(([a],[b])=>Number(a===state.director)-Number(b===state.director));
  const list=[['me',{name:'你 · 主持人'}],...roster];
  txt('count',list.length+' 人');
- render('people',list.map(([id,p],i)=>{
-  const j=state.jobs?.find(j=>j.employment_id===id&&j.current&&['ready','queued','failed'].includes(j.state));
-  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+(i===0?'所有者':preview?'拟招聘':j?.state==='queued'?'等待发言':j?esc(title(j.purpose))+(j.state==='failed'?'失败':''):'空闲')+'</small>'+(!preview&&i?runtimePicker(id,p.name)+'<button class="link" data-work="'+esc(id)+'" aria-label="'+esc(p.name)+'的工作安排">安排</button>':'')+'</div>'}).join(''));
+ // Keep the runtime selector open while elapsed times refresh.
+ if(!document.activeElement?.matches('#people select.runtimePick'))render('people',list.map(([id,p],i)=>{
+  const {label,detail}=i===0?{label:'所有者'}:preview?{label:'拟招聘'}:employeeActivity(id);
+  const activity=detail?'<small class="activity" title="'+esc(detail)+'">'+esc(detail)+'</small>':'';
+  return '<div class="person"><span class="avatar tone'+i%4+'">'+esc(p.name[0])+'</span><b>'+esc(p.name)+'</b><small class="end">'+esc(label)+'</small>'+activity+(!preview&&i?runtimePicker(id,p.name)+'<button class="link" data-work="'+esc(id)+'" aria-label="'+esc(p.name)+'的工作安排">安排</button>':'')+'</div>'}).join(''));
  if(!preview){
   const ids=(state.staffing||[]).map(s=>s.employment).filter(id=>state.people[id]);
   for(const [id] of roster)if(!ids.includes(id))ids.push(id);
@@ -730,7 +811,7 @@ function draw(){
   }).join(''));
   show('startHiring',!state.ready&&!records.some(t=>t.leader&&['training','pausing','paused'].includes(t.state)));
  }
- show('tasks',running);show('watch',running);show('results',!!state.files?.length);
+ show('tasks',running);show('watch',running||meeting);show('results',!!state.files?.length);
  txt('peopleTitle',idle?'拟设岗位':'在职员工');
  txt('composeTitle',beforeOpening()?'准备项目首会':'补充议题');txt('send',pending?'等待回复…':'召集讨论　↗');
  const over=drawMaterials();
@@ -772,19 +853,21 @@ function draw(){
  }).join('');
  txt('turns','启动会 '+state.rounds.length+' 轮'+(dialogues.length?' · 自主会议 '+dialogues.length+' 场':''));
  render('messages',running?'<details><summary>展开启动会发言</summary>'+messages+'</details>'+discussions:messages+discussions);
- if(!running)return;
- const files=state.files||[];
  const lookup=id=>tasks.find(t=>t.id===id)?.title||'';
- const open=f=>'<button class="link" data-file="'+f.task+'" data-v="'+f.version+'">查看 v'+f.version+' 交付 ↗</button>';
- const finalFile=files.find(f=>f.task===root?.id&&f.version===root?.version);
- const failed=failures.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'失败</h2>'+info(lookup(j.task_id))+info(j.progress||'未返回有效结果，请检查服务日志。')+'</div>').join('');
- const help=assistance.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · 等待协助</h2>'+info(j.owner_request)+'</div>').join('');
- render('todo',help+failed+requests+(review?'<div class="card approval"><h2>等待你验收</h2>'+info(root.delivery)+'<div class="actions">'+(finalFile?open(finalFile):'')+'<button id="back">退回</button><button id="pass" class="primary">验收通过</button></div></div>':''));
- show('todo',help||failed||requests||review);
- const branch=(parent,depth=0)=>tasks.filter(t=>t.parent===parent).map(t=>'<div class="task '+(depth?'child':'')+'"><div class="between"><h3>'+esc(t.title)+'</h3><span class="label '+(t.state=='blocked'?'warn':'')+'">'+esc(title(t.state))+'</span></div><small>'+name(t.actor)+' · v'+t.version+'</small>'+branch(t.id,depth+1)+'</div>').join('');
- render('tasks','<h2>任务分配</h2>'+branch(null));
- render('results','<h2>交付记录</h2>'+files.map(f=>'<div class="task">'+esc((f.revision?'需求 '+f.revision+' · ':'')+(f.title||lookup(f.task)))+'<br>'+open(f)+'</div>').join(''));
- const events=state.events.map(e=>[e.time,name(e.actor)+' · '+esc(title(e.action)),lookup(e.task),e.note]);
+ if(running){
+  const files=state.files||[];
+  const open=f=>'<button class="link" data-file="'+f.task+'" data-v="'+f.version+'">查看 v'+f.version+' 交付 ↗</button>';
+  const finalFile=files.find(f=>f.task===root?.id&&f.version===root?.version);
+  const failed=failures.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · '+esc(title(j.purpose))+'失败</h2>'+info(lookup(j.task_id))+info(j.progress||'未返回有效结果，请检查服务日志。')+'</div>').join('');
+  const help=assistance.map(j=>'<div class="card approval"><h2>'+name(j.employment_id)+' · 等待协助</h2>'+info(j.owner_request)+'</div>').join('');
+  render('todo',help+failed+requests+(review?'<div class="card approval"><h2>等待你验收</h2>'+info(root.delivery)+'<div class="actions">'+(finalFile?open(finalFile):'')+'<button id="back">退回</button><button id="pass" class="primary">验收通过</button></div></div>':''));
+  show('todo',help||failed||requests||review);
+  const branch=(parent,depth=0)=>tasks.filter(t=>t.parent===parent).map(t=>'<div class="task '+(depth?'child':'')+'"><div class="between"><h3>'+esc(t.title)+'</h3><span class="label '+(t.state=='blocked'?'warn':'')+'">'+esc(title(t.state))+'</span></div><small>'+name(t.actor)+' · v'+t.version+'</small>'+branch(t.id,depth+1)+'</div>').join('');
+  render('tasks','<h2>任务分配</h2>'+branch(null));
+  render('results','<h2>交付记录</h2>'+files.map(f=>'<div class="task">'+esc((f.revision?'需求 '+f.revision+' · ':'')+(f.title||lookup(f.task)))+'<br>'+open(f)+'</div>').join(''));
+ }
+ const events=activityEvents(state.attempts||[],lookup);
+ for(const e of state.events)events.push([e.time,name(e.actor)+' · '+esc(title(e.action)),lookup(e.task)+(e.version?' v'+e.version:''),e.note]);
  const triggers={time:'到达约定时间',message:'收到新消息',progress:'任务进展更新'};
  for(const plan of state.plans||[]){
   const kind={duty:'岗位例行工作',initiative:'自主时段',personal:'个人计划'}[plan.source]||'个人计划';
@@ -797,13 +880,12 @@ function draw(){
    let progress=j.progress;
    try{const v=JSON.parse(progress);progress=v.progress||JSON.stringify(v,null,2)}catch{}
    const breakdown=j.calls?.length?' · 推理 '+countTokens(j.reasoning_tokens)+('first_write_reasoning_tokens' in j?' · 首次写入前 '+countTokens(j.first_write_reasoning_tokens):''):'';
-   events.push([j.updated_at,name(j.employment_id)+' · '+esc(title(j.purpose))+' · '+esc(!j.current&&j.state=='ready'?'已失效':title(j.state)),j.steps+' 轮 · '+(j.input_tokens+j.output_tokens).toLocaleString()+' Token'+breakdown,progress]);
+   events.push([j.updated_at,name(j.employment_id)+' · '+esc(title(j.purpose))+' · '+esc(jobLabel(j)),'作业累计 '+j.steps+' 步 · '+(j.input_tokens+j.output_tokens).toLocaleString()+' Token'+breakdown,progress]);
  }
  for(const d of dialogues)if(d.closed)events.push([d.closed,name(d.host)+' · 自主会议结束',d.topic,d.conclusion]);
  for(const m of state.meetings)events.push([m.start,'会议排期',m.topic+' · '+stamp(m.start)+' – '+stamp(m.end),'']);
- const tools={read_evidence:'查阅验收快照',commandExecution:'执行命令',fileChange:'修改文件',imageView:'查看图片',view_image:'查看预览',read_image:'查看图片',read_file:'读取文件',read:'读取文件',write_file:'写入文件',write:'写入文件',edit_file:'编辑文件',edit:'编辑文件',search_files:'搜索文件',grep:'搜索内容',glob:'查找文件',read_shared_file:'读取共享文件',list_files:'列出文件',pwsh:'执行 PowerShell',bash:'执行命令'};
  for(const t of state.tools||[]){
-  const job=byId[t.job];if(job)events.push([t.time,name(job.employment_id)+' · '+esc(tools[t.tool]||t.tool),'第 '+t.step+' 轮 · '+t.tool,'']);
+  const job=byId[t.job];if(job)events.push([t.time,name(job.employment_id)+' · '+esc(toolNames[t.tool]||t.tool),'第 '+t.step+' 轮 · '+t.tool+' · 旧日志未记录结果','']);
  }
  const timeline=events.sort((a,b)=>Date.parse(b[0])-Date.parse(a[0])).map(([t,label,desc,note])=>'<div class="event"><small>'+stamp(t)+'</small><b>'+label+'</b><p>'+esc(desc)+'</p>'+(note?'<details><summary>查看详情</summary>'+info(note)+'</details>':'')+'</div>').join('');
  const expanded=[...$('events').querySelectorAll('details[open]')].map(d=>d.textContent);
@@ -947,7 +1029,6 @@ $('saveStyle').onclick=async()=>{
  catch(err){txt('styleError',err.message)}
  finally{$('saveStyle').disabled=false}
 };
-const waitingNames={dependency:'前置任务',input:'交付输入',child:'子任务',review:'验收',blocked:'解除阻塞',support:'协助',speaker:'发言',discussion:'会议'};
 function drawOperations(){
  const s=state.operations;show('operationPanel',!!s);if(!s)return;
  const policy=s.policy,form=$('policyForm'),ver=String(policy?.revision||0);
