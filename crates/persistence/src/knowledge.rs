@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use sqlx::{Acquire, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod semantic;
 mod work;
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -18,8 +19,14 @@ type Tx<'a> = Transaction<'a, Postgres>;
 #[async_trait]
 impl KnowledgeStore for Database {
     async fn knowledge(&self, actor: EmploymentId, command: &Knowledge) -> Result<Value> {
+        if matches!(command, Knowledge::SemanticSearch { query, .. } if query.trim().is_empty()) {
+            return Err(MemoryError::Invalid);
+        }
+        let vector = self.semantic_query(actor, None, command).await?;
         let (mut tx, owner) = self.memory_tx(actor).await?;
-        let result = self.apply_knowledge(&mut tx, owner, command).await?;
+        let result = self
+            .apply_knowledge(&mut tx, owner, command, vector)
+            .await?;
         tx.commit().await.map_err(db_error)?;
         Ok(result)
     }
@@ -32,6 +39,7 @@ pub(super) async fn checkpoint(
     job: &Job,
     step: &Step,
     reading: Option<Reading>,
+    vector: Option<Vec<f32>>,
     session: Option<&[u8]>,
 ) -> StoreResult<()> {
     let active = job.is_knowledge();
@@ -103,7 +111,7 @@ pub(super) async fn checkpoint(
     .map_err(db_error)?
     .ok_or(StoreError::StaleVersion)?;
     let mut save = tx.begin().await.map_err(db_error)?;
-    let mut result = match db.apply_knowledge(&mut save, owner, &command).await {
+    let mut result = match db.apply_knowledge(&mut save, owner, &command, vector).await {
         Ok(value) => {
             save.commit().await.map_err(db_error)?;
             value
@@ -230,6 +238,7 @@ impl Database {
         tx: &mut Tx<'_>,
         owner: Uuid,
         command: &Knowledge,
+        vector: Option<Vec<f32>>,
     ) -> Result<Value> {
         use Knowledge::*;
         if !command.valid() {
@@ -356,6 +365,9 @@ impl Database {
                 let change = sqlx::query("DELETE FROM knowledge_links WHERE agent_id=$1 AND source=$2 AND target=$3 AND relation=$4")
                     .bind(owner).bind(source).bind(target).bind(relation.name()).execute(&mut **tx).await.map_err(db_error)?;
                 Ok(json!({"unlinked":change.rows_affected()==1}))
+            }
+            SemanticSearch { offset, .. } => {
+                self.semantic_results(tx, owner, vector, *offset).await
             }
             Search { query, offset } => {
                 let items = sqlx::query_scalar(

@@ -232,7 +232,7 @@ Harness 用提示词说明身份、职责、当前事实、制度和可用操作
 | --- | --- |
 | [P1-1 招聘与岗位定义](#p1-1--招聘与岗位定义) | 首会、征询、日常工作和正式派工可提出用人需求。所有者审批后，候选人在申请部门培训上岗。 |
 | [P1-2 自主递归学习](#p1-2--自主递归学习) | 研究岗位、展开和复用目标、查阅原文、动手练习、暂停和恢复。隔离测试使用离线资料与模拟模型。 |
-| [P1-4 持久化知识管理](docs/knowledge_and_growth.md#p1-4-持久化知识管理) | 已实现 [P1-4.1 知识存储与关联、P1-4.2 培训继承、P1-4.3 工作经历与知识提炼、P1-4.4 递归索引与检索、P1-4.5 独立查阅上下文](#个人知识与培训继承)。P1-4.6 语义检索与联想实验待实施。 |
+| [P1-4 持久化知识管理](docs/knowledge_and_growth.md#p1-4-持久化知识管理) | 已实现 [P1-4.1 知识存储与关联、P1-4.2 培训继承、P1-4.3 工作经历与知识提炼、P1-4.4 递归索引与检索、P1-4.5 独立查阅上下文](#个人知识与培训继承)。P1-4.6 已实现[个人语义索引与主动检索](#个人语义检索)，自动联想实验待讨论。 |
 | [P1-5 持续成长](docs/knowledge_and_growth.md#p1-5-持续成长) | 设计已确认，待实施。员工可以根据反馈自主安排在岗学习和验证，也可以选择其他行动。 |
 
 #### 协作中的其他断点
@@ -849,6 +849,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 | --- | --- |
 | `create_topic`、`save_knowledge` | 提交 `title` 和 `content`，主题可省略正文。知识可附 `evidence` 记录 UUID 数组。无需父目录，返回稳定的 `id` 和初始 `version`。 |
 | `search` | 可选 `query`，按字面匹配。`items` 查当前条目标题和正文，`evidence.items` 查培训档案标题，`work.items` 查工作经历。留空可浏览各目录。 |
+| `semantic_search` | 按含义检索本人有效的主题、知识、培训和工作经历。传入最多 384 字的 `query`。在独立查阅区可省略，按当前任务或个人计划查找。 |
 | `expand_topic` | 传主题 `id` 查看直接包含的主题和知识。可用 `recursive:true` 查该分支所有下级，按稳定 ID 去重。可用 `query` 在分支内筛选。 |
 | `list_links` | 传 `id` 查看相邻条目摘要和关联说明。可按 `relation` 和 `direction`（`incoming`、`outgoing`、默认 `both`）筛选。 |
 | `knowledge_history` | 可按 `id` 或 `query` 查找历次版本，包括被修订和已归档的内容。用返回的 `id` 和 `version` 打开当时的依据。 |
@@ -867,6 +868,21 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 [迁移 0057](migrations/0057_review_evidence.sql) 删除无法对应正式交付快照的任务事件引用，保留员工结论、其他依据和任务事件。验收评语随验收决定保存。旧记录只在运行日志中留下的评语不会出现在工作经历里。
 
 测试台自动将 `AI_COMPANY_TRAINING_ROOT` 指向公司目录下的 `training`。独立启动服务时可自行指定这个目录。招聘办结后按实际任职关联本人，启动时补导历史档案。**备份公司时须同时保存数据库和培训目录**，资料原件与练习文件按需从原位置读取。详见[培训归档](docs/knowledge_and_growth.md#与现有实现衔接)。
+
+### 个人语义检索
+
+进入独立查阅后，即使记不起旧项目的名称，也可以直接提问。下面两个例子任选一个，每次提交一项。
+
+```jsonl
+{"action":"knowledge","request":{"op":"semantic_search","query":"雨后街道路灯的反射会妨碍行人辨认路面吗？"}}
+{"action":"knowledge","request":{"op":"semantic_search"}}
+```
+
+省略 `query` 时，平台使用当前授权任务的目标和验收条件，个人计划没有绑定任务时使用计划标题。原任务描述不会拼进查阅对话。直接调用 `POST /employee/v1/knowledge` 时只传 `request` 内的对象，必须填写 `query`。
+
+结果 `items` 按余弦相似度 `score` 从高到低排列，同一来源只展示最相近的片段。`source=knowledge` 可用 `id` 和 `version` 调用 `read_knowledge`，`source=training` 或 `work` 可用 `record` 调用 `read_evidence`。是否适用由员工核对。平台不会自动向工作会话推荐经历。
+
+先在服务进程环境中设置下表的 `RUNTIME_EMBEDDING_URL` 和 `RUNTIME_EMBEDDING_MODEL`，重启后生效。**只配置允许处理员工私有资料的可信网关**。首次主动检索会发送问题及本人可检索文本，之后复用已有向量，只补算新增或变更的片段。没有配置或向量服务暂不可用时返回 `available=false`，仍可用 `search`、`expand_topic` 和 `work_history`。详见[索引范围和更新方式](docs/knowledge_and_growth.md#与现有实现衔接)。
 
 ## 第二阶段 · 公共文档 v1
 
@@ -1142,6 +1158,9 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 | RUNTIME_MODEL_URL | 空 | 完整 HTTP Chat Completions 接口地址，只用于受信任的本地或内网网关，HTTP 本身不加密 |
 | RUNTIME_MODEL | 空 | 通过网关推理时指定模型名 |
 | RUNTIME_MODEL_KEY | 空 | 可选 Bearer 凭据，避免写入仓库 |
+| RUNTIME_EMBEDDING_URL | 空 | 独立的 Embeddings HTTP 接口完整地址，如 `http://127.0.0.1:8081/v1/embeddings`。网关接受 `model` 和字符串数组 `input`，返回 `data` 数组，每项含 `index` 和浮点数组 `embedding` |
+| RUNTIME_EMBEDDING_MODEL | 空 | 向量模型名。更换模型权重时使用新的模型名，以便重建向量 |
+| RUNTIME_EMBEDDING_KEY | 空 | 向量服务的可选 Bearer 凭据，独立于聊天模型凭据 |
 | RUNTIME_CONCURRENCY | 2 | 共享槽位数 |
 | RUNTIME_SLICE_SECONDS | 300 | 员工连续决策时间，已发出的请求可跨片完成 |
 | RUNTIME_TIMEOUT_SECONDS | 180 | 单次请求超时，独立于时间片 |

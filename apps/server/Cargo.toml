@@ -10,6 +10,7 @@ ai-company-api = { path = "../../crates/api" }
 ai-company-application = { path = "../../crates/application" }
 ai-company-persistence = { path = "../../crates/persistence" }
 anyhow.workspace = true
+async-trait.workspace = true
 base64 = "0.22"
 axum.workspace = true
 dotenvy.workspace = true
@@ -25,5 +26,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 sqlx.workspace = true

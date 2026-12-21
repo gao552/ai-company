@@ -666,6 +666,20 @@ impl Database {
         session: Option<&[u8]>,
         preview: Option<&ai_company_application::delivery::Outputs>,
     ) -> StoreResult<()> {
+        use ai_company_application::knowledge::Reading;
+        let reading = if step.outcome == Outcome::Coordinate {
+            Reading::parse(&step.progress)
+        } else {
+            None
+        };
+        // Do not hold the job or agenda locks across embedding requests.
+        let vector = match &reading {
+            Some(Reading::Knowledge { request, .. }) if job.is_knowledge() => {
+                self.semantic_query(job.employment, Some(job), request)
+                    .await?
+            }
+            _ => None,
+        };
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let mut preparation = None;
         if job.purpose == "agenda" {
@@ -675,13 +689,9 @@ impl Database {
                 preparation = Some(plan);
             }
         }
-        let reading = if step.outcome == Outcome::Coordinate {
-            ai_company_application::knowledge::Reading::parse(&step.progress)
-        } else {
-            None
-        };
         if job.is_knowledge() || reading.is_some() {
-            crate::knowledge::checkpoint(self, &mut tx, job, step, reading, session).await?;
+            crate::knowledge::checkpoint(self, &mut tx, job, step, reading, vector, session)
+                .await?;
             return tx.commit().await.map_err(db_error);
         }
         let mut progress = step.progress.as_str();

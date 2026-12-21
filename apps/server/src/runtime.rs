@@ -65,8 +65,8 @@ pub struct Settings {
     pub(crate) timeout: Duration,
 }
 
-fn gateway(url: &str) -> Result<Uri> {
-    let endpoint: Uri = url.parse().context("invalid RUNTIME_MODEL_URL")?;
+pub(crate) fn gateway(url: &str) -> Result<Uri> {
+    let endpoint: Uri = url.parse().context("invalid model gateway URL")?;
     ensure!(
         endpoint.scheme_str() == Some("http")
             && endpoint.host().is_some()
@@ -491,13 +491,17 @@ minutes 是启动会记录，原任务约定和权限不变。
             .endpoint
             .as_ref()
             .context("HTTP model gateway disabled")?;
+        Self::post_json(uri, self.key.as_deref(), data).await
+    }
+
+    pub(crate) async fn post_json(uri: &Uri, key: Option<&str>, data: &Value) -> Result<Value> {
         let socket =
             TcpStream::connect((uri.host().unwrap(), uri.port_u16().unwrap_or(80))).await?;
         let (mut sender, conn) = http1::handshake(TokioIo::new(socket)).await?;
         let mut request = Request::post(uri.path_and_query().map_or("/", |v| v.as_str()))
             .header("host", uri.authority().unwrap().as_str())
             .header("content-type", "application/json");
-        if let Some(key) = &self.key {
+        if let Some(key) = key {
             request = request.header("authorization", format!("Bearer {key}"));
         }
         let request = request.body(Full::new(Bytes::from(serde_json::to_vec(&data)?)))?;

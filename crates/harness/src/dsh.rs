@@ -946,6 +946,7 @@ impl DshHarness {
             .env_remove("DEEPSEEK_BASE_URL")
             .env_remove("DATABASE_URL")
             .env_remove("RUNTIME_MODEL_KEY")
+            .env_remove("RUNTIME_EMBEDDING_KEY")
             .env_remove("PGPASSWORD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -552,6 +552,19 @@ async fn knowledge_session_restores_work_with_only_the_chosen_takeaway() {
         assert!(!context.to_string().contains("私有"));
         let reading = coordinate(db, pm.id, &work, open).await;
         assert_eq!(reading.coordination, Some(json!({"knowledge":{}})));
+        let model = std::sync::Arc::new(super::semantic::Model::default());
+        let indexed = db.clone().with_embeddings(Some(model.clone()));
+        let reading = coordinate(
+            &indexed,
+            pm.id,
+            &reading,
+            json!({"action":"knowledge","request":{"op":"semantic_search"}}),
+        )
+        .await;
+        let matches = &reading.coordination.as_ref().unwrap()["knowledge"];
+        assert_eq!(matches["items"][0]["id"], *key);
+        assert_eq!(model.inputs.lock().unwrap()[0], "夜景\n光照");
+        assert!(!matches.to_string().contains("光照"));
         let found = coordinate(
             db,
             pm.id,

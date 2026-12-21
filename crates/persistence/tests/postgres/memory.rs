@@ -78,6 +78,18 @@ async fn knowledge_work_history_pins_feedback_across_revisions_and_rehire() {
         assert_eq!(hits["items"], json!([]));
         let returned = &hits["work"]["items"][0];
         assert_eq!(returned["kind"], "return");
+        let indexed = db
+            .clone()
+            .with_embeddings(Some(std::sync::Arc::new(super::semantic::Model::default())));
+        let related = indexed
+            .knowledge(
+                id,
+                &serde_json::from_value(json!({"op":"semantic_search","query":"路灯"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(related["items"][0]["source"], "work");
+        assert_eq!(related["items"][0]["record"], returned["record"]);
         assert_eq!(returned["submission_version"], 3);
         assert_eq!(returned["task_version"], 5);
         assert_eq!(returned["human"], json!(owner.into_uuid()));
@@ -364,6 +376,25 @@ async fn knowledge_import_preserves_training_evidence_and_employee_edits() {
         let found = me(search.clone()).await;
         let items = found["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
+        let indexed = db
+            .clone()
+            .with_embeddings(Some(std::sync::Arc::new(super::semantic::Model::default())));
+        let related = indexed
+            .knowledge(
+                id,
+                &serde_json::from_value(json!({"op":"semantic_search","query":"路灯"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        for kind in ["goal", "material", "practice"] {
+            assert!(related["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["source"] == "training"
+                    && hit["kind"] == kind
+                    && hit["record"].is_string()));
+        }
         let key = &items.iter().find(|n| n["kind"] == "knowledge").unwrap()["id"];
         let open = &items.iter().find(|n| n["title"] == "反射").unwrap()["id"];
         let unresolved = me(json!({"op":"read_knowledge","id":open})).await;

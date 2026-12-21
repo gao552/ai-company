@@ -46,6 +46,7 @@ pub struct Database {
     training_root: Option<std::path::PathBuf>,
     occupied: operations::Occupied,
     outputs: Option<std::sync::Arc<dyn ai_company_application::delivery::OutputStore>>,
+    embeddings: Option<std::sync::Arc<dyn ai_company_application::knowledge::Embeddings>>,
 }
 
 impl Database {
@@ -58,6 +59,7 @@ impl Database {
         Ok(Self {
             pool,
             outputs: None,
+            embeddings: None,
             training_root: None,
             occupied: Default::default(),
         })
@@ -65,6 +67,14 @@ impl Database {
 
     pub fn with_training_root(mut self, root: Option<std::path::PathBuf>) -> Self {
         self.training_root = root;
+        self
+    }
+
+    pub fn with_embeddings(
+        mut self,
+        embeddings: Option<std::sync::Arc<dyn ai_company_application::knowledge::Embeddings>>,
+    ) -> Self {
+        self.embeddings = embeddings;
         self
     }
 

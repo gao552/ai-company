@@ -2,6 +2,7 @@ mod company;
 mod config;
 mod console;
 mod demo;
+mod embedding;
 mod runtime;
 mod study;
 
@@ -665,6 +666,7 @@ async fn main() -> Result<()> {
         Database::connect(&config.database_url, config.database_max_connections)
             .await
             .context("failed to connect to PostgreSQL")?
+            .with_embeddings(embedding::load())
             .with_training_root(std::env::var_os("AI_COMPANY_TRAINING_ROOT").map(Into::into))
             .with_output_store(Arc::new(runtime::Workspace)),
     );
