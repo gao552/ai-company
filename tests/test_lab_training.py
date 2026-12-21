@@ -100,6 +100,14 @@ class TrainingTest(unittest.TestCase):
         self.assertEqual(result, book)
         self.assertEqual(record["handbook"], book)
         self.assertFalse({"exam", "score"}.intersection(record))
+        retry = Mock(side_effect=[None, book])
+        self.assertEqual(training.build_handbook(role, docs, retry, {}.update), book)
+        self.assertEqual(retry.call_count, 2)
+        self.assertIn("上次手册格式无效", retry.call_args.args[0])
+        malformed = Mock(return_value=None)
+        with self.assertRaisesRegex(training.TrainingError, "连续两次回复格式无效"):
+            training.build_handbook(role, docs, malformed, {}.update)
+        self.assertEqual(malformed.call_count, 2)
         with self.assertRaisesRegex(training.TrainingError, "两份"):
             training.build_handbook(role, dict(docs, sources=docs["sources"][:1]), ask, {}.update)
         self.assertEqual(len(requests), 1)

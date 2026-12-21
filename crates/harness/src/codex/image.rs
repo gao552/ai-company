@@ -11,7 +11,7 @@ impl CodexRuntime {
         emit: EventCallback<'_>,
     ) -> Result<Observation> {
         let mut client = Client::start(self, &self.neutral_dir()?, None, false).await?;
-        let id = self.isolated(&mut client, IsolatedThread::Observer).await?;
+        let (id, _) = self.isolated(&mut client, IsolatedThread::Observer).await?;
         let params = json!({
             "threadId":id, "input":turn_input(question, &images), "effort":self.effort,
         });

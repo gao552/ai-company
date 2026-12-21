@@ -54,6 +54,9 @@ impl Settings {
             .independent_turn(job, runtime, instruction, material, images)
             .await?;
         ensure!(result.completed, "incomplete training answer");
+        if job.is_none() {
+            return Ok(crate::study::training_reply(result, usage));
+        }
         let text = result.text;
         let value: Value = serde_json::from_str(&dsh::unwrap_json_response(&text).unwrap_or(text))?;
         Ok(

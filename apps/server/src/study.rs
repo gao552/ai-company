@@ -3,7 +3,10 @@ use crate::runtime::research;
 use crate::runtime::{assessment::Usage, prompt_json, Settings};
 use ai_company_application::study::{Files, StudyTools, DEFAULT_STUDY_TURNS};
 use ai_company_harness::Harness;
-use ai_company_harness::{codex::CodexRuntime, dsh, runtime::RuntimeEvent};
+use ai_company_harness::{
+    codex::CodexRuntime,
+    runtime::{RuntimeEvent, RuntimeOutcome},
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::env;
@@ -97,6 +100,23 @@ fn study_update(first: &Value, mut next: Value) -> Result<String> {
     ))
 }
 
+/// A completed but malformed turn still consumes tokens and a learning turn.
+/// Never pick an operation from a sequence, extra prose or a native tool call.
+pub(crate) fn training_reply(result: RuntimeOutcome, usage: Usage) -> Value {
+    let text = result.text.trim();
+    let body = match text.split_once('\n') {
+        Some((tag, rest)) if tag.trim() == "```" || tag.trim().eq_ignore_ascii_case("```json") => {
+            rest.strip_suffix("```").unwrap_or(text).trim()
+        }
+        _ => text,
+    };
+    // Null is an invalid action. The lab records the error and asks the
+    // employee to correct it within the existing budget, without raw text.
+    let answer = serde_json::from_str::<serde_json::Map<String, Value>>(body).ok();
+    json!({"answer":answer,"input_tokens":result.input_tokens,"output_tokens":result.output_tokens,
+           "usage_summary":usage.summary()})
+}
+
 impl Settings {
     /// One pipe per pair of adjacent text decisions in a single study attempt.
     /// The lab still validates each action, saves progress and owns the budget.
@@ -123,11 +143,7 @@ impl Settings {
             };
             let result = timeout(self.timeout, thread.ask(prompt, &observe)).await??;
             ensure!(result.completed, "study interrupted");
-            let text = result.text;
-            let answer: Value =
-                serde_json::from_str(&dsh::unwrap_json_response(&text).unwrap_or(text))?;
-            let reply = json!({"answer":answer,"input_tokens":result.input_tokens,
-                "output_tokens":result.output_tokens,"usage_summary":counters.into_inner().unwrap().summary()});
+            let reply = training_reply(result, counters.into_inner().unwrap());
             println!("{reply}");
             std::io::stdout().flush()?;
             let Some(line) = lines.next() else { break };
@@ -140,6 +156,41 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn training_reply_requires_one_object_and_retains_usage_on_format_errors() {
+        let parse = |text: &str| {
+            training_reply(
+                RuntimeOutcome {
+                    text: text.to_owned(),
+                    completed: true,
+                    input_tokens: 31,
+                    output_tokens: 9,
+                },
+                Usage::default(),
+            )
+        };
+        let action = r#"{"action":"note","memo":"a } b"}"#;
+        for text in [action.to_owned(), format!("```json\n{action}\n```")] {
+            assert_eq!(parse(&text)["answer"]["memo"], "a } b");
+        }
+        for text in [
+            format!("{action}}}"),
+            format!("{action}<｜DSML｜tool_calls>private"),
+            format!("{action}\n{action}"),
+            format!("```json\n{action}\n```\n```json\n{action}\n```"),
+            format!("private\n{action}"),
+            "{".into(),
+            "[]".into(),
+            "".into(),
+        ] {
+            let reply = parse(&text);
+            assert_eq!(reply.get("answer"), Some(&Value::Null));
+            assert_eq!(reply["input_tokens"], 31);
+            assert_eq!(reply["output_tokens"], 9);
+            assert!(!reply.to_string().contains("private"));
+        }
+    }
 
     #[test]
     fn study_updates_are_lossless_and_require_the_same_identity_and_tools() {

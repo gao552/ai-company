@@ -115,6 +115,9 @@ class GraphTests(unittest.TestCase):
                 for call in ask.call_args_list:
                     instruction, context = call.args
                     self.assertEqual(context["role"], self.role)
+                    self.assertIn("岗前培训", instruction)
+                    self.assertIn("不挂载项目材料", instruction)
+                    self.assertIn("上岗并接到任务后", instruction)
                     if scope is None:
                         self.assertEqual(instruction, learning.OPERATIONS)
                     else:
@@ -284,6 +287,24 @@ class GraphTests(unittest.TestCase):
         book = training.build_handbook(self.role, docs, lambda i, m: lesson(None, {}, None, i, m)["answer"], {}.update)
         self.assertEqual(book["approach"]["reuse"], approach["reuse"])
         self.assertEqual(book["approach"]["practices"], [2])
+
+    def test_invalid_reply_gives_feedback_without_bypassing_the_turn_limit(self):
+        session = self.open(2)
+        ask = Mock(side_effect=[None, dict(action="pause", reason="已纠正格式")])
+        with self.assertRaisesRegex(learning.Paused, "已纠正格式"):
+            session.run(ask)
+        feedback = ask.call_args_list[1].args[1]
+        self.assertIn("本轮未执行", feedback["last"]["error"])
+        self.assertIsNone(session.state["history"][0]["action"])
+        self.assertEqual(session.state["used"], 2)
+        with self.assertRaises(learning.TurnLimit):
+            self.open(2).run(ask)
+        self.assertEqual(ask.call_count, 2)
+
+        repeated = self.open(4, key=str(uuid4()))
+        with self.assertRaisesRegex(learning.Paused, "连续三轮回复格式无效"):
+            repeated.run(lambda *_: None)
+        self.assertEqual(repeated.state["used"], 3)
 
     def test_search_reuse_block_repetition_and_no_fake_evidence(self):
         session = self.open()

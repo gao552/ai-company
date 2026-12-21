@@ -71,6 +71,7 @@ pub struct CodexRuntime {
 pub struct StudyThread {
     client: Option<Client>,
     id: String,
+    schema: Option<Value>,
     effort: Option<String>,
     allow_followup: bool,
 }
@@ -78,7 +79,7 @@ pub struct StudyThread {
 impl StudyThread {
     pub async fn ask(&mut self, text: String, emit: EventCallback<'_>) -> Result<RuntimeOutcome> {
         let mut client = self.client.take().context("本次学习会话已关闭")?;
-        let params = study_params(&self.id, self.effort.as_deref(), text);
+        let params = study_params(&self.id, self.effort.as_deref(), text, self.schema.as_ref());
         let result = client.turn(&self.id, params, Access::None, emit).await?;
         if self.allow_followup {
             self.allow_followup = false;
@@ -88,9 +89,17 @@ impl StudyThread {
     }
 }
 
-fn study_params(id: &str, effort: Option<&str>, mut text: String) -> Value {
+// This DeepSeek backend accepts an open object schema. Codex forwards it
+// to the Responses API as text.format, constraining generation itself.
+fn object_schema(model: Option<&str>) -> Option<Value> {
+    model
+        .filter(|name| name.to_ascii_lowercase().starts_with("deepseek-"))
+        .map(|_| json!({"type":"object"}))
+}
+
+fn study_params(id: &str, effort: Option<&str>, mut text: String, schema: Option<&Value>) -> Value {
     text.push_str(JSON_ONLY);
-    json!({"threadId":id,"input":turn_input(text, &[]),"effort":effort,"outputSchema":null})
+    json!({"threadId":id,"input":turn_input(text, &[]),"effort":effort,"outputSchema":schema})
 }
 
 impl CodexRuntime {
@@ -123,7 +132,7 @@ impl CodexRuntime {
             isolated::validate()?;
         }
         let mut client = Client::start_study(self, &self.neutral_dir()?).await?;
-        let id = self
+        let (id, schema) = self
             .isolated(
                 &mut client,
                 IsolatedThread::Employee(Vec::new(), instructions),
@@ -132,19 +141,26 @@ impl CodexRuntime {
         Ok(StudyThread {
             client: Some(client),
             id,
+            schema,
             effort: self.effort.clone(),
             allow_followup: true,
         })
     }
 
-    async fn isolated(&self, client: &mut Client, thread: IsolatedThread<'_>) -> Result<String> {
+    async fn isolated(
+        &self,
+        client: &mut Client,
+        thread: IsolatedThread<'_>,
+    ) -> Result<(String, Option<Value>)> {
         let params = thread.params(self.model.as_deref());
         let response = client.request("thread/start", params).await?;
-        Self::checked_isolated_id(
+        let id = Self::checked_isolated_id(
             &response,
             self.model.as_deref(),
             client.study || isolated::enabled(),
-        )
+        )?;
+        let model = response["model"].as_str().or(self.model.as_deref());
+        Ok((id, object_schema(model)))
     }
 
     fn checked_isolated_id(response: &Value, model: Option<&str>, strict: bool) -> Result<String> {
@@ -255,7 +271,7 @@ impl CodexRuntime {
         let result = client
             .turn(
                 &id,
-                self.turn_params(&id, &turn, text),
+                self.turn_params(&id, &turn, text, None),
                 Access::Native,
                 emit,
             )
@@ -270,12 +286,20 @@ impl CodexRuntime {
         Ok(result)
     }
 
-    fn turn_params(&self, id: &str, req: &RuntimeRequest<'_>, mut text: String) -> Value {
+    fn turn_params(
+        &self,
+        id: &str,
+        req: &RuntimeRequest<'_>,
+        mut text: String,
+        default_schema: Option<&Value>,
+    ) -> Value {
         if req.expect_json_object {
             text.push_str(JSON_ONLY);
         }
         let input = turn_input(text, req.images);
-        json!({"threadId":id,"input":input,"effort":self.effort,"outputSchema":req.json_schema})
+        let schema = req.json_schema.or(default_schema
+            .filter(|_| req.expect_json_object && req.tier == CapabilityTier::NoTools));
+        json!({"threadId":id,"input":input,"effort":self.effort,"outputSchema":schema})
     }
 }
 
@@ -419,14 +443,19 @@ impl AgentRuntime for CodexRuntime {
             }
         }
         let mut client = Client::start(self, &self.neutral_dir()?, None, false).await?;
-        let id = self
+        let (id, schema) = self
             .isolated(
                 &mut client,
                 IsolatedThread::Employee(access.specs(), req.system_prompt),
             )
             .await?;
         let mut outcome = client
-            .turn(&id, self.turn_params(&id, &req, text), access, emit)
+            .turn(
+                &id,
+                self.turn_params(&id, &req, text, schema.as_ref()),
+                access,
+                emit,
+            )
             .await?;
         drop(client);
         outcome.input_tokens += cache.viewer.input;
@@ -451,7 +480,13 @@ mod tests {
         assert_eq!(params["dynamicTools"], json!([]));
         assert_eq!(params["developerInstructions"], "岗位说明");
         assert_eq!(params["model"], "fixture");
-        let request = study_params("thread", Some("high"), "材料".into());
+        let request = study_params(
+            "thread",
+            Some("high"),
+            "材料".into(),
+            object_schema(Some("fixture")).as_ref(),
+        );
+        assert!(request["outputSchema"].is_null());
         assert_eq!(request["threadId"], "thread");
         assert_eq!(request["effort"], "high");
         assert_eq!(
@@ -460,6 +495,13 @@ mod tests {
                 "type":"text", "text":format!("材料{JSON_ONLY}"), "text_elements":[]
             }])
         );
+    }
+
+    #[test]
+    fn deepseek_study_constrains_generation_to_one_object() {
+        let schema = object_schema(Some("deepseek-v4.1-flash"));
+        let request = study_params("thread", Some("medium"), "材料".into(), schema.as_ref());
+        assert_eq!(request["outputSchema"], json!({"type":"object"}));
     }
 
     #[test]
