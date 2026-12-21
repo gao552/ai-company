@@ -7,6 +7,10 @@ import training
 import research
 
 
+APPROACH = dict(capabilities="可读取文本", method="对照原文归纳", feedback="仅研究资料，拟回读核对",
+                limits="尚未实测")
+
+
 def fixture_doc(url, limit):
     assert url.startswith("https://example.org/")
     data = ("<title>资料 " + url[-1] + "</title><p>岗位说明和练习案例</p>").encode()
@@ -17,7 +21,7 @@ def choose(material):
     count = len(material["sources"])
     if count < 2:
         return dict(action="fetch", goal=1, url=f"https://example.org/{count+1}")
-    return dict(action="finish", goal=1, conclusion="结合资料理解岗位职责", sources=[1, 2])
+    return dict(action="finish", goal=1, conclusion="结合资料理解岗位职责", sources=[1, 2], approach=APPROACH)
 
 
 def lesson(exe, env, stop, instruction, material):

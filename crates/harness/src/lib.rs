@@ -77,6 +77,7 @@ impl Harness {
                     | "edit_file"
                     | "read_file"
                     | "search_files"
+                    | "view_image"
                     | "shell"
                     | "run_python"
             ),

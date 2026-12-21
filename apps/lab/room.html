@@ -457,7 +457,12 @@ function drawTraining(records,jobs){
    '<div class="actions">'+(!l||l.finished||l.used<l.limit?button('fulfill',t.state==='paused'?'继续培训':'重试'):'')+
    (l&&!t.employment?button('extend',l.finished?'追加预算并复习':'追加轮次并继续'):'')+
    (l?.finished&&!t.employment&&l.used<l.limit?button('revisit','继续研究'):'')+'</div>':'';
-  const details=book?info(book.purpose)+info(book.concepts)+book.standards.map((c,i)=>
+  const method=book?.approach;
+  const approach=method?'<div class="task"><b>个人工作方法</b>'+
+   info('自身能力　'+method.capabilities+'\n方法与条件　'+method.method+'\n观察与调整　'+method.feedback+'\n局限与需求　'+method.limits)+
+   info(method.basis+(method.practices.length?' · 练习 '+method.practices.join('、'):''))+
+   (method.reuse||[]).map(f=>info('可复用文件　练习 '+f.practice+' · '+f.path)).join('')+'</div>':'';
+  const details=book?info(book.purpose)+info(book.concepts)+approach+book.standards.map((c,i)=>
    '<div class="task"><b>'+esc(c.name)+' · 条目 '+esc(c.source)+'</b>'+info('好例　'+c.good+'\n差例　'+c.bad+'\n检查　'+c.check)+'</div>').join(''):'';
   const sources=(t.sources||[]).map(d=>!d.url?info(d.id+'　'+d.title+'（自主归纳）'):'<p><a target="_blank" rel="noreferrer noopener" href="'+esc(d.url)+'">'+esc(d.id)+'　'+esc(d.title)+'</a></p>').join('');
   const reviewItem=(title,v)=>'<div class="task"><b>'+esc(title)+(v?.grade?' · '+esc(v.grade):'')+'</b>'+
@@ -468,6 +473,7 @@ function drawTraining(records,jobs){
    (j.self_review||[]).map((v,i)=>reviewItem(typeof v==='string'?'岗位参考':book?.standards[i]?.name,v)).join('')+'</details>').join(''):'';
   return '<div class="card"><div class="between"><h2>'+esc(t.title)+'</h2><span class="label">'+label+'</span></div>'+
    (active?'':info(t.stage+' · '+(state.people[t.actor]?.name||'所有者')+'正在等待到岗'))+
+   (l?.resource?info('学员申请资源　'+l.resource):'')+
    (resumable?runtimePicker(t.id,t.title,true):'')+
    '<small>第 '+t.attempt+' 次培训'+(t.harness?' · '+runtimeName(t.harness):'')+'</small>'+
    graph+(sources||book?'<details data-key="'+t.id+'"><summary>学习资料与岗位手册</summary>'+sources+details+'</details>':'')+reviews+

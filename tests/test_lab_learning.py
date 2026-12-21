@@ -16,7 +16,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
-from lab_setup import fixture_doc, lesson, prepare_company
+from lab_setup import APPROACH, fixture_doc, lesson, prepare_company
 from company import save_json, read_json
 import learning
 import research
@@ -161,12 +161,12 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(fetches, ["https://ref.test/a", "https://ref.test/b"])
             self.assertEqual(len(resumed.sources), 1)
             with self.assertRaisesRegex(learning.InvalidAction, "两份"):
-                resumed.apply(dict(action="finish", conclusion="同一资料", sources=[1, 1]))
+                resumed.apply(dict(action="finish", conclusion="同一资料", sources=[1, 1], approach=APPROACH))
             self.assertFalse(resumed.state["finished"])
             self.assertFalse(resumed.state["revisions"])
             with patch.object(research, "download", fixture_doc):
                 resumed.apply(dict(action="fetch", url="https://example.org/2"))
-            result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[2]))
+            result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[2], approach=APPROACH))
             self.assertEqual(result["goals"][1]["conclusion"], "可复用的结论")
             self.assertEqual(result["goals"][1]["sources"], [1])
             self.assertEqual([s["id"] for s in result["sources"]], [2, 1])
@@ -204,6 +204,86 @@ class GraphTests(unittest.TestCase):
             with self.assertRaises(learning.InvalidAction):
                 resumed.apply(dict(action="practice", goal=1, tool=tool, purpose="测试", args=args))
         self.assertFalse((self.root / "escape").exists())
+
+    def test_environment_and_resource_pause_follow_current_runtime(self):
+        with patch.dict(os.environ, RUNTIME_HARNESS="codex", RUNTIME_CODEX_MODEL="test-codex",
+                        RUNTIME_MODEL_KEY="private-token", RUNTIME_CODEX_HOME="private-path"):
+            session = self.open()
+        context = session.context()
+        self.assertEqual(context["environment"]["model"], "test-codex")
+        self.assertNotIn("private-", json.dumps(context))
+        self.assertNotIn("shell", context["tools"])
+        self.assertIn("view_image", context["tools"])
+        with self.assertRaises(learning.Paused):
+            session.run(lambda *_: dict(action="pause", reason="缺少环境", resource="需要隔离命令练习"))
+        self.assertEqual(self.progress["learning"]["resource"], "需要隔离命令练习")
+        resumed = learning.Learning(self.root, self.request, self.role, None,
+                                    dict(RUNTIME_HARNESS="dsh", RUNTIME_SANDBOX_IMAGE="test"), session.commit)
+        self.assertEqual(resumed.context()["environment"]["harness"], "dsh")
+        self.assertIn("shell", resumed.context()["tools"])
+        self.assertEqual(resumed.context()["last"]["resource"], "需要隔离命令练习")
+        with self.assertRaises(learning.Paused):
+            resumed.run(lambda *_: dict(action="pause", reason="自行继续研究"))
+        self.assertNotIn("resource", self.progress["learning"])
+
+    def test_visual_feedback_and_reusable_snapshot(self):
+        exe = room.build_server()
+        session = self.open(exe=exe)
+        path = "test.svg"
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="8" height="8"/></svg>'
+        steps = iter([dict(action="practice", tool="write_file", purpose="制作样本", args=dict(path=path, content=svg)),
+                      dict(action="practice", tool="view_image", purpose="观察局部", args=dict(path=path, crop="0,0,8,8"))])
+        session.state["limit"] = 2
+        with self.assertRaises(learning.TurnLimit):
+            session.run(lambda *_: next(steps))
+        resumed = self.open(budget=8, exe=exe)
+        context = resumed.context()
+        self.assertEqual(context["last"]["result"]["preview_width"], 8)
+        self.assertNotIn("base64", resumed.path.read_text(encoding="utf-8"))
+        self.assertFalse(training.StudyWindow(self.request).eligible(context))
+        messages = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                messages.extend(json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"])
+                answer = json.dumps(dict(action="inspect", practice=2))
+                data = json.dumps({"choices":[{"message":{"content":answer},"finish_reason":"stop"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        gateway = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        env = dict(os.environ, RUNTIME_HARNESS="off", RUNTIME_MODEL="test",
+                   RUNTIME_MODEL_URL=f"http://127.0.0.1:{gateway.server_port}/", RUNTIME_MODEL_KEY="")
+        reply = training.model_turn(exe, env, threading.Event(), learning.OPERATIONS, context)
+        self.assertNotIn(context["_png"], messages[1]["content"])
+        self.assertEqual(messages[2]["content"][0]["image_url"]["url"], "data:image/png;base64,"+context["_png"])
+        resumed.state["last"] = resumed.apply(reply["answer"])
+        self.assertEqual(resumed.context()["_png"], context["_png"])
+        with patch.object(research, "download", fixture_doc):
+            for suffix in "12":
+                resumed.apply(dict(action="fetch", url="https://example.org/" + suffix))
+        finish = dict(action="finish", conclusion="归纳", sources=[1, 2], practices=[2])
+        with self.assertRaisesRegex(learning.InvalidAction, "approach"):
+            resumed.apply(finish)
+        for ref in [dict(practice=1, path=path), dict(practice=2, path="../unknown")]:
+            with self.assertRaises(learning.InvalidAction):
+                resumed.apply(dict(finish, approach=dict(APPROACH, reuse=[ref])))
+        self.assertFalse(resumed.state["finished"])
+        approach = dict(APPROACH, feedback="局部预览呈黑色", reuse=[dict(practice=2, path=path)])
+        docs = resumed.run(lambda *_: dict(finish, approach=approach))
+        self.assertEqual(docs["approach"], dict(approach, practices=[2]))
+        self.assertNotIn(context["_png"], json.dumps(docs))
+        book = training.build_handbook(self.role, docs, lambda i, m: lesson(None, {}, None, i, m)["answer"], {}.update)
+        self.assertEqual(book["approach"]["reuse"], approach["reuse"])
+        self.assertEqual(book["approach"]["practices"], [2])
 
     def test_search_reuse_block_repetition_and_no_fake_evidence(self):
         session = self.open()
@@ -358,7 +438,7 @@ class GraphTests(unittest.TestCase):
             study.apply(dict(action="note", goal=i+2, conclusion=f"结论{i}", sources=[2], complete=i > 0))
         with patch.object(learning, "practice", return_value=({}, {"content":"练习私有输出"})):
             study.apply(dict(action="practice", tool="list_files", purpose="检索练习"))
-        result = study.run(lambda *_: dict(action="finish", sources=[1, 2, 3],
+        result = study.run(lambda *_: dict(action="finish", sources=[1, 2, 3], approach=APPROACH,
                                           conclusion=conclusion, practices=[1]))
         data = json.dumps(result, ensure_ascii=False)
         self.assertEqual(data.count(conclusion), 1)
@@ -378,8 +458,8 @@ class GraphTests(unittest.TestCase):
             study.apply(dict(action="fetch", url="https://example.org/1"))
             study.apply(dict(action="note", goal=1, conclusion="旧结论", sources=[1], complete=False))
             study.apply(dict(action="fetch", url="https://example.org/2"))
-        steps = iter([dict(action="finish", conclusion="暂缺", sources=[2]),
-                      dict(action="finish", conclusion="已补齐", sources=[1, 2])])
+        steps = iter([dict(action="finish", conclusion="暂缺", sources=[2], approach=APPROACH),
+                      dict(action="finish", conclusion="已补齐", sources=[1, 2], approach=APPROACH)])
         seen = []
 
         def ask(_, material):
@@ -410,7 +490,7 @@ class GraphTests(unittest.TestCase):
         study.apply(dict(action="note", goal=2, conclusion="长"*3000, sources=[3], complete=True))
         study.apply(dict(action="discover", title="短记录", relation="补充"))
         study.apply(dict(action="note", goal=3, conclusion="短结论", sources=[2], complete=True))
-        action = dict(action="finish", conclusion="总述", sources=[1])
+        action = dict(action="finish", conclusion="总述", sources=[1], approach=APPROACH)
         with patch.object(learning, "MAX_READINGS_CHARS", 1024):
             with self.assertRaisesRegex(learning.InvalidAction, "include_goals"):
                 study.apply(action)
@@ -542,6 +622,8 @@ class RecruitmentTrainingTests(unittest.TestCase):
                 self.assertEqual(record["handbook"]["concepts"], "协作与验收·记录员")
                 self.assertFalse({"exam", "score"}.intersection(record))
                 worker = record["employment"]
+                approach = lab.query(f"SELECT handbook->'approach' FROM current_handbooks WHERE employment_id='{worker}'")
+                self.assertEqual(approach, dict(APPROACH, practices=[], basis="未引用练习，方法待验证"))
                 self.assertEqual(result["people"][worker]["dept"], req["dept"])
                 self.assertNotIn(worker, [member["employee"] for member in result["team"]["members"]])
                 self.assertTrue(all(r["responsibilities"]=="核对决定" and r["skills_required"]=="归纳" for r in seen))

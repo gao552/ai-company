@@ -57,13 +57,16 @@ async fn main() -> Result<()> {
     if args == ["training-turn"] {
         let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
         let model = runtime::Settings::load()?.context("training model unavailable")?;
-        let images: Vec<_> = input["jpeg"]
-            .as_str()
-            .map(|jpeg| ai_company_harness::runtime::RuntimeImage {
-                mime_type: "image/jpeg".to_string(),
-                base64_data: jpeg.to_string(),
-            })
+        let images: Vec<_> = ["jpeg", "png"]
             .into_iter()
+            .filter_map(|kind| {
+                input[kind]
+                    .as_str()
+                    .map(|data| ai_company_harness::runtime::RuntimeImage {
+                        mime_type: format!("image/{kind}"),
+                        base64_data: data.to_string(),
+                    })
+            })
             .collect();
         let answer = model
             .assess(
