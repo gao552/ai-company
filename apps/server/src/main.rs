@@ -665,6 +665,7 @@ async fn main() -> Result<()> {
         Database::connect(&config.database_url, config.database_max_connections)
             .await
             .context("failed to connect to PostgreSQL")?
+            .with_training_root(std::env::var_os("AI_COMPANY_TRAINING_ROOT").map(Into::into))
             .with_output_store(Arc::new(runtime::Workspace)),
     );
 
@@ -692,7 +693,7 @@ async fn main() -> Result<()> {
     }
 
     match args.as_slice() {
-        [] => {}
+        [] => database.import_training(None).await,
         [cmd] if cmd == "seed-demo" => return demo::seed(&database).await,
         [cmd, name] if cmd == "init-owner" && !name.trim().is_empty() => {
             println!(

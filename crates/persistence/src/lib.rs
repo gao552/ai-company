@@ -16,6 +16,7 @@ mod input_transfer;
 mod inspection;
 mod inspection_access;
 mod iteration;
+mod knowledge;
 mod material;
 mod meeting;
 mod memory;
@@ -28,6 +29,7 @@ mod runtime;
 mod support;
 mod task;
 mod team_memory;
+mod training;
 mod work_profile;
 
 pub use repository::PgOrganization;
@@ -41,6 +43,7 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
+    training_root: Option<std::path::PathBuf>,
     occupied: operations::Occupied,
     outputs: Option<std::sync::Arc<dyn ai_company_application::delivery::OutputStore>>,
 }
@@ -55,8 +58,14 @@ impl Database {
         Ok(Self {
             pool,
             outputs: None,
+            training_root: None,
             occupied: Default::default(),
         })
+    }
+
+    pub fn with_training_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.training_root = root;
+        self
     }
 
     pub fn with_output_store(

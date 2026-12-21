@@ -281,6 +281,9 @@ impl Settings {
             system.push_str(&ai_company_application::action::inspection_guide(job));
             system.push_str(&ai_company_application::action::handoff_guide(job));
             system.push_str(&ai_company_application::action::people_guide(&actions));
+            if actions.contains(&"knowledge") {
+                system.push_str(ai_company_application::knowledge::GUIDE);
+            }
             system.push_str(&format!(
                 " my_profile 是你的任职、岗位职责和个人工作偏好，均不改变授权。可选操作 {}。",
                 actions.join("、")

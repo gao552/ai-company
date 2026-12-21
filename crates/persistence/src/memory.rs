@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 impl Database {
     // Hold the employment stable until this operation commits, including reads.
-    async fn memory_tx(&self, actor: EmploymentId) -> Result<(Transaction<'_, Postgres>, Uuid)> {
+    pub(super) async fn memory_tx(
+        &self,
+        actor: EmploymentId,
+    ) -> Result<(Transaction<'_, Postgres>, Uuid)> {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let owner = sqlx::query_scalar(
             "SELECT agent_id FROM employments WHERE id=$1 AND status='active' FOR SHARE",
@@ -104,7 +107,7 @@ impl MemoryStore for Database {
         q.push_bind(owner);
         match query {
             Lookup::Revision(id) => {
-                q.push(" AND status <> 'forgotten' AND id=")
+                q.push(" AND title IS NULL AND status <> 'forgotten' AND id=")
                     .push_bind(id.into_uuid());
             }
             Lookup::Current(layer, key) => {
@@ -159,7 +162,7 @@ impl MemoryStore for Database {
         };
         let changed = sqlx::query(
             "UPDATE memory_entries SET status=$3
-            WHERE agent_id=$1 AND id=$2 AND status='active'",
+            WHERE agent_id=$1 AND id=$2 AND status='active' AND title IS NULL",
         )
         .bind(owner)
         .bind(id.into_uuid())

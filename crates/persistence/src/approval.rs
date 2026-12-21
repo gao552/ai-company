@@ -51,6 +51,8 @@ impl ApprovalRepository for PgOrganization<'_> {
         // 组织变更在保存点内执行，失败时回滚业务数据，外层仍可写入失败事件。
         let child = PgOrganization {
             company: self.company.clone(),
+            db: self.db.clone(),
+            fulfilled: None,
             tx: self.tx.begin().await.map_err(db_error)?,
         };
         execution.run(child).await

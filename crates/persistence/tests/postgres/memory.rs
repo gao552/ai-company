@@ -157,3 +157,152 @@ async fn private_memory_lifecycle() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn knowledge_import_preserves_training_evidence_and_employee_edits() {
+    use ai_company_application::knowledge::KnowledgeStore;
+    use serde_json::{json, Value};
+    use std::fs;
+    use uuid::Uuid;
+    async fn check(db: &Database) {
+        let request = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("knowledge-{request}"));
+        let dir = root.join(request.to_string());
+        let db = db.clone().with_training_root(Some(root.clone()));
+        let (org, seat, boss) = setup(&db).await;
+        let role = org.create_position("美术", vec![]).await.unwrap();
+        let job = Assignment {
+            manager_id: Some(boss),
+            ..seat
+        };
+        let (_, staff) = org
+            .hire(
+                profile("同名"),
+                Assignment {
+                    position_id: role.id,
+                    ..job
+                },
+            )
+            .await
+            .unwrap();
+        let (_, other) = org.hire(profile("同名"), job).await.unwrap();
+        let id = staff.snapshot().id;
+        let other = other.snapshot().id;
+        sqlx::query("INSERT INTO hiring_requests(id,requester_employment_id,role_title,skills_required,reason,status)
+                     VALUES($1,$2,'美术','灯光','业务需要','pending')")
+            .bind(request).bind(boss.into_uuid()).execute(db.pool()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO role_training(request_id,position_id,employment_id,completed_at,handbook)
+                     VALUES($1,$2,$3,now(),$4)",
+        )
+        .bind(request)
+        .bind(role.id.into_uuid())
+        .bind(id.into_uuid())
+        .bind(json!({"standards":[{},{},{}]}))
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let search = json!({"op":"search"});
+        let run = async |employee, cmd: Value| {
+            db.knowledge(employee, &serde_json::from_value(cmd).unwrap())
+                .await
+        };
+        let me = async |cmd: Value| run(id, cmd).await.unwrap();
+        let digest = "a".repeat(64);
+        let receipt = format!("{}.json", "b".repeat(64));
+        let snapshot = format!("{}.json", "c".repeat(64));
+        let graph = json!({"schema":1,"request":request,"finished":true,
+            "goals":[{"id":1,"title":"夜景","complete":true,"conclusion":"检查道路","sources":[1],"practices":[1]},
+                     {"id":2,"title":"反射","complete":false,"conclusion":"","sources":[],"practices":[]}],
+            "edges":[{"goal":1,"target":2,"relation":"反光影响通行"}],
+            "sources":[{"id":1,"title":"原文","sha256":digest}],
+            "practices":[{"id":1,"purpose":"渲染","receipt":receipt,"snapshot":snapshot}],
+            "revisions":[{"id":1,"conclusion":"旧结论"}]});
+        fs::create_dir_all(dir.join("materials")).unwrap();
+        fs::create_dir(dir.join("practice")).unwrap();
+        fs::write(dir.join("graph.json"), graph.to_string()).unwrap();
+        fs::write(
+            dir.join("materials").join(format!("{digest}.json")),
+            json!({"text":"原文内容"}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("materials").join(format!("{digest}.bin")), b"ABC").unwrap();
+        fs::write(dir.join("practice").join(receipt), r#"{"result":"通过"}"#).unwrap();
+        fs::write(dir.join("practice").join(snapshot), r#"{"a":"练习成果"}"#).unwrap();
+        db.import_training(None).await;
+        assert_eq!(me(search.clone()).await["items"], json!([]));
+        sqlx::query("UPDATE hiring_requests SET status='fulfilled',version=version+1 WHERE id=$1")
+            .bind(request)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let mut wrong = graph.clone();
+        wrong["request"] = json!(Uuid::new_v4());
+        fs::write(dir.join("graph.json"), wrong.to_string()).unwrap();
+        db.import_training(None).await;
+        assert_eq!(me(search.clone()).await["items"], json!([]));
+        fs::write(dir.join("graph.json"), graph.to_string()).unwrap();
+        tokio::join!(db.import_training(None), db.import_training(Some(request)));
+        let found = me(search.clone()).await;
+        let items = found["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        let key = &items.iter().find(|n| n["kind"] == "knowledge").unwrap()["id"];
+        let open = &items.iter().find(|n| n["title"] == "反射").unwrap()["id"];
+        let unresolved = me(json!({"op":"read_knowledge","id":open})).await;
+        assert!(unresolved["content"].as_str().unwrap().contains("尚未解决"));
+        assert_eq!(
+            unresolved["links"]["items"][0]["description"],
+            "反光影响通行"
+        );
+        assert_eq!(
+            run(other, search.clone()).await.unwrap()["items"],
+            json!([])
+        );
+        let read = json!({"op":"read_knowledge","id":key});
+        let conclusion = me(read.clone()).await;
+        assert_eq!(conclusion["evidence"].as_array().unwrap().len(), 3);
+        let hit = me(json!({"op":"search","query":"原文"})).await;
+        assert_eq!(hit["items"], json!([]));
+        assert_eq!(hit["evidence"]["items"][0]["kind"], "material");
+        assert_eq!(
+            run(other, json!({"op":"search","query":"原文"}))
+                .await
+                .unwrap()["evidence"]["items"],
+            json!([])
+        );
+        let records = me(json!({"op":"list_evidence","request":request})).await;
+        let record = |kind: &str| {
+            records["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["kind"] == kind)
+                .unwrap()["record"]
+                .clone()
+        };
+        for (kind, part, expected) in [
+            ("practice", "receipt", "通过"),
+            ("practice", "snapshot", "练习成果"),
+            ("material", "text", "原文内容"),
+            ("material", "original", "414243"),
+            ("revision", "metadata", "旧结论"),
+        ] {
+            let cmd = json!({"op":"read_evidence","record":record(kind),"part":part});
+            assert!(me(cmd.clone()).await.to_string().contains(expected));
+            assert!(run(other, cmd).await.is_err());
+        }
+        me(json!({"op":"revise_knowledge","id":key,"title":"照明","content":"个人新结论","expected":1})).await;
+        me(json!({"op":"attach_evidence","id":key,"record":record("handbook"),"expected":2})).await;
+        db.import_training(None).await;
+        let current = me(read).await;
+        assert_eq!(current["content"], "个人新结论");
+        assert_eq!(current["evidence"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            me(json!({"op":"read_knowledge","id":key,"version":1})).await["evidence"],
+            conclusion["evidence"]
+        );
+        assert_eq!(me(search).await["items"].as_array().unwrap().len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+    with_db(check).await;
+}

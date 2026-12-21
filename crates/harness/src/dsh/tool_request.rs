@@ -119,6 +119,7 @@ fn parse_tagged(text: &str) -> Option<Value> {
                 "materials",
                 "progress",
             ],
+            Some("knowledge") => &["action", "request", "memo", "progress"],
             Some("request_help" | "request_input") => &["action", "request", "progress"],
             Some("forward_inputs") => &["action", "task_id", "inputs", "progress"],
             Some("show_progress") => &["action", "outputs", "progress"],

@@ -1142,3 +1142,105 @@ async fn founding_is_owner_only_atomic_and_gates_opening() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn knowledge_nodes_keep_their_links_and_history_across_rehire() {
+    use super::employees::{profile, setup};
+    use ai_company_application::{employee::EmployeeCredentialStore, organization::Assignment};
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let job = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (agent, first) = org.hire(profile("员工"), job).await.unwrap();
+        let id = first.snapshot().id;
+        let owner = org.company().await.unwrap().owner_id;
+        let client = async |employee| Client {
+            app: ai_company_api::employee_tools(Arc::new(db.clone())),
+            token: db
+                .issue_employee_token(owner, employee, 3600)
+                .await
+                .unwrap(),
+        };
+        let me = client(id).await;
+        let other = client(boss).await;
+        let path = "/employee/v1/knowledge";
+        let post = async |data| me.post(path, "", data).await;
+        let create = json!({"op":"save_knowledge","title":"反射","content":"尚待验证"});
+        let node = post(create.clone()).await;
+        let key = &node["id"];
+        let read = json!({"op":"read_knowledge","id":key});
+        assert_eq!(post(read.clone()).await["links"]["items"], json!([]));
+        other
+            .request("POST", path, "", None, read.clone(), 422)
+            .await;
+        let mut forged = create;
+        forged["agent_id"] = json!(agent.id.into_uuid());
+        me.request("POST", path, "", None, forged, 422).await;
+
+        let a = post(json!({"op":"create_topic","title":"照明"})).await;
+        let b = post(json!({"op":"create_topic","title":"材质"})).await;
+        let link = |source: &Value, target: &Value| json!({"op":"link_knowledge","source":source["id"],"target":target["id"],"relation":"contains"});
+        post(link(&a, &b)).await;
+        post(link(&a, &node)).await;
+        post(link(&b, &node)).await;
+        let outsider = other
+            .post(path, "", json!({"op":"create_topic","title":"外部"}))
+            .await;
+        me.request("POST", path, "", None, link(&a, &outsider), 422)
+            .await;
+        let edit = json!({"op":"revise_knowledge","id":key,"expected":1,"title":"湿地反光","content":"观察台阶"});
+        let mut invalid = edit.clone();
+        invalid["evidence"] = json!([uuid::Uuid::new_v4()]);
+        me.request("POST", path, "", None, invalid, 422).await;
+        assert_eq!(post(edit.clone()).await["version"], 2);
+        me.request("POST", path, "", None, edit, 409).await;
+        let current = post(read.clone()).await;
+        assert_eq!(current["links"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            post(json!({"op":"read_knowledge","id":b["id"]})).await["links"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["target"] == *key)
+                .unwrap()["title"],
+            "湿地反光"
+        );
+        let mut unlink = link(&a, &node);
+        unlink["op"] = json!("unlink_knowledge");
+        post(unlink).await;
+        assert_eq!(
+            post(read.clone()).await["links"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        org.end_employment(id, 1).await.unwrap();
+        let back = client(org.rehire(agent.id, job).await.unwrap().snapshot().id).await;
+        me.request("POST", path, "", None, read, 401).await;
+        let search = json!({"op":"search","query":"台阶"});
+        assert_eq!(
+            back.post(path, "", search.clone()).await["items"][0]["id"],
+            *key
+        );
+        back.post(
+            path,
+            "",
+            json!({"op":"archive_knowledge","id":key,"expected":2}),
+        )
+        .await;
+        assert_eq!(back.post(path, "", search).await["items"], json!([]));
+        assert_eq!(
+            back.post(
+                path,
+                "",
+                json!({"op":"read_knowledge","id":key,"version":1})
+            )
+            .await["content"],
+            "尚待验证"
+        );
+    }
+    with_db(check).await;
+}

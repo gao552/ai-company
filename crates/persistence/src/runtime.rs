@@ -726,7 +726,7 @@ impl Database {
             Outcome::Failed => "failed",
         };
         sqlx::query(
-            "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,team_lookup=NULL,
+            "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,team_lookup=NULL,knowledge_result=NULL,
             input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session),
             reviewed_conditions=$9,handoff_draft=NULL,handoff_waiting=false,handoff_versions=$10
             FROM scoped_runtime_jobs s WHERE s.id=j.id
@@ -855,6 +855,7 @@ impl Database {
                 AND EXISTS(SELECT FROM tasks WHERE id=j.task_id AND autonomous))
             THEN jsonb_build_object(
               'my_profile',wp.profile,
+              'knowledge',saved.knowledge_result,
               'project',(SELECT jsonb_build_object('id',s.project_id,'name',project.name,'lead',project.lead,
                  'policy',(SELECT to_jsonb(pol)-'project_id' FROM project_policies pol WHERE pol.project_id=s.project_id),
                  'conditions',CASE WHEN j.purpose IN ('unblock','integrate') THEN task_review_conditions(j.task_id,$4) END,

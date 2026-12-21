@@ -10,6 +10,7 @@ pub mod document;
 pub mod employee;
 pub mod health;
 pub mod inspection;
+pub mod knowledge;
 pub mod material;
 pub mod meeting;
 pub mod memory;
@@ -20,6 +21,7 @@ pub mod project;
 pub mod request;
 pub mod runtime;
 pub mod task;
+pub mod training_archive;
 pub mod work_profile;
 
 pub use health::{HealthError, HealthProbe};

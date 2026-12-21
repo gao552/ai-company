@@ -122,7 +122,8 @@ pub(super) async fn coordinate(
         || matches!(
             command,
             Some(
-                Coordination::RequestInput { .. }
+                Coordination::Knowledge { .. }
+                    | Coordination::RequestInput { .. }
                     | Coordination::ShowProgress { .. }
                     | Coordination::RequestInspection { .. }
                     | Coordination::ListInspections { .. }
@@ -151,6 +152,14 @@ pub(super) async fn coordinate(
         )
     };
     match command {
+        Some(Coordination::Knowledge {
+            request,
+            memo,
+            progress,
+        }) => {
+            crate::knowledge::coordinate(db, tx, job, &request, memo).await?;
+            resume(tx, job.id, &progress).await
+        }
         Some(
             ref cmd @ (Coordination::ShowProgress { ref progress, .. }
             | Coordination::RequestInspection { ref progress, .. }

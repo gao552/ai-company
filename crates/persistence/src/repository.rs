@@ -16,6 +16,8 @@ use crate::Database;
 pub struct PgOrganization<'db> {
     pub(super) tx: Transaction<'db, Postgres>,
     pub(super) company: Option<Company>,
+    pub(super) db: Database,
+    pub(super) fulfilled: Option<Uuid>,
 }
 
 pub(super) fn db_error(error: sqlx::Error) -> StoreError {
@@ -159,7 +161,12 @@ impl OrganizationStore for Database {
             .map_err(db_error)?
             .map(read_company)
             .transpose()?;
-        Ok(PgOrganization { tx, company })
+        Ok(PgOrganization {
+            tx,
+            company,
+            db: self.clone(),
+            fulfilled: None,
+        })
     }
 }
 
@@ -738,11 +745,26 @@ impl OrganizationTransaction for PgOrganization<'_> {
         ai_company_application::employee::HiringRequest,
         ai_company_application::employee::EmployeeToolError,
     > {
-        crate::employee::resolve_hiring_in_tx(&mut self.tx, owner, id, expected, status, request_id)
-            .await
+        let result = crate::employee::resolve_hiring_in_tx(
+            &mut self.tx,
+            owner,
+            id,
+            expected,
+            status,
+            request_id,
+        )
+        .await?;
+        if status == ai_company_application::employee::HiringRequestStatus::Fulfilled {
+            self.fulfilled = Some(id);
+        }
+        Ok(result)
     }
     async fn commit(self) -> StoreResult<()> {
-        self.tx.commit().await.map_err(db_error)
+        self.tx.commit().await.map_err(db_error)?;
+        if let Some(id) = self.fulfilled {
+            self.db.import_training(Some(id)).await;
+        }
+        Ok(())
     }
     async fn rollback(self) -> StoreResult<()> {
         self.tx.rollback().await.map_err(db_error)

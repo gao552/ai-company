@@ -468,6 +468,9 @@ impl HiringRequestStore for Database {
         let updated =
             resolve_hiring_in_tx(&mut tx, owner, id, expected, status, Uuid::new_v4()).await?;
         tx.commit().await.map_err(db_error)?;
+        if status == HiringRequestStatus::Fulfilled {
+            self.import_training(Some(id)).await;
+        }
         Ok(updated)
     }
 }

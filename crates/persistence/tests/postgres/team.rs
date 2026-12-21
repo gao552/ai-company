@@ -427,3 +427,38 @@ async fn team_review_can_skip_notes_then_recall_the_actual_delivery() {
     }
     with_db(check).await;
 }
+
+#[tokio::test]
+async fn knowledge_action_returns_a_private_single_turn_result() {
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let (pm, lead) = org
+            .hire(
+                profile("负责人"),
+                Assignment {
+                    manager_id: Some(boss),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let plan = project_plan(db, lead.snapshot().id, &[]).await;
+        let save = json!({"action":"knowledge","memo":"私有草稿","request":{"op":"save_knowledge","title":"夜灯","content":"私有提醒"}});
+        let job = coordinate(db, pm.id, &plan, save).await;
+        let key = &job.coordination.as_ref().unwrap()["knowledge"]["id"];
+        assert!(key.is_string());
+        let read = json!({"action":"knowledge","request":{"op":"read_knowledge","id":key}});
+        let job = coordinate(db, pm.id, &job, read).await;
+        let private = &job.coordination.as_ref().unwrap()["knowledge"];
+        assert_eq!(private["memo"], "私有草稿");
+        assert_eq!(private["recent"][0]["id"], *key);
+        assert!(!private["recent"].to_string().contains("私有提醒"));
+        assert_eq!(
+            job.coordination.as_ref().unwrap()["knowledge"]["content"],
+            "私有提醒"
+        );
+        let job = coordinate(db, pm.id, &job, json!({"action":"recall_team"})).await;
+        assert!(job.coordination.as_ref().unwrap()["knowledge"].is_null());
+    }
+    with_db(check).await;
+}

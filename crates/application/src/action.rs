@@ -65,6 +65,11 @@ pub enum GoalSource {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Coordination {
+    Knowledge {
+        request: crate::knowledge::Knowledge,
+        memo: Option<String>,
+        progress: String,
+    },
     ShowProgress {
         outputs: crate::delivery::Outputs,
         progress: String,
@@ -198,6 +203,7 @@ fn team_purpose(purpose: &str) -> bool {
     matches!(purpose, "plan" | "review" | "integrate" | "unblock")
 }
 
+const KNOWLEDGE: &str = "knowledge";
 const UPDATE_INTRODUCTION: &str = "update_introduction";
 const RECALL_TEAM: &str = "recall_team";
 const REMEMBER_COLLEAGUE: &str = "remember_colleague";
@@ -209,6 +215,7 @@ const INSPECT_WORK: &str = "inspect_work";
 const LIST_INSPECTIONS: &str = "list_inspections";
 const INSPECTION_FEEDBACK: &str = "inspection_feedback";
 pub const STANDALONE_ACTIONS: &[&str] = &[
+    KNOWLEDGE,
     UPDATE_INTRODUCTION,
     RECALL_TEAM,
     REMEMBER_COLLEAGUE,
@@ -316,6 +323,18 @@ impl Coordination {
             return None;
         }
         match &command {
+            Self::Knowledge {
+                request,
+                memo,
+                progress,
+            } if request.valid()
+                && valid(progress)
+                && memo
+                    .as_ref()
+                    .is_none_or(|m| !m.contains('\0') && m.chars().count() <= 800) =>
+            {
+                Some(command)
+            }
             Self::ShowProgress { outputs, progress }
                 if matches!(purpose, "execute" | "integrate")
                     && valid(progress)
@@ -530,6 +549,9 @@ pub fn available(job: &Job) -> Vec<&'static str> {
             }
             return actions;
         }
+        if matches!(job.purpose.as_str(), "agenda" | "execute") || team_purpose(&job.purpose) {
+            result.push(KNOWLEDGE);
+        }
         if job.purpose == "execute" || team_purpose(&job.purpose) {
             result.push(UPDATE_INTRODUCTION);
             if team_purpose(&job.purpose) && data["team"].is_object() {
@@ -695,6 +717,7 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                     | INSPECTION_FEEDBACK
                     | REQUEST_INPUT
                     | FORWARD_INPUTS
+                    | KNOWLEDGE
                     | UPDATE_INTRODUCTION
                     | RECALL_TEAM
                     | REMEMBER_COLLEAGUE

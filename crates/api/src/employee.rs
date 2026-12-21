@@ -15,6 +15,7 @@ use ai_company_application::{
         HiringRequestStatus, HiringRequestStore, RosterStore,
     },
     inspection::{InspectionStore, OpenInspection},
+    knowledge::{Knowledge, KnowledgeStore},
     material::{MaterialStore, Upload},
     meeting::{Booking, MeetingStore, Response as MeetingResponse},
     memory::{Draft as MemoryDraft, MemoryService, MemoryStore},
@@ -1027,6 +1028,14 @@ struct RetireMemoryBody {
     action: String,
 }
 
+async fn knowledge<S: KnowledgeStore>(
+    State(store): State<Arc<S>>,
+    Extension(p): Extension<EmployeePrincipal>,
+    Json(command): Json<Knowledge>,
+) -> Reply {
+    Ok(Json(store.knowledge(p.employment, &command).await?))
+}
+
 async fn query_memories<S: MemoryStore>(
     State(store): State<Arc<S>>,
     Extension(p): Extension<EmployeePrincipal>,
@@ -1284,6 +1293,7 @@ where
         + MeetingStore
         + MessageStore
         + DocumentStore
+        + KnowledgeStore
         + MemoryStore
         + 'static,
 {
@@ -1336,6 +1346,7 @@ where
         .route("/messages/{id}/ack", post(ack_message::<S>))
         .route("/documents", get(document_catalog::<S>))
         .route("/documents/{id}", get(read_document::<S>))
+        .route("/knowledge", post(knowledge::<S>))
         .route("/memories", get(query_memories::<S>).post(save_memory::<S>))
         .route("/memories/{id}", get(memory_revision::<S>))
         .route("/memories/{id}/retire", post(retire_memory::<S>))

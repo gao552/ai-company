@@ -309,6 +309,7 @@ class Lab(CompanyLifecycle):
             RUNTIME_THINKING="true",
             RUST_LOG="warn,company_lab=debug",
             NO_COLOR="1",
+            AI_COMPANY_TRAINING_ROOT=str(self.company_dir / "training"),
             AI_COMPANY_PROJECTS_ROOT=str(self.active_projects_root or self.projects_root()),
             AI_COMPANY_REPO_ROOT=str(project_dir / "repo"),
             AI_COMPANY_TEAM_WORKSPACE=str(project_dir / "repo") if self.project_id else "",

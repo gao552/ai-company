@@ -629,6 +629,15 @@ class RecruitmentTrainingTests(unittest.TestCase):
                 self.assertTrue(all(r["responsibilities"]=="核对决定" and r["skills_required"]=="归纳" for r in seen))
                 self.assertEqual(read_json(folder/"graph.json")["used"], 4)
                 self.assertEqual(len(list((folder/"materials").glob("*.bin"))), 2)
+                inherited = lab.query(f"""SELECT json_build_object(
+                    'imported', r.knowledge_imported_at IS NOT NULL,
+                    'conclusions', (SELECT count(*) FROM memory_entries m WHERE m.agent_id=e.agent_id
+                        AND m.layer='knowledge' AND m.content='结合资料理解岗位职责'),
+                    'materials', (SELECT count(*) FROM training_records s WHERE s.agent_id=e.agent_id
+                        AND s.request_id=r.request_id AND s.kind='material'))
+                    FROM role_training r JOIN employments e ON e.id=r.employment_id
+                    WHERE r.request_id='{key}' AND e.id='{worker}'""")
+                self.assertEqual(inherited, dict(imported=True, conclusions=1, materials=2))
             finally:
                 proceed.set()
                 lab.close()
