@@ -526,9 +526,13 @@ async fn employee_harness_round_trip() {
         lead.post(
             &format!("{sub}/review"),
             "",
-            json!({"expected":7,"decision":"approve"}),
+            json!({"expected":7,"decision":"approve","reason":"子任务已核对"}),
         )
         .await;
+        assert_eq!(
+            b.get(&format!("{sub}/history")).await[7]["note"],
+            "子任务已核对"
+        );
         lead.post(
             &format!("{root}/submit"),
             "",
@@ -539,10 +543,14 @@ async fn employee_harness_round_trip() {
             .post(
                 &format!("/owner/v1/tasks/{}/review", task["id"].as_str().unwrap()),
                 "",
-                json!({"expected":4,"decision":"approve"}),
+                json!({"expected":4,"decision":"approve","reason":"整体验收通过"}),
             )
             .await;
         assert_eq!(result["state"], "completed");
+        assert_eq!(
+            lead.get(&format!("{root}/history")).await[4]["note"],
+            "整体验收通过"
+        );
         let draft = json!({"role_title":"dev","skills_required":"Rust","reason":"help","responsibilities":"维护服务"});
         let req = || lead.post("/employee/v1/hiring-requests", "hire", draft.clone());
         assert_eq!(req().await, req().await);

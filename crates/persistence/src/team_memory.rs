@@ -81,20 +81,12 @@ pub(crate) async fn context(db: &Database, job: &Job) -> StoreResult<Option<Valu
                         SELECT jsonb_build_object('task_id',ev.task_id,'version',ev.version,
                             'objective',left(ev.snapshot->>'objective',120),'action',ev.action,
                             'author',ev.actor_employment,'occurred_at',ev.occurred_at,
-                            'feedback',CASE WHEN ev.action IN ('approve','return') THEN
-                                left(coalesce(nullif(ev.note,''),(
-                                    SELECT CASE WHEN r.progress IS JSON OBJECT THEN
-                                        CASE WHEN r.progress::jsonb->>'action'=ev.action THEN r.progress::jsonb->>'progress' END
-                                    END FROM runtime_jobs r WHERE r.task_id=ev.task_id AND r.task_version=ev.version-1
-                                        AND r.purpose='review' AND r.employment_id=ev.actor_employment
-                                        AND r.state='done' ORDER BY r.updated_at DESC LIMIT 1)),160) END,
-                            'submission_version',(SELECT max(v.version) FROM task_events v
-                                WHERE v.task_id=ev.task_id AND v.version<=ev.version
-                                  AND v.action='submit' AND v.actor_employment=p.id))
+                            'feedback',left(w.feedback,160),'submission_version',w.submission_version)
                         FROM tasks parent JOIN tasks t ON t.parent_id=parent.id
                         JOIN task_events ev ON ev.task_id=t.id
+                        LEFT JOIN work_records w ON w.id=ev.record_id AND w.kind=ev.action
                         WHERE parent.assignee=s.employment_id AND ev.snapshot->>'assignee'=p.id::text
-                          AND ev.action IN ('accept','submit','return','approve')
+                          AND (ev.action='accept' OR w.kind IN ('submit','return','approve'))
                           AND (t.project_id IS NULL OR EXISTS(
                               SELECT FROM active_project_members am WHERE am.project_id=t.project_id
                                 AND am.employee=s.employment_id AND am.support_until IS NULL

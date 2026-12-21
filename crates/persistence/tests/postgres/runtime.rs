@@ -224,7 +224,7 @@ async fn runtime_scopes_separate_execution_review_and_integration() {
                 .await
                 .is_err());
             db.enqueue(boss, Work::Review(id)).await.unwrap();
-            lead.change(id, 3, Approve).await.unwrap();
+            lead.change(id, 3, Approve(None)).await.unwrap();
         }
         assert!(db.next_job(a.id).await.unwrap().is_none());
         let id = db.enqueue(boss, Work::Integrate(main.id)).await.unwrap();
@@ -501,7 +501,7 @@ async fn shared_meeting_scoped_delegation_and_clean_execution() {
             svc.change(id, 2, Submit("正式成果".into())).await.unwrap();
             assert!(db.next_job(agent).await.unwrap().is_none());
             assert!(db.checkpoint(&resumed, &step).await.is_err());
-            lead.change(id, 3, Approve).await.unwrap();
+            lead.change(id, 3, Approve(None)).await.unwrap();
             db.enqueue(emp, Work::Reflect(id)).await.unwrap();
             let reflection = db.next_job(agent).await.unwrap().unwrap();
             assert!(reflection.prompt.contains("正式成果"));
@@ -805,7 +805,10 @@ async fn staffing_and_delivery_events() {
             )
             .await
             .unwrap();
-        owner.change(upstream, 3, Action::Approve).await.unwrap();
+        owner
+            .change(upstream, 3, Action::Approve(None))
+            .await
+            .unwrap();
         tick().await;
         tick().await;
         let final_copy = db.submission(Human(human), art, None).await.unwrap();
@@ -1135,7 +1138,9 @@ async fn reference_contracts_tiered_brief_and_bounded_rework_context() {
             )
             .await
             .unwrap();
-        lead.change(sub_art.id, 5, Action::Approve).await.unwrap();
+        lead.change(sub_art.id, 5, Action::Approve(None))
+            .await
+            .unwrap();
 
         db.enqueue(dev_emp, Work::Execute(sub_dev.id))
             .await

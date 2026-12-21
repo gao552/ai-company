@@ -878,7 +878,7 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
                 .submit(task, 2, "已完成".into(), outputs())
                 .await
                 .unwrap();
-            boss.change(task, 3, Approve).await.unwrap();
+            boss.change(task, 3, Approve(None)).await.unwrap();
         }
         // The new package can consume a value from an already approved sibling.
         let mut extra = append(v, vec![]);
@@ -924,7 +924,7 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
             .submit(bound, 4, "核对".into(), outputs())
             .await
             .unwrap();
-        boss.change(bound, 5, Approve).await.unwrap();
+        boss.change(bound, 5, Approve(None)).await.unwrap();
         assert!(db.check_execution(&current).await.is_err());
         let problem = db
             .iteration(
@@ -963,13 +963,13 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
                 .submit(task, 5, "修正".into(), outputs())
                 .await
                 .unwrap();
-            boss.change(task, 6, Approve).await.unwrap();
+            boss.change(task, 6, Approve(None)).await.unwrap();
         }
         worker
             .submit(bound, 7, "复核新版本".into(), outputs())
             .await
             .unwrap();
-        boss.change(bound, 8, Approve).await.unwrap();
+        boss.change(bound, 8, Approve(None)).await.unwrap();
         let info = db.project(h, pid).await.unwrap();
         assert_eq!(info["issues"][0]["id"], problem["id"]);
         assert_eq!(info["issues"][0]["resolved_version"], 7);
@@ -1002,7 +1002,7 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
         assert!(submission["checks"][1]["employee"].is_null());
         let ops = db.operations(human, pid, None).await.unwrap();
         assert_eq!(ops["waits"][0]["kind"], "review");
-        reviewer.change(main, v + 1, Approve).await.unwrap();
+        reviewer.change(main, v + 1, Approve(None)).await.unwrap();
         let next = db.iteration(h, pid, revision(first, v + 2)).await.unwrap();
         assert_eq!(next["revision"], 3);
         let second: Uuid = serde_json::from_value(next["id"].clone()).unwrap();
@@ -1018,7 +1018,7 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
             .await
             .unwrap();
         reviewer
-            .change(follow, accepted + 1, Approve)
+            .change(follow, accepted + 1, Approve(None))
             .await
             .unwrap();
         assert!(db.iteration(manager, pid, restore()).await.is_err());
@@ -1412,7 +1412,7 @@ async fn git_output_authority_tracks_live_jobs_and_freezes_only_the_assigned_out
         let review = db.next_job(reviewer).await.unwrap().unwrap();
         assert_eq!(review.purpose, "review");
         assert_eq!(db.git_output_scope(&review).await.unwrap(), None);
-        lead.change(child, 3, Approve).await.unwrap();
+        lead.change(child, 3, Approve(None)).await.unwrap();
         db.enqueue(boss, Work::Integrate(main)).await.unwrap();
         let integration = db.next_job(reviewer).await.unwrap().unwrap();
         assert_eq!(

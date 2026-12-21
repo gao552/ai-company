@@ -67,7 +67,7 @@ async fn knowledge_work_history_pins_feedback_across_revisions_and_rehire() {
         art.change(task, 5, Submit("修改反射".into()))
             .await
             .unwrap();
-        lead.change(task, 6, Approve).await.unwrap();
+        lead.change(task, 6, Approve(None)).await.unwrap();
 
         let run = async |employee, cmd: Value| {
             db.knowledge(employee, &serde_json::from_value(cmd).unwrap())

@@ -630,7 +630,7 @@ async fn review_task<S: TaskStore>(
     Json(body): Json<ReviewBody>,
 ) -> Reply {
     let action = match body.decision.as_str() {
-        "approve" => Action::Approve,
+        "approve" => Action::Approve(body.reason),
         "return" => Action::Return(body.reason.unwrap_or_default()),
         _ => {
             return Err(ApiError(
@@ -1575,7 +1575,7 @@ async fn owner_review_task<S: TaskStore>(
     Json(body): Json<ReviewBody>,
 ) -> Reply {
     let action = match body.decision.as_str() {
-        "approve" => Action::Approve,
+        "approve" => Action::Approve(body.reason),
         "return" => Action::Return(body.reason.unwrap_or_default()),
         _ => {
             return Err(ApiError(

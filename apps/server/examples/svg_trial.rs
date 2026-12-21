@@ -338,7 +338,7 @@ async fn main() -> Result<()> {
                 .submit(*id, 2, summary, outputs.into())
                 .await?;
             TaskService::new(d, Employee(staff[i + 1]))
-                .change(*id, 3, Approve)
+                .change(*id, 3, Approve(None))
                 .await?;
         }
         ensure!(d
@@ -353,7 +353,7 @@ async fn main() -> Result<()> {
                 [("answer".into(), json!(number))].into(),
             )
             .await?;
-        coordinator.change(plans[0], 4, Approve).await?;
+        coordinator.change(plans[0], 4, Approve(None)).await?;
         let input = d.task_inputs(staff[2], plans[1], "integrate").await?;
         ensure!(input == json!({"speech_number":number}));
         let svg = &drawing[drawing.find("<svg").unwrap()..drawing.rfind("</svg>").unwrap() + 6];
@@ -366,7 +366,7 @@ async fn main() -> Result<()> {
                 [("result.svg".into(), json!(result))].into(),
             )
             .await?;
-        coordinator.change(plans[1], 5, Approve).await?;
+        coordinator.change(plans[1], 5, Approve(None)).await?;
         println!("{}", json!({"handoff":input,"bytes":result.len()}));
         return Ok(());
     }

@@ -141,14 +141,14 @@ async fn task_delivery_and_transfer() {
             Err(TaskError::NotFound)
         ));
         dev.change(format, 10, Submit("样例".into())).await.unwrap();
-        assert!(dev.change(format, 11, Approve).await.is_err());
-        lead.change(format, 11, Approve).await.unwrap();
+        assert!(dev.change(format, 11, Approve(None)).await.is_err());
+        lead.change(format, 11, Approve(None)).await.unwrap();
         dev.change(load, 2, Submit("初版".into())).await.unwrap();
         lead.change(load, 3, Return("缺少测试".into()))
             .await
             .unwrap();
         dev.change(load, 4, Submit("含测试".into())).await.unwrap();
-        lead.change(load, 5, Approve).await.unwrap();
+        lead.change(load, 5, Approve(None)).await.unwrap();
         let events = lead.history(load).await.unwrap();
         assert_eq!(events.len(), 6);
         assert_eq!(events[2].snapshot["delivery"], "初版");
@@ -162,7 +162,7 @@ async fn task_delivery_and_transfer() {
             .await
             .is_err());
         assert_eq!(
-            ceo.change(root, 4, Approve).await.unwrap().state,
+            ceo.change(root, 4, Approve(None)).await.unwrap().state,
             State::Completed
         );
         assert!(lead.change(root, 5, Resume).await.is_err());

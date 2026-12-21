@@ -856,7 +856,9 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 
 例如，员工可以先用 `{"op":"work_history","query":"反光遮挡台阶"}` 找到退回意见，再用命中的 `task_id` 找到后续通过验收的交付。两条记录的 `record` 都能放进 `save_knowledge` 的 `evidence`，也可与培训依据混用。已有相同经验时可用 `attach_evidence` 补充依据。跳过记录不影响交付或验收。
 
-[迁移 0056](migrations/0056_work_evidence.sql) 保留原培训引用，工作依据按当时的提交人和意见作者查阅。正式提交 `submit`、退回 `return`、通过 `approve`、重新修改 `iterate` 和核验报告 `verification` 指向 `submission_version`。阶段检查意见 `inspection` 指向独立的 `preview_version`。核验报告和阶段意见均不改变验收决定。
+[工作依据](migrations/0056_work_evidence.sql)按当时的提交人和意见作者查阅。正式提交 `submit`、退回 `return`、通过 `approve`、重新修改 `iterate` 和核验报告 `verification` 指向 `submission_version`。阶段检查意见 `inspection` 指向独立的 `preview_version`。核验报告和阶段意见均不改变验收决定。
+
+[迁移 0057](migrations/0057_review_evidence.sql) 删除无法对应正式交付快照的任务事件引用，保留员工结论、其他依据和任务事件。验收评语随验收决定保存。旧记录只在运行日志中留下的评语不会出现在工作经历里。
 
 测试台自动将 `AI_COMPANY_TRAINING_ROOT` 指向公司目录下的 `training`。独立启动服务时可自行指定这个目录。招聘办结后按实际任职关联本人，启动时补导历史档案。**备份公司时须同时保存数据库和培训目录**，资料原件与练习文件按需从原位置读取。详见[培训归档](docs/knowledge_and_growth.md#与现有实现衔接)。
 
@@ -902,7 +904,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 1. 所有者用 `propose` 提出总目标，指定候选人、交付内容和验收标准。候选人可以讨论、拒绝或接受。拒绝的提议由验收人用 `Revise` 调整或另找人选。
 2. 负责人可递归提出子任务，自己负责整合并验收直接子任务。创建时可以指定已有的同级任务作为前置依赖。允许并行开展，提交时要求依赖和直接子任务全部验收完成。
 3. 参与者通过 `Discuss` 协商，负责人可用 `Block` 说明困难，解决后用 `Resume` 恢复。验收人对现任负责人发起 `Revise` 调整范围，或通过 `OfferTransfer` 邀请接手。新约定经对方 `Accept` 才生效。拒绝或撤销转交时原负责人继续负责。转交后直接子任务由新负责人验收，不能让其验收自己未完成的工作。
-4. 负责人用 `Submit` 提交成果，也会结束未确认的调整提议。验收人用 `Return` 附理由退回，或用 `Approve` 确认完成。父任务仍要单独提交整合成果。
+4. 负责人用 `Submit` 提交成果，也会结束未确认的调整提议。验收人用 `Return` 附理由退回，或用 `Approve` 确认完成。验收通过时可通过接口的 `reason` 或自主动作的 `progress` 留下评语。父任务仍要单独提交整合成果。
 
 每次 `change` 都传当前版本，冲突时重新读取后再决定。任务操作和历史记录同事务写入。首版使用内部服务查询任务，未自动投递收件箱通知或调用模型。
 

@@ -162,7 +162,7 @@ pub(super) async fn approve_source(db: &Database, f: &Fixture) {
         .await
         .unwrap();
     TaskService::new(db, Human(f.owner))
-        .change(f.upstream, submitted.version, Action::Approve)
+        .change(f.upstream, submitted.version, Action::Approve(None))
         .await
         .unwrap();
 }

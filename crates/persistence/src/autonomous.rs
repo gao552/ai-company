@@ -216,7 +216,7 @@ impl Database {
                     }
                     match data["action"].as_str() {
                         Some("approve") if data.get("progress").is_none() || summary.is_ok() => {
-                            Action::Approve
+                            Action::Approve(summary.ok())
                         }
                         Some("return") => Action::Return(summary?),
                         _ => return Err(TaskError::Invalid),

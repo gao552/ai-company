@@ -418,9 +418,17 @@ async fn team_review_can_skip_notes_then_recall_the_actual_delivery() {
         assert_eq!(records[0]["author"], json!(lead.into_uuid()));
         assert_eq!(records[0]["submission_version"], records[1]["version"]);
         assert!(records.to_string().contains("光照符合要求"), "{records}");
-        // Approval comments live in the completed review job. Both original
-        // participants can recover the same decision and the delivered output.
+        // The decision itself owns the comment. Both participants can recover
+        // the same decision and the delivered output.
         use ai_company_application::knowledge::KnowledgeStore;
+        let note: String = sqlx::query_scalar(
+            "SELECT note FROM task_events WHERE task_id=$1 AND action='approve'",
+        )
+        .bind(serde_json::from_value::<uuid::Uuid>(records[0]["task_id"].clone()).unwrap())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(note, "光照符合要求");
         let history =
             serde_json::from_value(json!({"op":"work_history","query":"光照符合要求"})).unwrap();
         let decision = db.knowledge(staff, &history).await.unwrap();

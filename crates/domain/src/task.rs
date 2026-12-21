@@ -69,7 +69,7 @@ pub enum Action {
     Resume,
     Submit(String),
     Return(String),
-    Approve,
+    Approve(Option<String>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -221,7 +221,11 @@ impl Task {
                 note = reason;
                 "return"
             }
-            Approve if reviewer && self.state == Submitted => {
+            Approve(feedback) if reviewer && self.state == Submitted => {
+                note = feedback.unwrap_or_default();
+                if note.contains('\0') {
+                    return Err(Invalid);
+                }
                 self.state = Completed;
                 "approve"
             }
