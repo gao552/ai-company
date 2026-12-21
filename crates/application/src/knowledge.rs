@@ -28,6 +28,15 @@ impl Relation {
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[default]
+    Both,
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum EvidencePart {
     #[default]
     Metadata,
@@ -85,6 +94,37 @@ pub enum Knowledge {
         #[serde(default)]
         offset: u32,
     },
+    ExpandTopic {
+        id: Uuid,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    ListLinks {
+        id: Uuid,
+        relation: Option<Relation>,
+        #[serde(default)]
+        direction: Direction,
+        #[serde(default)]
+        offset: u32,
+    },
+    KnowledgeHistory {
+        id: Option<Uuid>,
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    WorkHistory {
+        task_id: Option<Uuid>,
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        offset: u32,
+    },
     ReadKnowledge {
         id: Uuid,
         version: Option<i32>,
@@ -113,6 +153,9 @@ impl Knowledge {
             matches!(
                 key.as_str(),
                 "op" | "id"
+                    | "task_id"
+                    | "recursive"
+                    | "direction"
                     | "query"
                     | "record"
                     | "source"
@@ -131,6 +174,9 @@ impl Knowledge {
         if let Some(items) = result["items"].as_array() {
             entry["items"] = json!(items.len());
             entry["records"] = json!(result["evidence"]["items"].as_array().map_or(0, Vec::len));
+            if let Some(work) = result["work"]["items"].as_array() {
+                entry["work"] = json!(work.len());
+            }
         }
         // A new model turn cannot see the previous page. Retain small excerpts of
         // explicitly opened texts while comparing sources, never the search hits.
@@ -180,8 +226,11 @@ impl Knowledge {
             } => source != target && text(description, 500),
             Self::UnlinkKnowledge { source, target, .. } => source != target,
             Self::ReadKnowledge { version, .. } => version.is_none_or(|v| v > 0),
-            Self::Search { query, .. } => text(query, 200),
-            Self::ListEvidence { .. } | Self::ReadEvidence { .. } => true,
+            Self::Search { query, .. }
+            | Self::ExpandTopic { query, .. }
+            | Self::KnowledgeHistory { query, .. }
+            | Self::WorkHistory { query, .. } => text(query, 200),
+            Self::ListLinks { .. } | Self::ListEvidence { .. } | Self::ReadEvidence { .. } => true,
         }
     }
 }
@@ -191,7 +240,10 @@ pub trait KnowledgeStore: Sync {
     async fn knowledge(&self, actor: EmploymentId, command: &Knowledge) -> Result<Value>;
 }
 
-pub const GUIDE: &str = r#" 可选私有知识操作 {"action":"knowledge","request":{"op":"search","query":"关键词"},"progress":"公开进度"}，最新结果见 coordination.knowledge。每轮为新会话。连续操作时 recent 列出已完成的操作、标识及本人打开的资料片段，truncated 表示片段不完整。需要跨步使用的要点可在 request 外写 memo（私有，最多800字，省略则保留），换其他动作时清空。request 每次一项，以下为 op 和字段，括号内可选。search (query,offset) 按字面匹配，items 为个人条目，evidence.items 为培训档案，空查询浏览目录。read_knowledge id (version,offset)，create_topic title (content)，save_knowledge title content (evidence 依据UUID数组)，revise_knowledge id expected title content (evidence，省略沿用)，attach_evidence id expected record，archive_knowledge id expected，expected 为当前版本。link_knowledge source target relation (description)，unlink_knowledge source target relation，关系为 contains/related/supports/contradicts。list_evidence (request 招聘申请UUID,offset)，read_evidence record (part,offset)，part 默认 metadata，查资料正文可用 {"op":"read_evidence","record":"资料的record UUID","part":"text"}，original 返回原始字节的十六进制，练习可读 receipt/snapshot。知识可独立保存，无需复盘。私有内容不要写入公开进度。"#;
+pub const GUIDE: &str = r#" 可选私有知识操作 {"action":"knowledge","request":{"op":"search","query":"关键词"},"progress":"公开进度"}，最新结果见 coordination.knowledge。每轮为新会话。连续操作时 recent 列出已完成的操作、标识及本人打开的资料片段，truncated 表示片段不完整。需要跨步使用的要点可在 request 外写 memo（私有，最多800字，省略则保留），换其他动作时清空。request 每次一项，以下为 op 和字段，括号内可选。列表和分段读取可用各自的 next_offset 作为 offset 翻页。
+search (query) 按字面匹配，items 为当前条目，evidence.items 为培训档案，work.items 为工作记录，空查询浏览目录。expand_topic id (recursive,query) 展开下一级，recursive=true 可查全部下级。list_links id (relation,direction 为 incoming/outgoing/both) 查关联。knowledge_history (id,query) 查历次版本和归档，read_knowledge id (version) 读内容和依据。
+work_history (task_id,query) 回查本人交付 submit、退回 return、验收 approve、重新修改 iterate、阶段检查意见 inspection 和核验报告 verification。检查和核验不代表验收。read_evidence record (part) 默认 metadata，工作记录可用 snapshot 分段查当版交付或阶段成果。list_evidence (request 招聘申请UUID) 查培训档案，培训资料可读 text 或 original（十六进制），练习可读 receipt/snapshot。
+create_topic title (content)，save_knowledge title content (evidence 培训或工作记录的record UUID数组)，revise_knowledge id expected title content (evidence，省略沿用)，attach_evidence id expected record，archive_knowledge id expected，expected 为当前版本。link_knowledge source target relation (description)，unlink_knowledge source target relation，关系为 contains/related/supports/contradicts。是否提炼经验、引用哪些记录由你决定，无需每次复盘。私有内容不要写入公开进度。"#;
 
 #[cfg(test)]
 mod tests {

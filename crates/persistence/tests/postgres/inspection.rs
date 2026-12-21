@@ -94,6 +94,73 @@ async fn task_record(db: &Database, task: Uuid) -> (String, i32, i64, i64) {
 }
 
 #[tokio::test]
+async fn knowledge_action_can_cite_the_inspected_preview_before_delivery() {
+    use ai_company_application::knowledge::KnowledgeStore;
+    async fn check(db: &Database) {
+        let (f, work, task) = setup(db).await;
+        let before = task_record(db, task).await;
+        act(
+            db,
+            &work,
+            json!({"action":"request_inspection","outputs":{"mix":"第一版原声"},
+            "question":"动作清楚吗","progress":"继续制作"}),
+        )
+        .await;
+        db.advance_plans().await.unwrap();
+        let manager = db.next_job(f.lead).await.unwrap().unwrap();
+        let snapshot = inspection(&manager)["current"]["snapshot"].clone();
+        act(
+            db,
+            &manager,
+            json!({"action":"inspection_feedback","snapshot":snapshot,
+            "feedback":"脚步声不够突出","progress":"已反馈"}),
+        )
+        .await;
+        let worker = db.next_job(f.worker).await.unwrap().unwrap();
+        act(
+            db,
+            &worker,
+            json!({"action":"show_progress","outputs":{"mix":"第二版原声"},"progress":"继续调整"}),
+        )
+        .await;
+        let lookup = async |request: Value| {
+            let job = db.next_job(f.worker).await.unwrap().unwrap();
+            act(
+                db,
+                &job,
+                json!({"action":"knowledge","request":request,"progress":"继续调整"}),
+            )
+            .await;
+            let next = db.next_job(f.worker).await.unwrap().unwrap();
+            assert!(!next.progress.contains("脚步声"));
+            next.coordination.unwrap()["knowledge"].clone()
+        };
+        let result = lookup(json!({"op":"work_history","query":"脚步声"})).await;
+        let hit = &result["items"][0];
+        assert_eq!(hit["kind"], "inspection");
+        assert_eq!(hit["preview_version"], 1);
+        assert!(hit["submission_version"].is_null());
+        let record = &hit["record"];
+        let cmd = json!({"op":"read_evidence","record":record,"part":"snapshot"});
+        assert!(db
+            .knowledge(f.publisher, &serde_json::from_value(cmd.clone()).unwrap())
+            .await
+            .is_err());
+        let page = lookup(cmd).await;
+        assert!(page["text"].as_str().unwrap().contains("第一版原声"));
+        let note = lookup(
+            json!({"op":"save_knowledge","title":"混音","content":"核对脚步声",
+            "evidence":[record]}),
+        )
+        .await;
+        let saved = lookup(json!({"op":"read_knowledge","id":note["id"]})).await;
+        assert_eq!(saved["evidence"][0]["record"], *record);
+        assert_eq!(task_record(db, task).await, before);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn employee_request_never_pauses_the_job_and_feedback_stays_on_the_requested_version() {
     async fn check(db: &Database) {
         let (f, work, task) = setup(db).await;

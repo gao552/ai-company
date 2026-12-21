@@ -151,7 +151,7 @@ AI 员工在没有模型调用时无法自行感知时间流逝。平台应按�
 
 ### 员工可以按当前问题查找长期积累的知识
 
-员工自行组织和修订知识，可以创建多个主题，也可以单独保存一条经验，无需固定根目录。平台按员工身份保存个人知识，已获得的知识与历史依据不因项目结束、调岗或重新入职而失去。员工可通过关键词查找条目和培训档案，沿关联查看主题、经验和原始依据，自行决定在哪里停下、是否采用或重新验证。通过不同措辞找到相似经历的设计见[递归索引](docs/knowledge_and_growth.md#从当前问题递归查找经验)。
+员工自行组织和修订知识，可以创建多个主题，也可以单独保存一条经验，无需固定根目录。平台按员工身份保存个人知识，已获得的知识与历史依据不因项目结束、调岗或重新入职而失去。员工可通过关键词查找条目、培训档案和工作经历，沿关联查看主题、经验和原始依据，自行决定在哪里停下、是否采用或重新验证。通过不同措辞找到相似经历的设计见[递归索引](docs/knowledge_and_growth.md#从当前问题递归查找经验)。
 
 ### 上下文快满时，员工自己总结并换会话继续工作
 
@@ -232,7 +232,7 @@ Harness 用提示词说明身份、职责、当前事实、制度和可用操作
 | --- | --- |
 | [P1-1 招聘与岗位定义](#p1-1--招聘与岗位定义) | 首会、征询、日常工作和正式派工可提出用人需求。所有者审批后，候选人在申请部门培训上岗。 |
 | [P1-2 自主递归学习](#p1-2--自主递归学习) | 研究岗位、展开和复用目标、查阅原文、动手练习、暂停和恢复。隔离测试使用离线资料与模拟模型。 |
-| [P1-4 持久化知识管理](docs/knowledge_and_growth.md#p1-4-持久化知识管理) | 已实现 [P1-4.1 知识存储与关联、P1-4.2 培训继承](#个人知识与培训继承)。工作版本引用、独立查阅上下文和语义联想待实现。 |
+| [P1-4 持久化知识管理](docs/knowledge_and_growth.md#p1-4-持久化知识管理) | 已实现 [P1-4.1 知识存储与关联、P1-4.2 培训继承、P1-4.3 工作经历与知识提炼、P1-4.4 递归索引与检索](#个人知识与培训继承)。P1-4.5 独立查阅上下文和 P1-4.6 语义检索与联想实验待实施。 |
 | [P1-5 持续成长](docs/knowledge_and_growth.md#p1-5-持续成长) | 设计已确认，待实施。员工可以根据反馈自主安排在岗学习和验证，也可以选择其他行动。 |
 
 #### 协作中的其他断点
@@ -842,13 +842,21 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 | 操作 | 参数和效果 |
 | --- | --- |
 | `create_topic`、`save_knowledge` | 提交 `title` 和 `content`，主题可省略正文。知识可附 `evidence` 记录 UUID 数组。无需父目录，返回稳定的 `id` 和初始 `version`。 |
-| `search` | 可选 `query`，按标题和正文做字面匹配。`items` 返回个人条目，`evidence.items` 按标题匹配培训档案，留空可浏览两个目录。 |
+| `search` | 可选 `query`，按字面匹配。`items` 查当前条目标题和正文，`evidence.items` 查培训档案标题，`work.items` 查工作经历。留空可浏览各目录。 |
+| `expand_topic` | 传主题 `id` 查看直接包含的主题和知识。可用 `recursive:true` 查该分支所有下级，按稳定 ID 去重。可用 `query` 在分支内筛选。 |
+| `list_links` | 传 `id` 查看相邻条目摘要和关联说明。可按 `relation` 和 `direction`（`incoming`、`outgoing`、默认 `both`）筛选。 |
+| `knowledge_history` | 可按 `id` 或 `query` 查找历次版本，包括被修订和已归档的内容。用返回的 `id` 和 `version` 打开当时的依据。 |
+| `work_history` | 按时间倒序回查工作记录。可传 `task_id` 取同一任务的记录，或用 `query` 查目标、验收条件、交付说明、提交和阶段成果中的文本、提问、反馈及核验报告。 |
 | `read_knowledge` | 传 `id` 查看内容、依据和双向关联。可传 `version` 查看旧版或已归档条目。关联显示相邻条目的当前版本。 |
 | `link_knowledge`、`unlink_knowledge` | 指定 `source`、`target` 和 `relation`（`contains`、`related`、`supports`、`contradicts`）。建立或更新关联时可写 `description`。 |
 | `revise_knowledge`、`attach_evidence`、`archive_knowledge` | 均传 `id` 和当前版本 `expected`。修订提交完整标题和正文，省略 `evidence` 沿用依据，传数组则替换。补充依据传 `record`。修订和补充均生成新版。归档后退出日常检索。 |
-| `list_evidence`、`read_evidence` | 列出本人档案，可按招聘申请 UUID `request` 筛选。读取传 `record`，默认看元数据。资料可选 `part` 为 `text` 或 `original`，练习可选 `receipt` 或 `snapshot`。 |
+| `list_evidence`、`read_evidence` | 前者列出本人培训档案，可按招聘申请 UUID `request` 筛选。后者传 `record` 读取培训或工作依据，默认看元数据。资料可选 `part` 为 `text` 或 `original`，练习可选 `receipt` 或 `snapshot`，工作记录可选 `snapshot` 查看该版成果和已保存的文件引用。 |
 
 检索、关联、档案目录每页 12 条，使用返回的 `next_offset` 作为下一次的 `offset`。资料正文、练习记录和快照每页 4000 字符。原件每页 2048 字节，按十六进制返回，偏移单位为字节。
+
+例如，员工可以先用 `{"op":"work_history","query":"反光遮挡台阶"}` 找到退回意见，再用命中的 `task_id` 找到后续通过验收的交付。两条记录的 `record` 都能放进 `save_knowledge` 的 `evidence`，也可与培训依据混用。已有相同经验时可用 `attach_evidence` 补充依据。跳过记录不影响交付或验收。
+
+[迁移 0056](migrations/0056_work_evidence.sql) 保留原培训引用，工作依据按当时的提交人和意见作者查阅。正式提交 `submit`、退回 `return`、通过 `approve`、重新修改 `iterate` 和核验报告 `verification` 指向 `submission_version`。阶段检查意见 `inspection` 指向独立的 `preview_version`。核验报告和阶段意见均不改变验收决定。
 
 测试台自动将 `AI_COMPANY_TRAINING_ROOT` 指向公司目录下的 `training`。独立启动服务时可自行指定这个目录。招聘办结后按实际任职关联本人，启动时补导历史档案。**备份公司时须同时保存数据库和培训目录**，资料原件与练习文件按需从原位置读取。详见[培训归档](docs/knowledge_and_growth.md#与现有实现衔接)。
 

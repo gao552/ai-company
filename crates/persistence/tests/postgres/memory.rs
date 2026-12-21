@@ -13,6 +13,124 @@ use ai_company_domain::{
 use ai_company_persistence::Database;
 
 #[tokio::test]
+async fn knowledge_work_history_pins_feedback_across_revisions_and_rehire() {
+    use ai_company_application::{
+        delivery::Verification,
+        knowledge::KnowledgeStore,
+        task::{Proposal, TaskService},
+    };
+    use ai_company_domain::task::{Action::*, Participant::*};
+    use serde_json::{json, Value};
+
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let job = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (agent, first) = org.hire(profile("美术师"), job).await.unwrap();
+        let id = first.snapshot().id;
+        let owner = org.company().await.unwrap().owner_id;
+        let lead = TaskService::new(db, Human(owner));
+        let art = TaskService::new(db, Employee(id));
+        let task = lead
+            .propose(Proposal {
+                parent: None,
+                candidate: id,
+                objective: "地铁站灯箱".into(),
+                criteria: "道路可辨认".into(),
+                dependencies: vec![],
+            })
+            .await
+            .unwrap()
+            .id;
+        art.change(task, 1, Accept).await.unwrap();
+        art.submit_checked(
+            task,
+            2,
+            "雨夜初版".into(),
+            Default::default(),
+            Some(Verification {
+                method: "近景截图".into(),
+                outcome: "passed".into(),
+                evidence: "字迹清晰".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        art.change(task, 3, Discuss("请看远景".into()))
+            .await
+            .unwrap();
+        lead.change(task, 4, Return("反光遮挡台阶".into()))
+            .await
+            .unwrap();
+        art.change(task, 5, Submit("修改反射".into()))
+            .await
+            .unwrap();
+        lead.change(task, 6, Approve).await.unwrap();
+
+        let run = async |employee, cmd: Value| {
+            db.knowledge(employee, &serde_json::from_value(cmd).unwrap())
+                .await
+        };
+        let me = async |cmd| run(id, cmd).await.unwrap();
+        let hits = me(json!({"op":"search","query":"台阶"})).await;
+        assert_eq!(hits["items"], json!([]));
+        let returned = &hits["work"]["items"][0];
+        assert_eq!(returned["kind"], "return");
+        assert_eq!(returned["submission_version"], 3);
+        assert_eq!(returned["task_version"], 5);
+        assert_eq!(returned["human"], json!(owner.into_uuid()));
+        let history = json!({"op":"work_history","task_id":task.into_uuid()});
+        let records = me(history.clone()).await;
+        let items = records["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        let approved = items.iter().find(|r| r["kind"] == "approve").unwrap();
+        assert_eq!(approved["submission_version"], 6);
+        assert!(approved["excerpt"].is_null());
+        let check = &items.iter().find(|r| r["kind"] == "verification").unwrap()["record"];
+        let read = |record: &Value| json!({"op":"read_evidence","record":record});
+        assert_eq!(
+            me(read(check)).await["metadata"]["report"]["evidence"],
+            "字迹清晰"
+        );
+        let original = read(&returned["record"]);
+        assert_eq!(
+            me(original.clone()).await["metadata"]["delivery"],
+            "雨夜初版"
+        );
+        assert_eq!(
+            run(boss, history.clone()).await.unwrap()["items"],
+            json!([])
+        );
+        assert!(run(boss, original.clone()).await.is_err());
+        let save = json!({"op":"save_knowledge","title":"雨夜","content":"核对通行边界",
+            "evidence":[returned["record"],check]});
+        assert!(run(boss, save.clone()).await.is_err());
+        let key = me(save).await["id"].clone();
+        let attach =
+            json!({"op":"attach_evidence","id":key,"expected":1,"record":approved["record"]});
+        assert_eq!(me(attach).await["version"], 2);
+        let current = me(json!({"op":"read_knowledge","id":key})).await;
+        assert_eq!(current["evidence"].as_array().unwrap().len(), 3);
+        let old = me(json!({"op":"read_knowledge","id":key,"version":1})).await;
+        assert_eq!(old["evidence"].as_array().unwrap().len(), 2);
+        assert!(!old
+            .to_string()
+            .contains(approved["record"].as_str().unwrap()));
+        org.end_employment(id, 1).await.unwrap();
+        assert!(run(id, history.clone()).await.is_err());
+        let back = org.rehire(agent.id, job).await.unwrap().snapshot().id;
+        assert_eq!(run(back, history).await.unwrap(), records);
+        assert_eq!(
+            run(back, original).await.unwrap()["metadata"]["feedback"],
+            "反光遮挡台阶"
+        );
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn private_memory_lifecycle() {
     async fn check(db: &Database) {
         let (org, root, boss) = setup(db).await;

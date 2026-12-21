@@ -1,6 +1,6 @@
 use crate::{repository::db_error, Database};
 use ai_company_application::{
-    knowledge::{Knowledge, KnowledgeStore},
+    knowledge::{Direction, Knowledge, KnowledgeStore, Relation},
     memory::{MemoryError, Result},
     ports::{StoreError, StoreResult},
 };
@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::{Acquire, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+mod work;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -46,7 +48,7 @@ pub(super) async fn coordinate(
         Err(MemoryError::Store(error)) => return Err(error),
         Err(_) => {
             save.rollback().await.map_err(db_error)?;
-            json!({"error":"操作未生效，请核对本人条目、版本或培训档案。可继续工作。"})
+            json!({"error":"操作未生效，请核对本人条目、版本或依据记录。可继续工作。"})
         }
     };
     let previous = job
@@ -93,7 +95,8 @@ async fn evidence_for_revision(
 ) -> Result<()> {
     if let Some(parent) = previous {
         sqlx::query(
-            "INSERT INTO knowledge_evidence SELECT agent_id,$2,record_id FROM knowledge_evidence
+            "INSERT INTO knowledge_evidence(agent_id,revision,training_id,event_id,inspection_id,verification_id)
+            SELECT agent_id,$2,training_id,event_id,inspection_id,verification_id FROM knowledge_evidence
             WHERE agent_id=$1 AND revision=$3",
         )
         .bind(owner)
@@ -105,8 +108,14 @@ async fn evidence_for_revision(
     }
     if !evidence.is_empty() {
         let inserted = sqlx::query(
-            "INSERT INTO knowledge_evidence
-            SELECT agent_id,$2,id FROM training_records WHERE agent_id=$1 AND id=ANY($3)
+            "INSERT INTO knowledge_evidence(agent_id,revision,training_id,event_id,inspection_id,verification_id)
+            SELECT agent_id,$2::uuid,id,NULL,NULL,NULL FROM training_records WHERE agent_id=$1 AND id=ANY($3)
+            UNION ALL
+            SELECT $1,$2,NULL,
+                   CASE WHEN kind NOT IN ('inspection','verification') THEN id END,
+                   CASE WHEN kind='inspection' THEN id END,
+                   CASE WHEN kind='verification' THEN id END
+            FROM personal_work($1) WHERE id=ANY($3)
             ON CONFLICT DO NOTHING",
         )
         .bind(owner)
@@ -120,6 +129,37 @@ async fn evidence_for_revision(
         }
     }
     Ok(())
+}
+
+async fn links(
+    tx: &mut Tx<'_>,
+    owner: Uuid,
+    id: Uuid,
+    relation: Option<&Relation>,
+    direction: &Direction,
+    offset: u32,
+) -> Result<Value> {
+    let items = sqlx::query_scalar(
+        "SELECT jsonb_build_object('source',l.source,'target',l.target,
+            'relation',l.relation,'description',l.description,'id',e.entry_key,'kind',e.layer,
+            'title',e.title,'version',e.version,'excerpt',left(e.content,160))
+         FROM knowledge_links l JOIN memory_entries e ON e.agent_id=l.agent_id
+            AND e.entry_key=(CASE WHEN l.source=$2 THEN l.target ELSE l.source END)::text
+            AND e.status='active' AND e.title IS NOT NULL
+         WHERE l.agent_id=$1 AND (($3 AND l.source=$2) OR ($4 AND l.target=$2))
+           AND ($5::text IS NULL OR l.relation=$5)
+         ORDER BY l.source,l.target,l.relation LIMIT 13 OFFSET $6",
+    )
+    .bind(owner)
+    .bind(id)
+    .bind(!matches!(direction, Direction::Incoming))
+    .bind(!matches!(direction, Direction::Outgoing))
+    .bind(relation.map(Relation::name))
+    .bind(i64::from(offset))
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(page(items, offset))
 }
 
 impl Database {
@@ -273,8 +313,63 @@ impl Database {
                 let mut result = page(items, *offset);
                 result["query"] = json!(query);
                 result["evidence"] = evidence_page(tx, owner, None, query.trim(), *offset).await?;
+                result["work"] = work::history(tx, owner, None, query.trim(), *offset).await?;
                 Ok(result)
             }
+            ExpandTopic {
+                id,
+                recursive,
+                query,
+                offset,
+            } => {
+                // UNION deduplicates stable IDs across cycles and shared subtopics.
+                // Filter after traversal so a non-matching parent never hides a hit.
+                let items = sqlx::query_scalar(
+                    "WITH RECURSIVE branch(id) AS (
+                        SELECT $2::uuid FROM memory_entries WHERE agent_id=$1 AND entry_key=$2::text
+                            AND layer='topic' AND status='active'
+                        UNION
+                        SELECT l.target FROM branch b JOIN knowledge_links l
+                            ON l.agent_id=$1 AND l.source=b.id AND l.relation='contains'
+                        JOIN memory_entries e ON e.agent_id=l.agent_id AND e.entry_key=l.target::text
+                            AND e.title IS NOT NULL AND e.status='active'
+                        WHERE $3 OR b.id=$2
+                    )
+                    SELECT jsonb_build_object('id',b.id,'kind',e.layer,'title',e.title,
+                        'version',e.version,'excerpt',left(e.content,160))
+                    FROM branch b JOIN memory_entries e ON e.agent_id=$1 AND e.entry_key=b.id::text
+                        AND e.title IS NOT NULL AND e.status='active'
+                    WHERE b.id<>$2 AND strpos(lower(e.title||' '||e.content),lower($4))>0
+                    ORDER BY e.layer='topic' DESC,e.title,b.id LIMIT 13 OFFSET $5",
+                )
+                .bind(owner).bind(id).bind(recursive).bind(query.trim()).bind(i64::from(*offset))
+                .fetch_all(&mut **tx).await.map_err(db_error)?;
+                Ok(page(items, *offset))
+            }
+            ListLinks {
+                id,
+                relation,
+                direction,
+                offset,
+            } => links(tx, owner, *id, relation.as_ref(), direction, *offset).await,
+            KnowledgeHistory { id, query, offset } => {
+                let items = sqlx::query_scalar(
+                    "SELECT jsonb_build_object('id',entry_key,'kind',layer,'title',title,
+                        'version',version,'status',status,'created_at',created_at,'excerpt',left(content,160))
+                     FROM memory_entries WHERE agent_id=$1 AND title IS NOT NULL
+                       AND ($2::uuid IS NULL OR entry_key=$2::text)
+                       AND strpos(lower(title||' '||content),lower($3))>0
+                     ORDER BY created_at DESC,version DESC,id LIMIT 13 OFFSET $4",
+                )
+                .bind(owner).bind(id).bind(query.trim()).bind(i64::from(*offset))
+                .fetch_all(&mut **tx).await.map_err(db_error)?;
+                Ok(page(items, *offset))
+            }
+            WorkHistory {
+                task_id,
+                query,
+                offset,
+            } => work::history(tx, owner, *task_id, query.trim(), *offset).await,
             ReadKnowledge {
                 id,
                 version,
@@ -282,21 +377,19 @@ impl Database {
             } => {
                 let mut node: Value = sqlx::query_scalar("SELECT jsonb_build_object('id',entry_key,'kind',layer,
                     'title',title,'content',content,'version',version,'status',status,'created_at',created_at,
-                    'evidence',ARRAY(SELECT jsonb_build_object('record',r.id,'title',r.title,'kind',r.kind,'request',r.request_id)
-                      FROM knowledge_evidence k JOIN training_records r ON r.agent_id=k.agent_id AND r.id=k.record_id
-                      WHERE k.agent_id=e.agent_id AND k.revision=e.id ORDER BY r.kind,r.ordinal,r.id))
+                    'evidence',ARRAY(SELECT CASE WHEN k.training_id IS NOT NULL THEN
+                        jsonb_build_object('record',r.id,'title',r.title,'kind',r.kind,'request',r.request_id)
+                      ELSE jsonb_strip_nulls(jsonb_build_object('record',w.id,'title',left(w.title,160),
+                        'kind',w.kind,'task_id',w.task_id,'task_version',w.task_version,
+                        'submission_version',w.submission_version,'preview_version',w.preview_version)) END
+                      FROM knowledge_evidence k
+                      LEFT JOIN training_records r ON r.agent_id=k.agent_id AND r.id=k.training_id
+                      LEFT JOIN personal_work($1) w ON k.training_id IS NULL AND w.id=k.record_id
+                      WHERE k.agent_id=e.agent_id AND k.revision=e.id ORDER BY r.kind,r.ordinal,k.record_id))
                     FROM memory_entries e WHERE agent_id=$1 AND entry_key=$2 AND title IS NOT NULL AND
                     (($3::int IS NULL AND status='active') OR version=$3)")
                     .bind(owner).bind(id.to_string()).bind(version).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(MemoryError::Invalid)?;
-                let links = sqlx::query_scalar("SELECT jsonb_build_object('source',l.source,'target',l.target,
-                    'relation',l.relation,'description',l.description,'title',e.title,'version',e.version)
-                    FROM knowledge_links l JOIN memory_entries e ON e.agent_id=l.agent_id
-                    AND e.entry_key=(CASE WHEN l.source=$2 THEN l.target ELSE l.source END)::text
-                    AND e.status='active' AND e.title IS NOT NULL
-                    WHERE l.agent_id=$1 AND (l.source=$2 OR l.target=$2)
-                    ORDER BY l.source,l.target,l.relation LIMIT 13 OFFSET $3")
-                    .bind(owner).bind(id).bind(i64::from(*offset)).fetch_all(&mut **tx).await.map_err(db_error)?;
-                node["links"] = page(links, *offset);
+                node["links"] = links(tx, owner, *id, None, &Direction::Both, *offset).await?;
                 Ok(node)
             }
             ListEvidence { request, offset } => {
@@ -307,6 +400,9 @@ impl Database {
                 part,
                 offset,
             } => {
+                if let Some(result) = work::read(tx, owner, *record, part, *offset).await? {
+                    return Ok(result);
+                }
                 crate::training::read(
                     tx,
                     self.training_root.as_deref(),

@@ -418,11 +418,28 @@ async fn team_review_can_skip_notes_then_recall_the_actual_delivery() {
         assert_eq!(records[0]["author"], json!(lead.into_uuid()));
         assert_eq!(records[0]["submission_version"], records[1]["version"]);
         assert!(records.to_string().contains("光照符合要求"), "{records}");
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM memory_entries WHERE layer='work'")
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+        // Approval comments live in the completed review job. Both original
+        // participants can recover the same decision and the delivered output.
+        use ai_company_application::knowledge::KnowledgeStore;
+        let history =
+            serde_json::from_value(json!({"op":"work_history","query":"光照符合要求"})).unwrap();
+        let decision = db.knowledge(staff, &history).await.unwrap();
+        assert_eq!(decision, db.knowledge(lead, &history).await.unwrap());
+        let hit = &decision["items"][0];
+        assert_eq!(hit["kind"], "approve");
+        assert_eq!(hit["author"], records[0]["author"]);
+        let snapshot = serde_json::from_value(
+            json!({"op":"read_evidence","record":hit["record"],"part":"snapshot"}),
+        )
+        .unwrap();
+        let delivery = db.knowledge(staff, &snapshot).await.unwrap();
+        assert!(delivery["text"].as_str().unwrap().contains("夜景"));
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM memory_entries WHERE layer IN ('work','knowledge')",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
         assert_eq!(count, 0);
     }
     with_db(check).await;

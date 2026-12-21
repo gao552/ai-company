@@ -91,7 +91,7 @@ impl Database {
         .bind(Value::Array(archive.links))
         .execute(&mut *tx)
         .await?;
-        sqlx::query("INSERT INTO knowledge_evidence(agent_id,revision,record_id)
+        sqlx::query("INSERT INTO knowledge_evidence(agent_id,revision,training_id)
             SELECT DISTINCT $1,revision,record FROM jsonb_to_recordset($2) AS k(revision uuid,record uuid)")
             .bind(owner).bind(Value::Array(archive.evidence)).execute(&mut *tx).await?;
         tx.commit().await

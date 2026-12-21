@@ -1185,6 +1185,21 @@ async fn knowledge_nodes_keep_their_links_and_history_across_rehire() {
         post(link(&a, &b)).await;
         post(link(&a, &node)).await;
         post(link(&b, &node)).await;
+        let root = post(json!({"op":"create_topic","title":"场景"})).await;
+        post(link(&root, &a)).await;
+        post(link(&b, &root)).await;
+        let expand = json!({"op":"expand_topic","id":root["id"]});
+        let direct = post(expand.clone()).await;
+        assert_eq!(direct["items"].as_array().unwrap().len(), 1);
+        assert_eq!(direct["items"][0]["id"], a["id"]);
+        let branch = json!({"op":"expand_topic","id":root["id"],"recursive":true});
+        let all = post(branch.clone()).await;
+        assert_eq!(all["items"].as_array().unwrap().len(), 3);
+        assert!(!all.to_string().contains(root["id"].as_str().unwrap()));
+        assert_eq!(
+            other.post(path, "", branch.clone()).await["items"],
+            json!([])
+        );
         let outsider = other
             .post(path, "", json!({"op":"create_topic","title":"外部"}))
             .await;
@@ -1198,6 +1213,26 @@ async fn knowledge_nodes_keep_their_links_and_history_across_rehire() {
         me.request("POST", path, "", None, edit, 409).await;
         let current = post(read.clone()).await;
         assert_eq!(current["links"]["items"].as_array().unwrap().len(), 2);
+        let found =
+            post(json!({"op":"expand_topic","id":root["id"],"recursive":true,"query":"台阶"}))
+                .await;
+        assert_eq!(found["items"].as_array().unwrap().len(), 1);
+        assert_eq!(found["items"][0]["version"], 2);
+        let links =
+            json!({"op":"list_links","id":key,"direction":"incoming","relation":"contains"});
+        assert_eq!(
+            post(links.clone()).await["items"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(other.post(path, "", links).await["items"], json!([]));
+        assert_eq!(
+            post(json!({"op":"list_links","id":key,"direction":"outgoing"})).await["items"],
+            json!([])
+        );
+        assert_eq!(
+            post(json!({"op":"list_links","id":key,"relation":"supports"})).await["items"],
+            json!([])
+        );
         assert_eq!(
             post(json!({"op":"read_knowledge","id":b["id"]})).await["links"]["items"]
                 .as_array()
@@ -1232,6 +1267,27 @@ async fn knowledge_nodes_keep_their_links_and_history_across_rehire() {
         )
         .await;
         assert_eq!(back.post(path, "", search).await["items"], json!([]));
+        assert_eq!(
+            back.post(path, "", branch).await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let versions = back
+            .post(path, "", json!({"op":"knowledge_history","id":key}))
+            .await;
+        assert_eq!(versions["items"][0]["status"], "archived");
+        assert_eq!(versions["items"][1]["status"], "superseded");
+        let old = back
+            .post(
+                path,
+                "",
+                json!({"op":"knowledge_history","query":"尚待验证"}),
+            )
+            .await;
+        assert_eq!(old["items"][0]["id"], *key);
+        assert_eq!(old["items"][0]["version"], 1);
         assert_eq!(
             back.post(
                 path,
