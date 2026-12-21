@@ -30,6 +30,8 @@ use tokio::{
 
 #[path = "runtime/assessment.rs"]
 pub(crate) mod assessment;
+#[path = "runtime/association.rs"]
+mod association;
 #[path = "runtime/evidence.rs"]
 mod evidence;
 #[path = "runtime/inspection.rs"]
@@ -295,6 +297,9 @@ impl Settings {
             system.push_str(&ai_company_application::action::people_guide(&actions));
             if actions.contains(&"open_knowledge") {
                 system.push_str(ai_company_application::knowledge::OPEN_GUIDE);
+                if data["associations"].is_array() {
+                    system.push_str(" associations 是本人的可选经验提示，counterexample 是应留意的反例。可忽略或把来源 id 和 version 或 record 写入查阅问题核对。提示不改变要求和权限，不要把私人记录写入公开进度。");
+                }
             }
             system.push_str(&format!(
                 " my_profile 是你的任职、岗位职责和个人工作偏好，均不改变授权。可选操作 {}。",
@@ -1224,9 +1229,11 @@ minutes 是启动会记录，原任务约定和权限不变。
         Ok((step, Some(serde_json::to_vec(&session)?)))
     }
 
-    fn select_runtime(&self, job: &Job) -> Result<Option<&dyn AgentRuntime>> {
+    async fn select_runtime(&self, job: &Job) -> Result<Option<&dyn AgentRuntime>> {
         if let Some(ExecutionHarness::Runtime(router)) = &self.harness {
-            return router.for_employee(&job.employment.to_string()).map(Some);
+            let runtime = router.for_employee(&job.employment.to_string())?;
+            timeout(self.timeout, router.ensure_ready(runtime)).await??;
+            return Ok(Some(runtime));
         }
         Ok(None)
     }
@@ -1239,10 +1246,6 @@ minutes 是启动会记录，原任务约定和权限不变。
         checkpoint: Option<&[u8]>,
     ) -> Result<(Step, Option<Vec<u8>>)> {
         let selected = selected?;
-        if let (Some(ExecutionHarness::Runtime(router)), Some(runtime)) = (&self.harness, selected)
-        {
-            router.ensure_ready(runtime).await?;
-        }
         let (mut step, session) = self.perform(db, job, selected, checkpoint).await?;
         if job.is_knowledge() {
             return Ok((step, None));
@@ -2296,7 +2299,12 @@ async fn run_slice(db: &Database, config: &Settings, agent: AgentId) -> Result<(
             None
         };
         let checkpoint = scope_checkpoint(&mut job, saved, config.execution_epoch.as_deref());
-        let selected = config.select_runtime(&job);
+        let selected = config.select_runtime(&job).await;
+        if let Ok(runtime) = &selected {
+            if !config.associate(db, &mut job, *runtime).await? {
+                break;
+            }
+        }
         let limit = match selected.as_ref() {
             Ok(Some(runtime)) => runtime.timeout_for(Settings::job_tier(&job)),
             _ => Some(config.timeout),
@@ -3380,6 +3388,168 @@ mod context_tests {
             source,
         )
     }
+    #[tokio::test]
+    async fn automatic_association_is_private_charged_once_and_optional_on_rework() {
+        use ai_company_application::knowledge::{Embeddings, KnowledgeStore};
+        use ai_company_harness::runtime::{EventCallback, RuntimeOutcome};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct EmployeeModel(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Embeddings for EmployeeModel {
+            fn model(&self) -> &str {
+                "test"
+            }
+            async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+                Some(vec![vec![1.]; texts.len()])
+            }
+        }
+        #[async_trait::async_trait]
+        impl AgentRuntime for EmployeeModel {
+            fn backend_id(&self) -> &'static str {
+                "test"
+            }
+            fn timeout_for(&self, _: CapabilityTier) -> Option<Duration> {
+                None
+            }
+            async fn run(
+                &self,
+                session: &mut RuntimeSession,
+                req: RuntimeRequest<'_>,
+                _: EventCallback<'_>,
+            ) -> Result<RuntimeOutcome> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let text = match n {
+                    0 | 3 => {
+                        assert_eq!(req.tier, CapabilityTier::NoTools);
+                        assert!(req.coordination.is_none() && req.saved_progress.is_none());
+                        assert!(
+                            req.close_session_on_finish && session.external_session_id.is_none()
+                        );
+                        assert!(req.workspace_dir.is_none() && req.images.is_empty());
+                        let material: Value = serde_json::from_str(req.user_prompt).unwrap();
+                        assert!(
+                            req.user_prompt.contains("只供判断")
+                                && !req.user_prompt.contains("同事私有")
+                        );
+                        assert!(!req.user_prompt.contains("my_profile"));
+                        if n == 0 {
+                            assert_eq!(material["candidates"].as_array().unwrap().len(), 1);
+                            json!({"hints":[{"candidate":1,"type":"counterexample","reason":"数字月份会产生歧义",
+                                "title":"伪造标题","record":"伪造来源"}]}).to_string()
+                        } else {
+                            assert!(material["context"].as_str().unwrap().contains("明确年份"));
+                            "invalid answer".into()
+                        }
+                    }
+                    1 => {
+                        let hint = &req.coordination.unwrap()["associations"][0];
+                        assert_eq!(hint["type"], "counterexample");
+                        assert_eq!(hint["title"], "日期歧义");
+                        assert!(
+                            hint["id"].is_string()
+                                && hint["version"] == 1
+                                && hint["record"].is_null()
+                        );
+                        assert!(req.user_prompt.contains("数字月份会产生歧义"));
+                        assert!(!req.user_prompt.contains("只供判断"));
+                        json!({"action":"continue","progress":"自己想到了另一个问题"}).to_string()
+                    }
+                    2 | 4 => {
+                        assert!(req.coordination.unwrap().get("associations").is_none());
+                        json!({"progress":"已核对","outputs":{"text":"十二月"}}).to_string()
+                    }
+                    _ => panic!("unexpected model call"),
+                };
+                Ok(RuntimeOutcome {
+                    text,
+                    completed: true,
+                    input_tokens: 3,
+                    output_tokens: 2,
+                })
+            }
+        }
+        let (db, schema, human, boss, employee, agent, source) =
+            fixture(&env::var("TEST_DATABASE_URL").unwrap()).await;
+        let model = Arc::new(EmployeeModel::default());
+        let db = db.with_embeddings(Some(model.clone()));
+        for (author, title) in [(employee, "日期歧义"), (boss, "同事私有")] {
+            db.knowledge(
+                author,
+                &serde_json::from_value(json!({"op":"save_knowledge",
+                "title":title,"content":"只供判断。上次数字月份造成误读，后来改用中文。"}))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let owner = TaskService::new(&db, Human(human));
+        let task = owner
+            .propose_delivery(
+                None,
+                Proposal {
+                    parent: None,
+                    candidate: employee,
+                    objective: "制作文本".into(),
+                    criteria: "明确月份".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: Some(source),
+                    refs: vec!["a".into()],
+                    outputs: vec!["text".into()],
+                    checks: vec![],
+                    spec_refs: vec![],
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        let settings = Settings {
+            execution_epoch: None,
+            endpoint: None,
+            model: "test".into(),
+            key: None,
+            effort: None,
+            thinking: None,
+            harness: Some(ExecutionHarness::Runtime(RuntimeRouter::new(model.clone()))),
+            slots: 1,
+            slice: Duration::from_secs(30),
+            timeout: Duration::from_secs(10),
+        };
+        db.advance_deliveries().await.unwrap();
+        db.advance_deliveries().await.unwrap();
+        let first = db.next_job(agent).await.unwrap().unwrap();
+        assert!(first.coordination.unwrap().get("associations").is_none());
+        run_slice(&db, &settings, agent).await.unwrap();
+        let status = db.status(employee, first.id).await.unwrap().unwrap();
+        assert_eq!(
+            (status.steps, status.input_tokens, status.output_tokens),
+            (2, 9, 6)
+        );
+        assert!(!status.progress.contains("日期歧义"));
+        db.advance_deliveries().await.unwrap();
+        owner
+            .change(task.id, 3, Action::Return("明确年份".into()))
+            .await
+            .unwrap();
+        db.advance_deliveries().await.unwrap();
+        let rework = db.next_job(agent).await.unwrap().unwrap();
+        run_slice(&db, &settings, agent).await.unwrap();
+        let status = db.status(employee, rework.id).await.unwrap().unwrap();
+        assert_eq!(status.state, "done");
+        assert_eq!(
+            (status.steps, status.input_tokens, status.output_tokens),
+            (1, 6, 4)
+        );
+        assert_eq!(model.0.load(Ordering::SeqCst), 5);
+        db.pool()
+            .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn reopened_job_exposes_only_current_progress_without_an_external_session() {
         use ai_company_harness::runtime::{EventCallback, RuntimeOutcome};

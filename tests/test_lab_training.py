@@ -122,6 +122,8 @@ class TrainingTest(unittest.TestCase):
                 draft = "甲"*4000 + "待补说明" + "乙"*4000 if len(executions) == 2 else "示例结果"
                 return {"progress": "完成", "outputs": {"answer": draft},
                         "verification": dict(method="抽查", outcome="passed", evidence="抽查内容完整")}
+            if "candidates" in x:
+                return {"hints": []}
             if "standards" in x:
                 reviews.append(x)
                 if len(reviews) == 1:

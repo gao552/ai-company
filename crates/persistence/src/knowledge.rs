@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use sqlx::{Acquire, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod association;
 mod semantic;
 mod work;
 

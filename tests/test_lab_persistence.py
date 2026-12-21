@@ -55,7 +55,9 @@ class LabPersistenceTest(unittest.TestCase):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 ctx = json.loads(body["messages"][1]["content"])
                 purpose = ctx.get("purpose", "meeting")
-                if purpose == "agenda":
+                if "candidates" in ctx:
+                    result = json.dumps({"hints": []})
+                elif purpose == "agenda":
                     assignment = json.loads(ctx["assignment"])
                     profile = ctx["coordination"]["my_profile"]
                     assert profile["initiative"]["description"] == "独立安排工作"

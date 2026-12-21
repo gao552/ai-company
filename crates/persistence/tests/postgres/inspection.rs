@@ -94,6 +94,114 @@ async fn task_record(db: &Database, task: Uuid) -> (String, i32, i64, i64) {
 }
 
 #[tokio::test]
+async fn association_claims_each_event_once_and_rechecks_the_source() {
+    use ai_company_application::knowledge::KnowledgeStore;
+
+    async fn check(db: &Database) {
+        let (f, work, _) = setup(db).await;
+        let model = std::sync::Arc::new(super::semantic::Model::default());
+        let indexed = db.clone().with_embeddings(Some(model.clone()));
+        let save = |v| serde_json::from_value(v).unwrap();
+        let source = indexed
+            .knowledge(
+                f.staff,
+                &save(json!({"op":"save_knowledge",
+            "title":"混音经验","content":"背景声太大时盖住了脚步声"})),
+            )
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            indexed.association_candidates(&work),
+            indexed.association_candidates(&work)
+        );
+        let claims: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].0, "制作初混\n核对动作帧");
+        assert_eq!(claims[0].1[0]["id"], source["id"]);
+        indexed
+            .knowledge(
+                f.staff,
+                &save(json!({"op":"revise_knowledge","id":source["id"],
+            "expected":1,"title":"混音经验","content":"按动作帧核对脚步声"})),
+            )
+            .await
+            .unwrap();
+        let old = json!({"source":"knowledge","id":source["id"],"version":1,
+            "title":"混音经验","type":"reference","reason":"旧版本"});
+        assert!(indexed
+            .finish_association(&work, 10, 2, vec![old])
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        act(
+            db,
+            &work,
+            json!({"action":"request_inspection","outputs":{"mix":"原声"},
+            "question":"动作清楚吗","progress":"新的想法"}),
+        )
+        .await;
+        db.advance_plans().await.unwrap();
+        let next = db.next_job(f.worker).await.unwrap().unwrap();
+        assert!(indexed
+            .association_candidates(&next)
+            .await
+            .unwrap()
+            .is_none());
+        act(
+            db,
+            &next,
+            json!({"action":"open_knowledge","question":"查阅混音"}),
+        )
+        .await;
+        let manager = db.next_job(f.lead).await.unwrap().unwrap();
+        act(
+            db,
+            &manager,
+            json!({"action":"inspection_feedback",
+            "snapshot":inspection(&manager)["current"]["snapshot"],
+            "feedback":"脚步声不够突出","progress":"已反馈"}),
+        )
+        .await;
+        let reading = db.next_job(f.worker).await.unwrap().unwrap();
+        assert!(indexed
+            .association_candidates(&reading)
+            .await
+            .unwrap()
+            .is_none());
+        act(db, &reading, json!({"action":"finish_knowledge"})).await;
+        let resumed = db.next_job(f.worker).await.unwrap().unwrap();
+        let (context, items) = indexed
+            .association_candidates(&resumed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(context.contains("脚步声不够突出") && !context.contains("新的想法"));
+        assert_eq!(
+            items.len(),
+            1,
+            "the triggering feedback cannot recommend itself"
+        );
+        assert_eq!(items[0]["version"], 2);
+        let restarted = db.clone().with_embeddings(Some(model));
+        assert!(restarted
+            .association_candidates(&resumed)
+            .await
+            .unwrap()
+            .is_none());
+        db.pause(f.staff, resumed.id).await.unwrap();
+        assert!(indexed
+            .finish_association(&resumed, 3, 1, vec![])
+            .await
+            .unwrap()
+            .is_none());
+        let status = db.status(f.staff, resumed.id).await.unwrap().unwrap();
+        assert_eq!((status.input_tokens, status.output_tokens), (13, 3));
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn knowledge_action_can_cite_the_inspected_preview_before_delivery() {
     use ai_company_application::knowledge::KnowledgeStore;
     async fn check(db: &Database) {

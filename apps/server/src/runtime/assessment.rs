@@ -1,5 +1,6 @@
-//! Independent assessment of a finalized output snapshot. No execution workspace or tool access.
+//! Single-turn assessments, learning and recall without work sessions or tools.
 use super::*;
+use ai_company_harness::runtime::RuntimeOutcome;
 
 /// Retain only counters before the ephemeral training session is destroyed.
 #[derive(Default)]
@@ -49,15 +50,36 @@ impl Settings {
         material: &str,
         images: &[RuntimeImage],
     ) -> Result<Value> {
+        let (result, usage) = self
+            .independent_turn(job, runtime, instruction, material, images)
+            .await?;
+        ensure!(result.completed, "incomplete training answer");
+        let text = result.text;
+        let value: Value = serde_json::from_str(&dsh::unwrap_json_response(&text).unwrap_or(text))?;
+        Ok(
+            json!({"answer":value,"input_tokens":result.input_tokens,"output_tokens":result.output_tokens,"usage_summary":usage.summary()}),
+        )
+    }
+
+    pub(super) async fn independent_turn(
+        &self,
+        job: Option<&Job>,
+        runtime: Option<&dyn AgentRuntime>,
+        instruction: &str,
+        material: &str,
+        images: &[RuntimeImage],
+    ) -> Result<(RuntimeOutcome, Usage)> {
         let runtime = runtime.or_else(|| match &self.harness {
             Some(ExecutionHarness::Runtime(router)) => Some(router.resolve(None)),
             _ => None,
         });
         let mut usage = Usage::default();
-        let (text, input, output) = if let Some(runtime) = runtime {
+        let result = if let Some(runtime) = runtime {
             let mut session = RuntimeSession::default();
+            // Backends may derive a scratch directory from this identifier.
+            let turn = job.map(|job| format!("assessment-{}-{}", job.id, job.steps));
             let request = RuntimeRequest {
-                job_id: "training",
+                job_id: turn.as_deref().unwrap_or("training"),
                 tier: CapabilityTier::NoTools,
                 system_prompt: instruction,
                 user_prompt: material,
@@ -82,10 +104,7 @@ impl Settings {
                     counters.lock().unwrap().observe(u);
                 }
             };
-            let result =
-                timeout(self.timeout, runtime.run(&mut session, request, &observe)).await??;
-            ensure!(result.completed, "training turn interrupted");
-            (result.text, result.input_tokens, result.output_tokens)
+            timeout(self.timeout, runtime.run(&mut session, request, &observe)).await??
         } else {
             let mut payload = json!({"model":self.model,"stream":false,"messages":[
                 {"role":"system","content":instruction},{"role":"user","content":material}]});
@@ -107,23 +126,17 @@ impl Settings {
                 });
             }
             let choice = &raw["choices"][0];
-            ensure!(
-                choice["finish_reason"] == "stop",
-                "incomplete training answer"
-            );
-            (
-                choice["message"]["content"]
+            RuntimeOutcome {
+                completed: choice["finish_reason"] == "stop",
+                text: choice["message"]["content"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
-                raw["usage"]["prompt_tokens"].as_i64().unwrap_or(0),
-                raw["usage"]["completion_tokens"].as_i64().unwrap_or(0),
-            )
+                input_tokens: raw["usage"]["prompt_tokens"].as_i64().unwrap_or(0),
+                output_tokens: raw["usage"]["completion_tokens"].as_i64().unwrap_or(0),
+            }
         };
-        let value: Value = serde_json::from_str(&dsh::unwrap_json_response(&text).unwrap_or(text))?;
-        Ok(
-            json!({"answer":value,"input_tokens":input,"output_tokens":output,"usage_summary":usage.summary()}),
-        )
+        Ok((result, usage))
     }
 
     pub(super) async fn assess_delivery(
