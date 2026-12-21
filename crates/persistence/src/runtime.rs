@@ -680,6 +680,12 @@ impl Database {
             }
             _ => None,
         };
+        let observation = match &reading {
+            Some(Reading::Study {
+                request, parent, ..
+            }) => Some(crate::knowledge::study::observe(self, job, request, *parent).await?),
+            _ => None,
+        };
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let mut preparation = None;
         if job.purpose == "agenda" {
@@ -690,8 +696,19 @@ impl Database {
             }
         }
         if job.is_knowledge() || reading.is_some() {
-            crate::knowledge::checkpoint(self, &mut tx, job, step, reading, vector, session)
-                .await?;
+            crate::knowledge::checkpoint(
+                self,
+                &mut tx,
+                job,
+                step,
+                reading,
+                crate::knowledge::Prepared {
+                    vector,
+                    observation,
+                },
+                session,
+            )
+            .await?;
             return tx.commit().await.map_err(db_error);
         }
         let mut progress = step.progress.as_str();
@@ -812,7 +829,7 @@ impl Database {
         self.select_job(agent, true).await
     }
     async fn select_job(&self, agent: AgentId, automatic: bool) -> StoreResult<Option<Job>> {
-        let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,
+        let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,saved.study_steps,
             live.contents AS handoff_contents,live.versions AS handoff_versions,saved.handoff_draft,
             CASE WHEN j.purpose='execute' THEN (
                 SELECT jsonb_object_agg(r.input_name,r.value)
@@ -875,7 +892,9 @@ impl Database {
                     (SELECT context FROM preparation_context WHERE id=ap.id)) ELSE '{}'::jsonb END
                 )::text FROM employee_plans ap LEFT JOIN work_patterns w ON w.id=ap.pattern_id WHERE ap.job_id=j.id AND ap.employment_id=j.employment_id
             ) ELSE j.assignment END AS work_context,
-            CASE WHEN k.job_id IS NOT NULL THEN jsonb_build_object('knowledge',k.result)
+            CASE WHEN st.id IS NOT NULL THEN jsonb_build_object('knowledge',st.result,
+                'study',jsonb_build_object('id',st.id,'version',st.version))
+            WHEN k.job_id IS NOT NULL THEN jsonb_build_object('knowledge',k.result)
             WHEN j.purpose='agenda' OR (j.purpose IN ('plan','execute','review','integrate','unblock')
                 AND EXISTS(SELECT FROM tasks WHERE id=j.task_id AND autonomous))
             THEN jsonb_build_object(
@@ -945,6 +964,7 @@ impl Database {
             FROM handoff_ready_jobs j JOIN employments e ON e.id=j.employment_id
             JOIN runtime_jobs saved ON saved.id=j.id
             LEFT JOIN knowledge_sessions k ON k.job_id=j.id
+            LEFT JOIN employee_studies st ON st.id=k.study_id AND st.agent_id=e.agent_id
             LEFT JOIN live_handoffs live ON live.target=j.task_id AND j.purpose IN ('execute','integrate')
             JOIN employee_professional_profiles wp ON wp.employment_id=e.id
             LEFT JOIN current_handbooks h ON h.employment_id=e.id
@@ -968,6 +988,20 @@ impl Database {
             purpose: r.get("purpose"),
             steps: r.get("steps"),
         };
+        if let Some(data) = &mut job.coordination {
+            let remaining = (self.study_limit - r.get::<i32, _>("study_steps")).max(0);
+            if let Some(study) = data.get_mut("study") {
+                study["remaining"] = serde_json::json!(remaining);
+                study["web"] =
+                    serde_json::json!(self.study_tools.as_ref().is_some_and(|t| t.web_enabled()));
+                study["commands"] = serde_json::json!(self
+                    .study_tools
+                    .as_ref()
+                    .is_some_and(|t| t.commands_enabled()));
+            } else if remaining == 0 && !data["knowledge"].is_object() {
+                data["study_exhausted"] = serde_json::json!(true);
+            }
+        }
         if job.is_knowledge() {
             job.progress.clear();
             return Ok(Some(job));

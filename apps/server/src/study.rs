@@ -1,10 +1,75 @@
-//! Private, tool-free text calls for one learner. Only the lab owns the pipe.
+//! Isolated in-service practice tools and the lab's private onboarding pipe.
+use crate::runtime::research;
 use crate::runtime::{assessment::Usage, prompt_json, Settings};
+use ai_company_application::study::{Files, StudyTools, DEFAULT_STUDY_TURNS};
+use ai_company_harness::Harness;
 use ai_company_harness::{codex::CodexRuntime, dsh, runtime::RuntimeEvent};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::env;
 use tokio::time::timeout;
+
+pub(crate) struct EmployeeTools {
+    pub(crate) harness: Harness,
+    pub(crate) commands: bool,
+    pub(crate) web: bool,
+}
+
+impl EmployeeTools {
+    pub(crate) fn configure(
+        db: ai_company_persistence::Database,
+    ) -> Result<ai_company_persistence::Database> {
+        let image = env::var("RUNTIME_SANDBOX_IMAGE")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let limit = env::var("LAB_LEARNING_TURNS")
+            .unwrap_or_else(|_| DEFAULT_STUDY_TURNS.to_string())
+            .parse::<i32>()?;
+        ensure!(
+            (1..=4096).contains(&limit),
+            "LAB_LEARNING_TURNS must be 1..4096"
+        );
+        let tools = Self {
+            commands: image.is_some(),
+            web: env::var("LAB_EMPLOYEE_STUDY_WEB").as_deref() == Ok("true") && research::enabled(),
+            harness: Harness::new(image, 1)?,
+        };
+        Ok(db.with_study_tools(std::sync::Arc::new(tools), limit))
+    }
+}
+
+#[async_trait::async_trait]
+impl StudyTools for EmployeeTools {
+    fn web_enabled(&self) -> bool {
+        self.web
+    }
+    fn commands_enabled(&self) -> bool {
+        self.commands
+    }
+    async fn read(&self, request: Value) -> Value {
+        research::read(&request).await
+    }
+    async fn practice(&self, files: &mut Files, tool: &str, args: &Value) -> Value {
+        match self.harness.practice(files, tool, args).await {
+            Ok(result)
+                if files.values().any(|s| s.contains('\0'))
+                    || result["output"].as_str().is_some_and(|s| s.contains('\0')) =>
+            {
+                json!({"error":"练习仅支持不含空字符的文本。"})
+            }
+            Ok(result) => result,
+            Err(error) => json!({"error":error.to_string()}),
+        }
+    }
+}
+
+// The image is delivered through the model's vision channel, not as text.
+pub(crate) fn preview(job: &ai_company_application::runtime::Job) -> Option<&str> {
+    job.study()?;
+    job.coordination.as_ref()?["knowledge"]["result"]["url"]
+        .as_str()?
+        .strip_prefix("data:image/png;base64,")
+}
 
 fn study_update(first: &Value, mut next: Value) -> Result<String> {
     let previous = first["material"]

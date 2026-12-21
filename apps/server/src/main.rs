@@ -668,6 +668,8 @@ async fn main() -> Result<()> {
         .with_training_root(std::env::var_os("AI_COMPANY_TRAINING_ROOT").map(Into::into))
         .with_output_store(Arc::new(runtime::Workspace));
 
+    let database = study::EmployeeTools::configure(database)?;
+
     if args == ["seed-demo"] {
         anyhow::ensure!(
             database.is_demo_database().await?,

@@ -20,6 +20,7 @@ pub mod ports;
 pub mod project;
 pub mod request;
 pub mod runtime;
+pub mod study;
 pub mod task;
 pub mod training_archive;
 pub mod work_profile;

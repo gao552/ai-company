@@ -93,7 +93,7 @@ def load_lab_settings(path=ROOT / ".env.lab.local.json"):
                "RUNTIME_CODEX_EXE", "RUNTIME_CODEX_HOME", "RUNTIME_CODEX_MODEL", "RUNTIME_CODEX_REASONING_EFFORT",
                "RUNTIME_DSH_EXE", "RUNTIME_DSH_BIN_JS", "RUNTIME_DSH_PERMISSION_MODE",
                "LAB_CHROME_GOOGLE_LOGIN", "LAB_FFMPEG", "RUNTIME_SANDBOX_IMAGE",
-               "LAB_LEARNING_TURNS", "LAB_STUDY_SEARCH"}
+               "LAB_LEARNING_TURNS", "LAB_STUDY_SEARCH", "LAB_EMPLOYEE_STUDY_WEB"}
     if not isinstance(settings, dict) or any(
             k not in allowed or not isinstance(v, str) or "\0" in v for k, v in settings.items()):
         raise ValueError(f"测试台配置项无效，请检查 {path}")

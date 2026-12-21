@@ -327,6 +327,10 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn study(&self) -> Option<&serde_json::Value> {
+        self.coordination.as_ref()?.get("study")
+    }
+
     pub fn is_knowledge(&self) -> bool {
         self.coordination
             .as_ref()

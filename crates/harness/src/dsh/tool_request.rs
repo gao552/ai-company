@@ -119,9 +119,11 @@ fn parse_tagged(text: &str) -> Option<Value> {
                 "materials",
                 "progress",
             ],
+            Some("open_study") => &["action", "question", "resume"],
+            Some("study") => &["action", "request", "memo", "parent"],
             Some("open_knowledge") => &["action", "question"],
             Some("knowledge") => &["action", "request", "memo"],
-            Some("finish_knowledge") => &["action", "takeaway"],
+            Some("finish_knowledge" | "finish_study") => &["action", "takeaway"],
             Some("request_help" | "request_input") => &["action", "request", "progress"],
             Some("forward_inputs") => &["action", "task_id", "inputs", "progress"],
             Some("show_progress") => &["action", "outputs", "progress"],
@@ -299,6 +301,21 @@ mod tests {
         assert_eq!(decode(&done.to_string()), Some(done.clone()));
         assert!(decode(&format!("{done}{STRAY_END}")).is_none());
         assert!(decode(&envelope("done", &[("progress", "不要执行")])).is_none());
+    }
+
+    #[test]
+    fn study_practice_remains_an_employee_decision() {
+        let request = json!({"op":"practice","tool":"list_files","purpose":"查看练习"});
+        let raw = envelope(
+            "tool",
+            &[("action", "study"), ("request", &request.to_string())],
+        )
+        .replace("request\" string=\"true", "request\" string=\"false");
+        assert_eq!(
+            decode(&raw),
+            Some(json!({"action":"study","request":request}))
+        );
+        assert!(decode(&raw.replace("name=\"request\"", "name=\"command\"")).is_none());
     }
 
     #[test]

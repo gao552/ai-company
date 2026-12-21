@@ -44,7 +44,7 @@ pub(crate) use prompt::prompt_json;
 #[path = "runtime/reply.rs"]
 mod reply;
 #[path = "runtime/research.rs"]
-mod research;
+pub(crate) mod research;
 #[path = "runtime/workspace.rs"]
 mod workspace;
 pub struct Workspace;
@@ -229,14 +229,23 @@ impl Settings {
     fn prompts(&self, job: &Job) -> Result<(String, String)> {
         if job.is_knowledge() {
             let question = serde_json::from_str::<Value>(&job.prompt)?;
-            return Ok((
-                format!(
-                    "你是{}。{}",
-                    job.name,
-                    ai_company_application::knowledge::GUIDE
+            use ai_company_application::{knowledge, study};
+            let (guide, operations) = match job.study() {
+                Some(study) if study["remaining"] == 0 => (
+                    r#"本次学习轮次已用完。资料仅作参考。只返回 {"action":"finish_study"}，可附 takeaway（最多800字）带回原工作。"#,
+                    "",
                 ),
-                json!({"question":question["question"],"coordination":job.coordination})
-                    .to_string(),
+                Some(_) => (study::GUIDE, knowledge::OPERATIONS),
+                None => (knowledge::GUIDE, knowledge::OPERATIONS),
+            };
+            let mut input =
+                json!({"question":question["question"],"coordination":job.coordination});
+            if crate::study::preview(job).is_some() {
+                input["coordination"]["knowledge"]["result"]["url"] = json!("见练习附图");
+            }
+            return Ok((
+                format!("你是{}。{guide}{operations}", job.name),
+                input.to_string(),
             ));
         }
         if ai_company_application::action::is_preparation(job) {
@@ -295,6 +304,9 @@ impl Settings {
             system.push_str(&ai_company_application::action::inspection_guide(job));
             system.push_str(&ai_company_application::action::handoff_guide(job));
             system.push_str(&ai_company_application::action::people_guide(&actions));
+            if actions.contains(&"open_study") {
+                system.push_str(ai_company_application::study::OPEN_GUIDE);
+            }
             if actions.contains(&"open_knowledge") {
                 system.push_str(ai_company_application::knowledge::OPEN_GUIDE);
                 if data["associations"].is_array() {
@@ -472,6 +484,11 @@ minutes 是启动会记录，原任务约定和权限不变。
             messages.as_array_mut().unwrap().push(json!({"role":"user","content":[
                 {"type":"text","text":format!("参考资料图 {} · {}", i+1, image.label)},
                 {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{}",image.jpeg)}}
+            ]}));
+        }
+        if let Some(image) = crate::study::preview(job) {
+            messages.as_array_mut().unwrap().push(json!({"role":"user","content":[
+                {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{image}")}}
             ]}));
         }
         let mut data = json!({"model":self.model,"stream":false,"messages":messages});
@@ -1026,6 +1043,12 @@ minutes 是启动会记录，原任务约定和权限不变。
                 base64_data: frame.jpeg.clone(),
             })
             .collect();
+        if let Some(image) = crate::study::preview(job) {
+            references.push(RuntimeImage {
+                mime_type: "image/png".into(),
+                base64_data: image.into(),
+            });
+        }
         references.append(&mut images);
         references.append(&mut inspection_images);
         let images = references;
@@ -3388,6 +3411,227 @@ mod context_tests {
             source,
         )
     }
+    #[tokio::test]
+    async fn employee_study_keeps_private_practice_across_reconnect_and_cites_the_original() {
+        use ai_company_application::{
+            knowledge::KnowledgeStore,
+            study::{Files, StudyTools},
+        };
+        struct Offline(crate::study::EmployeeTools);
+        #[async_trait::async_trait]
+        impl StudyTools for Offline {
+            fn web_enabled(&self) -> bool {
+                true
+            }
+            fn commands_enabled(&self) -> bool {
+                false
+            }
+            async fn read(&self, request: Value) -> Value {
+                assert_eq!(
+                    request,
+                    json!({"kind":"fetch","url":"https://example.org/a","offset":0})
+                );
+                json!({"text":"离线资料正文","url":request["url"]})
+            }
+            async fn practice(&self, files: &mut Files, tool: &str, args: &Value) -> Value {
+                self.0.practice(files, tool, args).await
+            }
+        }
+        let url = env::var("TEST_DATABASE_URL").unwrap();
+        let (db, schema, human, boss, employee, agent, source) = fixture(&url).await;
+        let tools = Arc::new(Offline(crate::study::EmployeeTools {
+            harness: Harness::new(None, 1).unwrap(),
+            commands: false,
+            web: false,
+        }));
+        let db = db.with_study_tools(tools.clone(), 7);
+        TaskService::new(&db, Human(human))
+            .propose_delivery(
+                None,
+                Proposal {
+                    parent: None,
+                    candidate: employee,
+                    objective: "制作文本".into(),
+                    criteria: "正式要求".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: Some(source),
+                    refs: vec!["a".into()],
+                    outputs: vec!["text".into()],
+                    checks: vec![],
+                    spec_refs: vec![],
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        db.advance_deliveries().await.unwrap();
+        db.advance_deliveries().await.unwrap();
+        let settings = Settings {
+            execution_epoch: None,
+            endpoint: None,
+            model: "offline".into(),
+            harness: None,
+            key: None,
+            thinking: None,
+            effort: None,
+            slots: 1,
+            slice: Duration::from_secs(1),
+            timeout: Duration::from_secs(3),
+        };
+        let act = async |db: &Database, job: &Job, decision: Value| {
+            let step = parse_step_text(&decision.to_string(), 2, 1, job);
+            assert_eq!(step.outcome, Outcome::Coordinate, "{decision}");
+            db.checkpoint_session(
+                job,
+                &step,
+                Some(if job.is_knowledge() {
+                    b"private"
+                } else {
+                    b"original"
+                }),
+            )
+            .await
+            .unwrap();
+            db.next_job(agent).await.unwrap().unwrap()
+        };
+        let job = db.next_job(agent).await.unwrap().unwrap();
+        let study = act(
+            &db,
+            &job,
+            json!({"action":"open_study","question":"试验颜色"}),
+        )
+        .await;
+        assert_eq!(Settings::job_tier(&study), CapabilityTier::NoTools);
+        assert!(db.tool_session(&study).await.unwrap().is_none());
+        let (system, user) = settings.prompts(&study).unwrap();
+        assert!(system.contains("finish_study") && !system.contains("finish_knowledge"));
+        assert!(!user.contains("正式要求"));
+        let fetched = act(
+            &db,
+            &study,
+            json!({"action":"study","request":{"op":"fetch","url":"https://example.org/a"}}),
+        )
+        .await;
+        let source = &fetched.coordination.as_ref().unwrap()["knowledge"]["record"];
+        let practice = |tool: &str, args: Value| json!({"action":"study","request":{"op":"practice","tool":tool,"purpose":"颜色练习","args":args}});
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#;
+        let written = act(
+            &db,
+            &fetched,
+            practice("write_file", json!({"path":"a.svg","content":svg})),
+        )
+        .await;
+        let original = &written.coordination.as_ref().unwrap()["knowledge"]["record"];
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let db = Database::connect(&format!("{url}{sep}options[search_path]={schema}"), 3)
+            .await
+            .unwrap()
+            .with_study_tools(tools, 7);
+        let resumed = db.next_job(agent).await.unwrap().unwrap();
+        assert_eq!(resumed.coordination, written.coordination);
+        let edited = act(
+            &db,
+            &resumed,
+            practice(
+                "edit_file",
+                json!({"path":"a.svg","old":"red","new":"blue"}),
+            ),
+        )
+        .await;
+        let viewed = act(
+            &db,
+            &edited,
+            practice("view_image", json!({"path":"a.svg"})),
+        )
+        .await;
+        let payload = settings.payload(&viewed).unwrap();
+        assert!(!payload["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("base64"));
+        assert!(payload["messages"][2]["content"][0]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        let blocked = act(
+            &db,
+            &viewed,
+            practice("read_shared_file", json!({"id":"private"})),
+        )
+        .await;
+        assert!(blocked.coordination.as_ref().unwrap()["knowledge"]["result"]["error"].is_string());
+        let denied = &blocked.coordination.as_ref().unwrap()["knowledge"]["record"];
+        let citation = |records: Value| json!({"op":"save_knowledge","title":"配色","content":"待验证","evidence":records});
+        for (actor, record) in [(employee, denied), (boss, original)] {
+            let invalid = serde_json::from_value(citation(json!([record]))).unwrap();
+            assert!(db.knowledge(actor, &invalid).await.is_err());
+        }
+        let saved = act(
+            &db,
+            &blocked,
+            json!({"action":"knowledge","request":citation(json!([original,source]))}),
+        )
+        .await;
+        let id = &saved.coordination.as_ref().unwrap()["knowledge"]["id"];
+        assert!(id.is_string());
+        let read = act(
+            &db,
+            &saved,
+            json!({"action":"knowledge","request":{"op":"read_knowledge","id":id}}),
+        )
+        .await;
+        assert_eq!(
+            read.coordination.as_ref().unwrap()["knowledge"]["evidence"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            ai_company_application::action::available(&read),
+            ["finish_study"]
+        );
+        let final_prompt = settings.prompts(&read).unwrap().0;
+        assert!(final_prompt.contains("finish_study") && !final_prompt.contains("practice"));
+        let work = act(
+            &db,
+            &read,
+            json!({"action":"finish_study","takeaway":"保持对比度"}),
+        )
+        .await;
+        assert_eq!(job.prompt, work.prompt);
+        assert_eq!(job.progress, work.progress);
+        assert_eq!(db.tool_session(&work).await.unwrap().unwrap(), b"original");
+        assert!(!ai_company_application::action::available(&work).contains(&"open_study"));
+        let ctx = work.coordination.unwrap();
+        assert_eq!(ctx["knowledge_takeaway"], "保持对比度");
+        assert!(!ctx.to_string().contains("颜色练习"));
+        for (record, part, text) in [
+            (original, "snapshot", "red"),
+            (source, "text", "离线资料正文"),
+            (
+                &edited.coordination.as_ref().unwrap()["knowledge"]["record"],
+                "snapshot",
+                "blue",
+            ),
+        ] {
+            let cmd =
+                serde_json::from_value(json!({"op":"read_evidence","record":record,"part":part}))
+                    .unwrap();
+            assert!(db.knowledge(employee, &cmd).await.unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains(text));
+            assert!(db.knowledge(boss, &cmd).await.is_err());
+        }
+        db.pool()
+            .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn automatic_association_is_private_charged_once_and_optional_on_rework() {
         use ai_company_application::knowledge::{Embeddings, KnowledgeStore};

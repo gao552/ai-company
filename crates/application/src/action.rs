@@ -198,6 +198,9 @@ fn team_purpose(purpose: &str) -> bool {
     matches!(purpose, "plan" | "review" | "integrate" | "unblock")
 }
 
+const OPEN_STUDY: &str = "open_study";
+const STUDY: &str = "study";
+const FINISH_STUDY: &str = "finish_study";
 const OPEN_KNOWLEDGE: &str = "open_knowledge";
 const KNOWLEDGE: &str = "knowledge";
 const FINISH_KNOWLEDGE: &str = "finish_knowledge";
@@ -504,6 +507,13 @@ impl Coordination {
 }
 
 pub fn available(job: &Job) -> Vec<&'static str> {
+    if let Some(study) = job.study() {
+        return if study["remaining"] == 0 {
+            vec![FINISH_STUDY]
+        } else {
+            vec![KNOWLEDGE, STUDY, FINISH_STUDY]
+        };
+    }
     if job.is_knowledge() {
         return vec![KNOWLEDGE, FINISH_KNOWLEDGE];
     }
@@ -541,6 +551,15 @@ pub fn available(job: &Job) -> Vec<&'static str> {
         }
         if matches!(job.purpose.as_str(), "agenda" | "execute") || team_purpose(&job.purpose) {
             result.push(OPEN_KNOWLEDGE);
+            if data["study_exhausted"] != true
+                && (job.purpose != "agenda"
+                    || matches!(
+                        assignment(job)["source"].as_str(),
+                        Some("personal" | "initiative" | "duty")
+                    ))
+            {
+                result.push(OPEN_STUDY);
+            }
         }
         if job.purpose == "execute" || team_purpose(&job.purpose) {
             result.push(UPDATE_INTRODUCTION);
@@ -707,6 +726,9 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                     | INSPECTION_FEEDBACK
                     | REQUEST_INPUT
                     | FORWARD_INPUTS
+                    | OPEN_STUDY
+                    | STUDY
+                    | FINISH_STUDY
                     | OPEN_KNOWLEDGE
                     | KNOWLEDGE
                     | FINISH_KNOWLEDGE
@@ -739,7 +761,7 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
     if !available(job).contains(&action) {
         return None;
     }
-    if action == OPEN_KNOWLEDGE || job.is_knowledge() {
+    if matches!(action, OPEN_KNOWLEDGE | OPEN_STUDY) || job.is_knowledge() {
         crate::knowledge::Reading::parse(raw)?;
         return Some((Outcome::Coordinate, raw.into()));
     }

@@ -100,7 +100,7 @@ fn settings() -> Option<(PathBuf, PathBuf)> {
     Some((python, reader))
 }
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     settings().is_some()
 }
 
@@ -170,7 +170,7 @@ async fn invoke(python: PathBuf, reader: PathBuf, request: &Value) -> Result<Val
     Ok(output)
 }
 
-pub(super) async fn read(request: &Value) -> Value {
+pub(crate) async fn read(request: &Value) -> Value {
     if !valid(request) {
         return json!({"error":"请只提交公开检索词或公开网址和可选的非负整数偏移量。"});
     }

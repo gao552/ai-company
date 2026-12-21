@@ -233,7 +233,7 @@ Harness 用提示词说明身份、职责、当前事实、制度和可用操作
 | [P1-1 招聘与岗位定义](#p1-1--招聘与岗位定义) | 首会、征询、日常工作和正式派工可提出用人需求。所有者审批后，候选人在申请部门培训上岗。 |
 | [P1-2 自主递归学习](#p1-2--自主递归学习) | 研究岗位、展开和复用目标、查阅原文、动手练习、暂停和恢复。隔离测试使用离线资料与模拟模型。 |
 | [P1-4 持久化知识管理](docs/knowledge_and_growth.md#p1-4-持久化知识管理) | 已实现 [P1-4.1 知识存储与关联、P1-4.2 培训继承、P1-4.3 工作经历与知识提炼、P1-4.4 递归索引与检索、P1-4.5 独立查阅上下文](#个人知识与培训继承)。P1-4.6 已实现[个人语义索引与主动检索](#个人语义检索)和[自动联想](docs/knowledge_and_growth.md#自动联想)，效果对比待验证。 |
-| [P1-5 持续成长](docs/knowledge_and_growth.md#p1-5-持续成长) | 设计已确认，待实施。员工可以根据反馈自主安排在岗学习和验证，也可以选择其他行动。 |
+| [P1-5 持续成长](docs/knowledge_and_growth.md#p1-5-持续成长) | V1 已接入 [P1-5.3 在岗自主学习与专项实践](#在岗自主学习与专项实践)。其余成长机制暂缓到 V1 测试后。 |
 
 #### 协作中的其他断点
 
@@ -831,6 +831,24 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 
 `retire` 作用于当前版本。归档或被替代的版本仍可用 `revision` 按 ID 追溯。遗忘仅隐藏指定版本，不物理删除或级联清除其他版本、衍生内容。归档和遗忘后该键保留。第一版由调用方提供各层内容，未接入自动采集、模型蒸馏和上下文注入。
 
+## 在岗自主学习与专项实践
+
+应用 [0061 迁移](migrations/0061_employee_study.sql) 后，在职员工可在自主工作、个人计划、岗位例行职责和自主时段中选择 `open_study`。不触发招聘、手册编写、任命或项目提交。学习时 `GET /employee/v1/work` 返回 `purpose=study`。沿用原工作编号，每步用最新 `step` 提交一个 `decision`，例如依次执行以下操作。
+
+```jsonl
+{"action":"open_study","question":"怎样让夜景里的台阶更清楚？"}
+{"action":"study","request":{"op":"discover","title":"比较局部补光与整体提亮"}}
+{"action":"study","request":{"op":"practice","purpose":"试做台阶轮廓","tool":"write_file","args":{"path":"step.svg","content":"<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'><rect width='80' height='40' fill='#122'/><path d='M0 30H40V20H80' fill='none' stroke='#fea'/></svg>"}}}
+{"action":"study","request":{"op":"practice","purpose":"看轮廓","tool":"view_image","args":{"path":"step.svg"}}}
+{"action":"finish_study","takeaway":"试着只提亮台阶边缘，再放回完整场景检查。"}
+```
+
+- `coordination.study` 给出本人学习编号、可用权限和本工作剩余学习轮次。最新结果在 `coordination.knowledge`，可在 `request` 外写 `memo` 保留私有要点。原工作进度、附件、项目文件和工具会话不进入学习区。可直接结束，也可用 `takeaway` 带回最多 800 字。
+- `study` 操作可在外层用 `parent` 指向本次学习的 `discover` 记录，递归展开问题。`note` 用 `content` 写笔记，`catalog` 用可选 `offset` 浏览，`inspect` 用 `record` 回看。学习区也可用下节的 `knowledge` 操作查阅、修订和保存知识，`evidence` 可引用已取回正文的 `fetch` 和带快照的 `practice` 记录编号。平台不自动提炼结论。
+- `practice` 复用岗前练习工具。用字符串参数读写、修改、检索文本和预览图片。每份快照最多 128 个文件、合计 2 MiB。配置 `RUNTIME_SANDBOX_IMAGE` 后可在隔离容器内使用 `run_python` 和 `shell`。练习文件不进入项目。
+- 公网读取默认关闭。在本机测试台配置 `LAB_EMPLOYEE_STUDY_WEB` 为字符串 `"true"` 后，员工可用 `search` 加 `query` 搜索，或 `fetch` 加 `url` 和可选 `offset` 分段读取公开 HTTPS 文字资料。使用会前调研的读取器，授权与会前调研分开。检索词和网址会发送给外部站点，勿包含内部信息。
+- 进度、已读资料片段和练习快照随本人保存在公司 PostgreSQL。退出后可用知识操作 `list_studies` 查编号，再用 `{"action":"open_study","resume":"学习UUID"}` 继续。每份原工作默认共享 32 轮。显式设置 `LAB_LEARNING_TURNS` 会同时覆盖在岗学习与岗前培训各自的默认值。学习中的 `study` 和 `knowledge` 每步各用一轮，退出重进不重置。耗尽时只能 `finish_study` 返回，后续工作可接续学习。
+
 ## 个人知识与培训继承
 
 员工在自主工作或个人计划中可用 `open_knowledge` 带着问题进入独立查阅。原任务保留进度、文件和工具会话。查阅与原工作共用员工、工作编号、步数和预算。以下三行分别是三个工作步骤的 `decision` 示例，每步都用当前 `step` 提交。
@@ -857,7 +875,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 | `read_knowledge` | 传 `id` 查看内容、依据和双向关联。可传 `version` 查看旧版或已归档条目。关联显示相邻条目的当前版本。 |
 | `link_knowledge`、`unlink_knowledge` | 指定 `source`、`target` 和 `relation`（`contains`、`related`、`supports`、`contradicts`）。建立或更新关联时可写 `description`。 |
 | `revise_knowledge`、`attach_evidence`、`archive_knowledge` | 均传 `id` 和当前版本 `expected`。修订提交完整标题和正文，省略 `evidence` 沿用依据，传数组则替换。补充依据传 `record`。修订和补充均生成新版。归档后退出日常检索。 |
-| `list_evidence`、`read_evidence` | 前者列出本人培训档案，可按招聘申请 UUID `request` 筛选。后者传 `record` 读取培训或工作依据，默认看元数据。资料可选 `part` 为 `text` 或 `original`，练习可选 `receipt` 或 `snapshot`，工作记录可选 `snapshot` 查看该版成果和已保存的文件引用。 |
+| `list_evidence`、`read_evidence` | 前者列出本人培训与在岗学习记录，可按招聘申请 UUID `request` 筛选培训。后者传 `record` 读取学习、培训或工作依据，默认看元数据。在岗学习可读 `receipt`，已读正文和笔记可读 `text`，练习可读 `snapshot`。资料可选 `part` 为 `text` 或 `original`，练习可选 `receipt` 或 `snapshot`，工作记录可选 `snapshot` 查看该版成果和已保存的文件引用。 |
 
 检索、关联、档案目录每页 12 条，使用返回的 `next_offset` 作为下一次的 `offset`。资料正文、练习记录和快照每页 4000 字符。原件每页 2048 字节，按十六进制返回，偏移单位为字节。
 
@@ -1104,7 +1122,7 @@ migrations                  # 组织、记忆、文档、消息、任务、日�
 - 分工结果可在 `packages` 同级附加 `"follow_up":{"title":"检查交接进度","after_minutes":30,"wake_on":"progress"}`。成功派发任务和登记跟进计划在同一事务完成。
 - 自主工作期间可单独返回 `{"action":"schedule","plan":{"title":"整理调研笔记","after_minutes":20,"personal":true},"progress":"已记录待办"}`。普通任务登记计划后继续工作，个人工作时段则保存本次记录并结束。默认关联当前负责的任务，`personal: true` 使计划独立于任务存续。
 - 可选正整数分钟、事件或两者。每份计划只触发一次。`progress` 关注关联任务及其直属子任务的新事件。`message` 关注登记后收到且仍未确认的普通消息，排除会议通知。查看触发消息不自动确认收件。
-- `message` 动作按当前任职发送内部消息，`meet` 沿用会议制度。`cancel_plan` 可取消当前范围内尚未触发的自动计划。个人工作通过 `done` 保存笔记，不会提交项目成果。工作上下文只含授权的任务概况、触发消息、同一范围最近一条个人工作记录和协作信息，不提供其他员工草稿。该时段没有文件执行工具。
+- `message` 动作按当前任职发送内部消息，`meet` 沿用会议制度。`cancel_plan` 可取消当前范围内尚未触发的自动计划。个人工作通过 `done` 保存笔记，不会提交项目成果。工作上下文只含授权的任务概况、触发消息、同一范围最近一条个人工作记录和协作信息，不提供其他员工草稿。个人工作不直接操作项目文件，可进入私人学习区做练习。
 - 暂停任职时不派发工作，结束任职或失去关联任务后旧计划失效。测试台只展示个人计划的时间、触发方式和状态，隐藏标题和工作记录。
 
 真人员工或程序可用当前任职凭证管理自己的计划。以下示例使用 `POST /employee/v1/plans`。同一任职重放相同 `request_id` 和内容时复用原计划。

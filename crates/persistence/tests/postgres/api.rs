@@ -1198,6 +1198,94 @@ async fn knowledge_session_restricts_the_employee_work_api_until_return() {
 }
 
 #[tokio::test]
+async fn study_in_a_personal_plan_keeps_notes_private_and_resumes() {
+    use ai_company_application::employee::EmployeeCredentialStore;
+    async fn check(db: &Database) {
+        let (org, _, boss) = super::employees::setup(db).await;
+        let owner = org.company().await.unwrap().owner_id;
+        let (_, job) = super::inspection::personal_agenda(db, boss).await;
+        let me = Client {
+            app: ai_company_api::employee_tools(Arc::new(db.clone())),
+            token: db.issue_employee_token(owner, boss, 3600).await.unwrap(),
+        };
+        let work = "/employee/v1/work";
+        let reply = format!("{work}/{}", job.id);
+        let send = async |step: i64, decision: Value| {
+            me.post(&reply, "", json!({"step":step,"decision":decision}))
+                .await;
+            me.get(work).await
+        };
+        let first = send(job.steps, json!({"action":"open_study","question":"夜景"})).await;
+        assert_eq!(first["purpose"], "study");
+        assert_eq!(first["assignment"], json!({"question":"夜景"}));
+        assert_eq!(
+            first["actions"],
+            json!(["knowledge", "study", "finish_study"])
+        );
+        let id = &first["coordination"]["study"]["id"];
+        me.request(
+            "POST",
+            &reply,
+            "",
+            None,
+            json!({"step":job.steps+1,"decision":{"action":"finish_knowledge"}}),
+            422,
+        )
+        .await;
+        let second = send(
+            job.steps + 1,
+            json!({"action":"study","request":{"op":"discover","title":"路灯"}}),
+        )
+        .await;
+        let goal = &second["coordination"]["knowledge"]["record"];
+        let third = send(
+            job.steps+2,
+            json!({"action":"study","parent":goal,"memo":"私人草稿","request":{"op":"discover","title":"照明范围"}})
+        ).await;
+        assert_eq!(third["coordination"]["knowledge"]["parent"], *goal);
+        let denied = send(
+            job.steps + 3,
+            json!({"action":"study","request":{"op":"search","query":"test"}}),
+        )
+        .await;
+        assert!(denied["coordination"]["knowledge"]["result"]["error"].is_string());
+        let back = send(job.steps + 4, json!({"action":"finish_study"})).await;
+        assert_eq!(back["purpose"], "agenda");
+        assert!(!back.to_string().contains("私人草稿"));
+        let studies = me
+            .post("/employee/v1/knowledge", "", json!({"op":"list_studies"}))
+            .await;
+        assert_eq!(studies["items"][0]["id"], *id);
+        let reopened = send(job.steps + 5, json!({"action":"open_study","resume":id})).await;
+        assert_eq!(reopened["coordination"]["knowledge"]["memo"], "私人草稿");
+        assert_eq!(reopened["coordination"]["study"]["remaining"], 29);
+        let catalog = send(
+            job.steps + 6,
+            json!({"action":"study","request":{"op":"catalog"}}),
+        )
+        .await;
+        assert!(catalog["coordination"]["knowledge"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["parent"] == *goal));
+        let inspected = send(
+            job.steps + 7,
+            json!({"action":"study","request":{"op":"inspect","record":goal}}),
+        )
+        .await;
+        assert_eq!(inspected["coordination"]["knowledge"]["title"], "路灯");
+        let finished = send(
+            job.steps + 8,
+            json!({"action":"finish_study","takeaway":"核对照明"}),
+        )
+        .await;
+        assert_eq!(finished["coordination"]["knowledge_takeaway"], "核对照明");
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn knowledge_nodes_keep_their_links_and_history_across_rehire() {
     use super::employees::{profile, setup};
     use ai_company_application::{employee::EmployeeCredentialStore, organization::Assignment};

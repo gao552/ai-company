@@ -13,6 +13,12 @@ use uuid::Uuid;
 
 mod association;
 mod semantic;
+pub(crate) mod study;
+
+pub(super) struct Prepared {
+    pub(super) vector: Option<Vec<f32>>,
+    pub(super) observation: Option<study::Observation>,
+}
 mod work;
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -40,33 +46,53 @@ pub(super) async fn checkpoint(
     job: &Job,
     step: &Step,
     reading: Option<Reading>,
-    vector: Option<Vec<f32>>,
+    prepared: Prepared,
     session: Option<&[u8]>,
 ) -> StoreResult<()> {
     let active = job.is_knowledge();
+    let studying = job.study().is_some();
+    let charge = studying
+        && matches!(
+            reading,
+            Some(Reading::Study { .. } | Reading::Knowledge { .. })
+        );
+    let opening = matches!(reading, Some(Reading::OpenStudy { .. }));
     let (state, takeaway) = match &reading {
         Some(Reading::OpenKnowledge { .. })
             if ai_company_application::action::available(job).contains(&"open_knowledge") =>
         {
             ("ready", None)
         }
+        Some(Reading::OpenStudy { .. })
+            if ai_company_application::action::available(job).contains(&"open_study") =>
+        {
+            ("ready", None)
+        }
+        Some(Reading::Study { .. }) if studying => ("ready", None),
         Some(Reading::Knowledge { .. }) if active => ("ready", None),
-        Some(Reading::FinishKnowledge { takeaway }) if active => (
+        Some(Reading::FinishStudy { takeaway }) if studying => (
+            "ready",
+            takeaway.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ),
+        Some(Reading::FinishKnowledge { takeaway }) if active && !studying => (
             "ready",
             takeaway.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         ),
         None if active && step.outcome == Outcome::Failed => ("failed", None),
         _ => return Err(StoreError::StaleVersion),
     };
-    let previous: Option<Value> = sqlx::query_scalar(
+    let (previous, study_id, owner): (Option<Value>, Option<Uuid>, Uuid) = sqlx::query_as(
         "UPDATE runtime_jobs j SET state=$5,steps=j.steps+1,queue_position=DEFAULT,
             input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),
             team_lookup=CASE WHEN (j.team_lookup->>'step')::bigint=j.steps
                 THEN jsonb_set(j.team_lookup,'{step}',to_jsonb(j.steps+1)) END,
-            tool_session=coalesce($8,j.tool_session),knowledge_takeaway=$9
+            tool_session=coalesce($8,j.tool_session),knowledge_takeaway=$9,study_steps=j.study_steps+$11
          FROM scoped_runtime_jobs s LEFT JOIN knowledge_sessions k ON k.job_id=s.id
+         LEFT JOIN employee_studies st ON st.id=k.study_id AND st.agent_id=s.agent_id
          WHERE s.id=j.id AND j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.purpose=$4
-            AND j.state='ready' AND (k.job_id IS NOT NULL)=$10 RETURNING k.result",
+            AND j.state='ready' AND (k.job_id IS NOT NULL)=$10 AND (k.study_id IS NOT NULL)=$12
+            AND (NOT $13 OR j.study_steps<$14)
+            RETURNING coalesce(st.result,k.result),k.study_id,s.agent_id",
     )
     .bind(job.id)
     .bind(job.employment.into_uuid())
@@ -78,6 +104,10 @@ pub(super) async fn checkpoint(
     .bind(session.filter(|_| !active))
     .bind(takeaway)
     .bind(active)
+    .bind(i32::from(charge))
+    .bind(studying)
+    .bind(charge || opening)
+    .bind(db.study_limit)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_error)?
@@ -92,7 +122,32 @@ pub(super) async fn checkpoint(
                 .map_err(db_error)?;
             return Ok(());
         }
-        Some(Reading::FinishKnowledge { .. }) => {
+        Some(Reading::OpenStudy { question, resume }) => {
+            return study::open(tx, job, owner, question, resume).await;
+        }
+        Some(Reading::Study {
+            request,
+            parent,
+            memo,
+        }) => {
+            let id = study_id.ok_or(StoreError::StaleVersion)?;
+            let mut result = study::record(
+                tx,
+                id,
+                owner,
+                &request,
+                parent,
+                prepared.observation.ok_or(StoreError::StaleVersion)?,
+            )
+            .await?;
+            request.keep_context(
+                &previous.ok_or(StoreError::StaleVersion)?,
+                memo,
+                &mut result,
+            );
+            return study::save(tx, job, id, owner, result).await;
+        }
+        Some(Reading::FinishKnowledge { .. } | Reading::FinishStudy { .. }) => {
             sqlx::query("DELETE FROM knowledge_sessions WHERE job_id=$1")
                 .bind(job.id)
                 .execute(&mut **tx)
@@ -103,16 +158,17 @@ pub(super) async fn checkpoint(
         Some(Reading::Knowledge { request, memo }) => (request, memo),
         None => return Ok(()),
     };
-    let owner: Uuid = sqlx::query_scalar(
-        "SELECT agent_id FROM employments WHERE id=$1 AND status='active' FOR SHARE",
-    )
-    .bind(job.employment.into_uuid())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db_error)?
-    .ok_or(StoreError::StaleVersion)?;
+    sqlx::query("SELECT agent_id FROM employments WHERE id=$1 AND status='active' FOR SHARE")
+        .bind(job.employment.into_uuid())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(StoreError::StaleVersion)?;
     let mut save = tx.begin().await.map_err(db_error)?;
-    let mut result = match db.apply_knowledge(&mut save, owner, &command, vector).await {
+    let mut result = match db
+        .apply_knowledge(&mut save, owner, &command, prepared.vector)
+        .await
+    {
         Ok(value) => {
             save.commit().await.map_err(db_error)?;
             value
@@ -128,6 +184,9 @@ pub(super) async fn checkpoint(
         memo,
         &mut result,
     );
+    if let Some(id) = study_id {
+        return study::save(tx, job, id, owner, result).await;
+    }
     sqlx::query("UPDATE knowledge_sessions SET result=$2 WHERE job_id=$1")
         .bind(job.id)
         .bind(result)
@@ -150,9 +209,12 @@ async fn evidence_page(
     query: &str,
     offset: u32,
 ) -> Result<Value> {
-    let items = sqlx::query_scalar("SELECT jsonb_build_object('record',id,'request',request_id,'kind',kind,'ordinal',ordinal,'title',title)
-        FROM training_records WHERE agent_id=$1 AND ($2::uuid IS NULL OR request_id=$2)
-        AND strpos(lower(title),lower($3))>0 ORDER BY request_id,kind,ordinal LIMIT 13 OFFSET $4")
+    let items = sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('record',id,'request',request_id,'study',study_id,'kind',kind,'ordinal',ordinal,'title',title))
+        FROM (SELECT id,request_id,NULL::uuid AS study_id,kind,ordinal,title FROM training_records
+              WHERE agent_id=$1 AND ($2::uuid IS NULL OR request_id=$2)
+              UNION ALL SELECT id,NULL,study_id,kind,ordinal,title FROM study_evidence
+              WHERE agent_id=$1 AND $2 IS NULL) r
+        WHERE strpos(lower(title),lower($3))>0 ORDER BY request_id,study_id,kind,ordinal LIMIT 13 OFFSET $4")
         .bind(owner).bind(request).bind(query).bind(i64::from(offset)).fetch_all(&mut **tx).await.map_err(db_error)?;
     Ok(page(items, offset))
 }
@@ -166,8 +228,8 @@ async fn evidence_for_revision(
 ) -> Result<()> {
     if let Some(parent) = previous {
         sqlx::query(
-            "INSERT INTO knowledge_evidence(agent_id,revision,training_id,event_id,inspection_id,verification_id)
-            SELECT agent_id,$2,training_id,event_id,inspection_id,verification_id FROM knowledge_evidence
+            "INSERT INTO knowledge_evidence(agent_id,revision,training_id,event_id,inspection_id,verification_id,study_record)
+            SELECT agent_id,$2,training_id,event_id,inspection_id,verification_id,study_record FROM knowledge_evidence
             WHERE agent_id=$1 AND revision=$3",
         )
         .bind(owner)
@@ -179,13 +241,15 @@ async fn evidence_for_revision(
     }
     if !evidence.is_empty() {
         let inserted = sqlx::query(
-            "INSERT INTO knowledge_evidence(agent_id,revision,training_id,event_id,inspection_id,verification_id)
-            SELECT agent_id,$2::uuid,id,NULL,NULL,NULL FROM training_records WHERE agent_id=$1 AND id=ANY($3)
+            "INSERT INTO knowledge_evidence(agent_id,revision,training_id,event_id,inspection_id,verification_id,study_record)
+            SELECT agent_id,$2::uuid,id,NULL::uuid,NULL::uuid,NULL::uuid,NULL::uuid FROM training_records WHERE agent_id=$1 AND id=ANY($3)
+            UNION ALL
+            SELECT agent_id,$2,NULL,NULL,NULL,NULL,id FROM study_evidence WHERE agent_id=$1 AND id=ANY($3)
             UNION ALL
             SELECT $1,$2,NULL,
                    CASE WHEN kind NOT IN ('inspection','verification') THEN id END,
                    CASE WHEN kind='inspection' THEN id END,
-                   CASE WHEN kind='verification' THEN id END
+                   CASE WHEN kind='verification' THEN id END,NULL
             FROM personal_work($1) WHERE id=ANY($3)
             ON CONFLICT DO NOTHING",
         )
@@ -454,12 +518,14 @@ impl Database {
                     'title',title,'content',content,'version',version,'status',status,'created_at',created_at,
                     'evidence',ARRAY(SELECT CASE WHEN k.training_id IS NOT NULL THEN
                         jsonb_build_object('record',r.id,'title',r.title,'kind',r.kind,'request',r.request_id)
+                      WHEN k.study_record IS NOT NULL THEN jsonb_build_object('record',sr.id,'title',sr.title,'kind',sr.kind,'study',sr.study_id)
                       ELSE jsonb_strip_nulls(jsonb_build_object('record',w.id,'title',left(w.title,160),
                         'kind',w.kind,'task_id',w.task_id,'task_version',w.task_version,
                         'submission_version',w.submission_version,'preview_version',w.preview_version)) END
                       FROM knowledge_evidence k
                       LEFT JOIN training_records r ON r.agent_id=k.agent_id AND r.id=k.training_id
-                      LEFT JOIN personal_work($1) w ON k.training_id IS NULL AND w.id=k.record_id
+                      LEFT JOIN study_records sr ON sr.agent_id=k.agent_id AND sr.id=k.study_record
+                      LEFT JOIN personal_work($1) w ON k.study_record IS NULL AND k.training_id IS NULL AND w.id=k.record_id
                       WHERE k.agent_id=e.agent_id AND k.revision=e.id ORDER BY r.kind,r.ordinal,k.record_id))
                     FROM memory_entries e WHERE agent_id=$1 AND entry_key=$2 AND title IS NOT NULL AND
                     (($3::int IS NULL AND status='active') OR version=$3)")
@@ -467,6 +533,7 @@ impl Database {
                 node["links"] = links(tx, owner, *id, None, &Direction::Both, *offset).await?;
                 Ok(node)
             }
+            ListStudies { offset } => study::list(tx, owner, *offset).await,
             ListEvidence { request, offset } => {
                 evidence_page(tx, owner, *request, "", *offset).await
             }
@@ -475,6 +542,9 @@ impl Database {
                 part,
                 offset,
             } => {
+                if let Some(result) = study::read(tx, owner, *record, part, *offset).await? {
+                    return Ok(result);
+                }
                 if let Some(result) = work::read(tx, owner, *record, part, *offset).await? {
                     return Ok(result);
                 }

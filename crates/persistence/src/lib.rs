@@ -43,6 +43,8 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
+    study_tools: Option<std::sync::Arc<dyn ai_company_application::study::StudyTools>>,
+    study_limit: i32,
     training_root: Option<std::path::PathBuf>,
     occupied: operations::Occupied,
     outputs: Option<std::sync::Arc<dyn ai_company_application::delivery::OutputStore>>,
@@ -60,9 +62,21 @@ impl Database {
             pool,
             outputs: None,
             embeddings: None,
+            study_tools: None,
+            study_limit: ai_company_application::study::DEFAULT_STUDY_TURNS,
             training_root: None,
             occupied: Default::default(),
         })
+    }
+
+    pub fn with_study_tools(
+        mut self,
+        tools: std::sync::Arc<dyn ai_company_application::study::StudyTools>,
+        limit: i32,
+    ) -> Self {
+        self.study_tools = Some(tools);
+        self.study_limit = limit;
+        self
     }
 
     pub fn with_training_root(mut self, root: Option<std::path::PathBuf>) -> Self {
