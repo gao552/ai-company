@@ -26,6 +26,7 @@ mod operations;
 mod preparation;
 mod project;
 mod repository;
+mod reuse;
 mod runtime;
 mod support;
 mod task;

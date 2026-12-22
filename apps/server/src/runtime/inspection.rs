@@ -126,6 +126,7 @@ fn capture(
         let ctx = DeliveryContext {
             isolated,
             shared_cwd: false,
+            dsh_workspace_write: false,
             files: &session.files,
             workspace_dir: None,
             artifact_store: store.as_ref(),

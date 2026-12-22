@@ -259,6 +259,11 @@ impl Settings {
         if job.is_kickoff() || job.purpose == "plan" {
             system.push_str(boundary::GUIDE);
         }
+        if reply::can_reuse(job) {
+            system.push_str(r#"
+这是本轮最后一项验收。先独立验收当前子任务，不合格仍应退回。若通过，再对照 reuse.parent 的完整要求，核对本次成果与 reuse.accepted 中已验收的其他成果。reuse.sources 仅表示交付项同名且来源唯一，不代表工作已经完成。
+若所有要求均已满足，无需改动文件、合并内容或解决冲突，请一次返回 {"action":"approve","progress":"当前子任务的验收依据","reuse":"向上级或用户交付的完整汇总，包含要求的结论和说明"}。系统将按 sources 原样转交成果，不用复制文件、重写正文或返回 outputs。若子任务合格但父任务还需加工或无法确认，按普通 approve 返回，省略 reuse，另行整合。"#);
+        }
         if job.purpose == "meeting"
             && serde_json::from_str::<Value>(&job.prompt)
                 .is_ok_and(|data| data["private_preparation"].is_object())
@@ -308,7 +313,7 @@ impl Settings {
                 .then(|| workspace::path_for(job))
                 .flatten()
             {
-                system.push_str(&format!(r#" 本组共享工作目录为 {}，个人任务资料另存。协作工具、版本约定和整合方法由团队决定。提交共享文件或目录可在 outputs 对应字段填写 {{"workspace":"相对路径"}}，根目录用 "."。使用 Git 时可交付完整提交哈希。"#,path.display()));
+                system.push_str(&format!(r#" 本组共享工作目录为 {}，可能与当前个人任务目录不同。协作工具、版本约定和整合方法由团队决定。仅提交共享文件或目录时在 outputs 对应字段填写 {{"workspace":"相对路径"}}，以共享目录为基准，根目录用 "."。个人任务目录中的单文件请与交付项同名，值直接填文件名。使用 Git 时可交付完整提交哈希。"#,path.display()));
             }
             let actions = ai_company_application::action::available(job);
             system.push_str(&ai_company_application::action::inspection_guide(job));
@@ -1173,11 +1178,16 @@ minutes 仅供了解启动会协调结果。依据正式任务派工，不得把
             workspace::repository(job, Some(&session))
         };
         let ws_path = session.workspace_dir.as_deref().map(PathBuf::from);
+        let dsh_mode = (shared_dir.is_some() && runtime.backend_id() == "dsh").then(|| {
+            env::var("RUNTIME_DSH_PERMISSION_MODE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "workspace-write".into())
+        });
         let delivery_ctx = DeliveryContext {
             isolated: self.execution_epoch.is_some(),
-            shared_cwd: shared_dir.is_some()
-                && runtime.backend_id() == "dsh"
-                && env::var("RUNTIME_DSH_PERMISSION_MODE").as_deref() == Ok("danger-full-access"),
+            shared_cwd: dsh_mode.as_deref() == Some("danger-full-access"),
+            dsh_workspace_write: dsh_mode.as_deref() == Some("workspace-write"),
             files: &session.files,
             workspace_dir: ws_path.as_deref(),
             artifact_store: artifact_store.as_ref(),
@@ -1575,6 +1585,7 @@ fn compact_integrate_user_prompt(raw_user: &str, mounts: &mut Vec<InputMount>) -
 struct DeliveryContext<'a> {
     isolated: bool,
     shared_cwd: bool,
+    dsh_workspace_write: bool,
     files: &'a ai_company_harness::Files,
     workspace_dir: Option<&'a std::path::Path>,
     artifact_store: Option<&'a ArtifactStore>,
@@ -1588,6 +1599,7 @@ impl<'a> DeliveryContext<'a> {
         Self {
             isolated: workspace::isolated(),
             shared_cwd: false,
+            dsh_workspace_write: false,
             files,
             workspace_dir: None,
             artifact_store: None,
@@ -1821,9 +1833,12 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
             outputs[key] = value;
             continue;
         }
+        let expected_kind = kinds.get(&key).map(String::as_str);
         let captured;
         if supplied.get("workspace").is_some() {
-            let Some(value) = workspace::capture(job, supplied, ctx.artifact_store) else {
+            let Some(value) = workspace::path_for(job).and_then(|root| {
+                workspace::submission_from(&root, ctx, &key, supplied, expected_kind)
+            }) else {
                 step.outcome = if job.progress.starts_with("缺少有效交付项") {
                     Outcome::Failed
                 } else {
@@ -1833,22 +1848,22 @@ fn finish_delivery(job: &Job, step: &mut Step, ctx: &DeliveryContext<'_>) {
                     format!("缺少有效交付项：共享目录中无法核验 {key}，请检查相对路径及文件类型。");
                 return;
             };
-            if kinds
-                .get(&key)
-                .is_some_and(|kind| !matches_kind(&value, kind))
-            {
+            if expected_kind.is_some_and(|kind| !matches_kind(&value, kind)) {
                 step.outcome = if job.progress.starts_with("缺少有效交付项") {
                     Outcome::Failed
                 } else {
                     Outcome::Continue
                 };
-                step.progress = format!("缺少有效交付项：共享路径与 {key} 的约定类型不符。");
+                step.progress = format!("缺少有效交付项：提交路径与 {key} 的约定类型不符。");
                 return;
+            }
+            if value.is_string() {
+                outputs[key] = value;
+                continue;
             }
             captured = value;
             supplied = &captured;
         }
-        let expected_kind = kinds.get(&key).map(String::as_str);
 
         let (value, valid, reason_hint) = match expected_kind {
             Some("manifest") => {
@@ -2142,6 +2157,7 @@ fn parse_step_text(content: &str, input_tokens: i64, output_tokens: i64, job: &J
             let ctx = DeliveryContext {
                 isolated: workspace::isolated(),
                 shared_cwd: false,
+                dsh_workspace_write: false,
                 files: &empty,
                 workspace_dir: None,
                 artifact_store: store.as_ref(),
@@ -2961,6 +2977,7 @@ mod context_tests {
         let ctx = DeliveryContext {
             isolated: false,
             shared_cwd: false,
+            dsh_workspace_write: false,
             files: &empty,
             workspace_dir: Some(&ws),
             artifact_store: Some(&store),
@@ -3127,6 +3144,7 @@ mod context_tests {
         let ctx = DeliveryContext {
             isolated: false,
             shared_cwd: false,
+            dsh_workspace_write: false,
             files: &empty,
             workspace_dir: None,
             artifact_store: None,

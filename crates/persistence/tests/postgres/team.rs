@@ -339,6 +339,98 @@ async fn team_notes_stay_private_across_managers_and_do_not_restore_authority() 
 }
 
 #[tokio::test]
+async fn final_review_can_reuse_the_only_matching_output_across_packages() {
+    use ai_company_application::delivery::DeliveryStore;
+    use ai_company_domain::task::Participant::Employee;
+
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let job = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (pm, lead) = org.hire(profile("负责人"), job).await.unwrap();
+        let lead = lead.snapshot().id;
+        let (analyst, a) = org.hire(profile("分析员"), job).await.unwrap();
+        let (artist, b) = org.hire(profile("设计员"), job).await.unwrap();
+        let (a, b) = (a.snapshot().id, b.snapshot().id);
+        let plan = project_plan(db, lead, &[a, b]).await;
+        finish(
+            db,
+            &plan,
+            json!({"packages":[
+                {"owner":{"report":a.into_uuid()},"objective":"计算灯数","criteria":"列出依据",
+                 "brief":{"outputs":["answer","explanation"]}},
+                {"owner":{"report":b.into_uuid()},"objective":"绘制灯光图","criteria":"光照自然",
+                 "brief":{"outputs":["result"]}}
+            ]}),
+        )
+        .await;
+        let advance = || async {
+            db.advance_deliveries().await.unwrap();
+            db.advance_deliveries().await.unwrap();
+        };
+        advance().await;
+        let work = db.next_job(analyst.id).await.unwrap().unwrap();
+        finish(
+            db,
+            &work,
+            json!({"progress":"计算完成","outputs":{"answer":12,"explanation":"三排各四盏"}}),
+        )
+        .await;
+        advance().await;
+        // Both reviews are queued before the manager accepts either delivery.
+        let work = db.next_job(artist.id).await.unwrap().unwrap();
+        let original = format!("<svg>\n  <!--{}-->\n</svg>\n", "夜景".repeat(4096));
+        finish(
+            db,
+            &work,
+            json!({"progress":"绘图完成","outputs":{"result":original}}),
+        )
+        .await;
+        advance().await;
+        let first = db.next_job(pm.id).await.unwrap().unwrap();
+        assert_eq!(first.purpose, "review");
+        assert!(serde_json::from_str::<Value>(&first.prompt).unwrap()["reuse"].is_null());
+        finish(db, &first, json!({"action":"approve"})).await;
+        advance().await;
+        let review = db.next_job(pm.id).await.unwrap().unwrap();
+        assert_eq!(review.purpose, "review");
+        let prompt: Value = serde_json::from_str(&review.prompt).unwrap();
+        let reuse = &prompt["reuse"];
+        assert_eq!(
+            reuse["accepted"][0]["outputs"],
+            json!({"answer":12,"explanation":"三排各四盏"})
+        );
+        assert_eq!(reuse["sources"]["result"]["task"], reuse["current"]);
+        assert!(!reuse.to_string().contains(&"夜景".repeat(4096)));
+        finish(
+            db,
+            &review,
+            json!({"action":"approve","progress":"光照符合要求","reuse":"共十二盏灯，附夜景图"}),
+        )
+        .await;
+        advance().await;
+        assert!(db.ready_agents().await.unwrap().is_empty());
+        let integrations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM runtime_jobs WHERE purpose='integrate'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(integrations, 0);
+        let tasks = TaskService::new(db, Employee(lead)).tasks().await.unwrap();
+        let parent = tasks.iter().find(|task| task.parent.is_none()).unwrap();
+        assert_eq!(parent.delivery.as_deref(), Some("共十二盏灯，附夜景图"));
+        let copy = db
+            .submission(Employee(lead), parent.id, None)
+            .await
+            .unwrap();
+        assert_eq!(copy["outputs"], json!({"result":original}));
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn team_review_can_skip_notes_then_recall_the_actual_delivery() {
     async fn check(db: &Database) {
         let (org, root, boss) = setup(db).await;

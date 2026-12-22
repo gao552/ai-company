@@ -227,6 +227,16 @@ impl Database {
                             svc.submit(id, version, summary, outputs).await?;
                             return Ok(());
                         }
+                        if let Some((summary, outputs)) =
+                            self.reviewed_submission(id, version, actor).await?
+                        {
+                            match svc.submit(id, version, summary, outputs).await {
+                                Ok(_) => return Ok(()),
+                                // A reference that no longer validates needs real integration.
+                                Err(TaskError::Invalid) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
                         Work::Integrate(id)
                     }
                     _ => unreachable!(),
@@ -248,7 +258,9 @@ impl Database {
                     Action::Block(summary?)
                 } else if purpose == "review" {
                     if !data.as_object().is_some_and(|fields| {
-                        fields.keys().all(|k| matches!(k.as_str(), "action" | "progress"))
+                        fields.keys().all(|k| matches!(k.as_str(), "action" | "progress")
+                            || (k == "reuse" && data["action"] == "approve"
+                                && ai_company_application::delivery::matches_kind(&data["reuse"], "text")))
                     }) {
                         return Err(TaskError::Invalid);
                     }

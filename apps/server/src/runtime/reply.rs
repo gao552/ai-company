@@ -12,6 +12,11 @@ pub(super) fn applies(job: &Job) -> bool {
 
 const INVALID: &str = "工作回复未识别。";
 
+pub(super) fn can_reuse(job: &Job) -> bool {
+    job.purpose == "review"
+        && serde_json::from_str::<Value>(&job.prompt).is_ok_and(|v| v["reuse"].is_object())
+}
+
 /// Plans and free-text tasks can also use standalone coordination commands.
 /// Never let a malformed command pass through as a public text deliverable.
 pub(super) fn coordination_step(
@@ -76,8 +81,19 @@ fn classify(job: &Job, text: &str) -> Result<(Outcome, String), &'static str> {
         return action::decision(job, &value.to_string())
             .ok_or("请核对可选的协作操作、对象和必填字段，协作请求不能混入正式交付或验收。");
     }
-    if job.purpose == "review" && action == Some("approve") && fields.len() == 1 {
-        return Ok((Outcome::Done, value.to_string()));
+    if job.purpose == "review" && action == Some("approve") {
+        if fields.contains_key("reuse")
+            && (!can_reuse(job) || !matches_kind(&value["reuse"], "text"))
+        {
+            return Err("仅在提供原样转交选项时可用 reuse 填写完整汇总。");
+        }
+        if fields
+            .keys()
+            .all(|k| matches!(k.as_str(), "action" | "progress" | "reuse"))
+            && (!fields.contains_key("progress") || matches_kind(&value["progress"], "text"))
+        {
+            return Ok((Outcome::Done, value.to_string()));
+        }
     }
     let progress = value["progress"]
         .as_str()
@@ -108,9 +124,7 @@ fn classify(job: &Job, text: &str) -> Result<(Outcome, String), &'static str> {
         ("integrate" | "unblock", Some("wait")) if simple => {
             Ok((Outcome::Wait, progress.to_owned()))
         }
-        ("execute", Some("block"))
-        | ("review", Some("approve" | "return"))
-        | ("unblock", Some("resolve"))
+        ("execute", Some("block")) | ("review", Some("return")) | ("unblock", Some("resolve"))
             if simple =>
         {
             Ok((Outcome::Done, value.to_string()))
@@ -138,6 +152,25 @@ fn classify(job: &Job, text: &str) -> Result<(Outcome, String), &'static str> {
 mod tests {
     use super::*;
     use ai_company_domain::EmploymentId;
+
+    #[test]
+    fn only_the_offered_review_can_authorize_reuse_of_unchanged_results() {
+        let mut job = job();
+        job.purpose = "review".into();
+        let approval = r#"{"action":"approve","progress":"验收通过","reuse":"结论与依据"}"#;
+        assert_eq!(parse(&job, approval, 0, 0).outcome, Outcome::Continue);
+        job.prompt =
+            json!({"delivery_keys":["report"],"reuse":{"sources":{"report":{}}}}).to_string();
+        assert_eq!(parse(&job, approval, 0, 0).outcome, Outcome::Done);
+        for invalid in [
+            r#"{"action":"approve","reuse":" "}"#,
+            r#"{"action":"approve","reuse":{"report":"另一份正文"}}"#,
+            r#"{"action":"approve","reuse":"结论","outputs":{"report":"替换正文"}}"#,
+            r#"{"action":"return","progress":"需修改","reuse":"结论"}"#,
+        ] {
+            assert_eq!(parse(&job, invalid, 0, 0).outcome, Outcome::Continue);
+        }
+    }
 
     fn job() -> Job {
         let employee = EmploymentId::generate();

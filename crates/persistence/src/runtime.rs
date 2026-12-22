@@ -741,6 +741,7 @@ impl Database {
             return tx.commit().await.map_err(db_error);
         }
         let mut progress = step.progress.as_str();
+        let mut review_context = None;
         let state = match step.outcome {
             Outcome::FollowUp => {
                 crate::agenda::follow_up(&mut tx, job.id, &step.progress).await?;
@@ -772,6 +773,14 @@ impl Database {
             Outcome::Done if matches!(job.purpose.as_str(), "execute" | "review") => {
                 let reply =
                     serde_json::from_str::<serde_json::Value>(&step.progress).unwrap_or_default();
+                if job.purpose == "review"
+                    && reply["action"] == "approve"
+                    && reply.get("reuse").is_some()
+                {
+                    let mut assignment: serde_json::Value =
+                        serde_json::from_str(&job.prompt).map_err(|_| StoreError::StaleVersion)?;
+                    review_context = assignment.get_mut("reuse").map(serde_json::Value::take);
+                }
                 let repeat=match reply["action"].as_str() {
                     Some(action @ ("return"|"block"))=>sqlx::query_scalar::<_,bool>(
                         "SELECT EXISTS(SELECT 1 FROM runtime_jobs j JOIN task_events e ON e.task_id=j.task_id
@@ -810,9 +819,9 @@ impl Database {
         .bind(step.output_tokens)
         .bind(session)
         // Record what this employee actually saw, even if inputs changed mid-turn.
-        .bind(job.coordination.as_ref()
+        .bind(review_context.as_ref().or_else(|| job.coordination.as_ref()
             .filter(|_| step.outcome==Outcome::Wait && matches!(job.purpose.as_str(),"unblock"|"integrate"))
-            .map(|c| &c["project"]["conditions"]).filter(|v| v.is_object()))
+            .map(|c| &c["project"]["conditions"]).filter(|v| v.is_object())))
         .bind(job.coordination.as_ref()
             .and_then(|c| c["handoff"]["versions"].as_object().map(|_| &c["handoff"]["versions"])))
         .fetch_optional(&mut *tx)
@@ -1052,6 +1061,18 @@ impl Database {
             return Ok(Some(job));
         }
         let mut prompt = job.prompt;
+        // Several reviews may be queued together. Only the reviewer actually
+        // picking up the last one can see all previously accepted submissions.
+        if job.purpose == "review" {
+            if let Some(candidate) =
+                crate::reuse::candidate(self.pool(), r.get("task_id"), job.employment).await?
+            {
+                let mut data: serde_json::Value =
+                    serde_json::from_str(&prompt).map_err(|_| StoreError::StaleVersion)?;
+                data["reuse"] = candidate.context;
+                prompt = data.to_string();
+            }
+        }
         if let Some(accepted) = r.get::<Option<serde_json::Value>, _>("leaf_inputs") {
             let mut data: serde_json::Value =
                 serde_json::from_str(&prompt).map_err(|_| StoreError::StaleVersion)?;

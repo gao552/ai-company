@@ -102,6 +102,41 @@ pub(super) fn capture(job: &Job, value: &Value, store: Option<&ArtifactStore>) -
     capture_from(&path_for(job)?, value["workspace"].as_str()?, store?)
 }
 
+pub(super) fn submission_from(
+    root: &std::path::Path,
+    ctx: &DeliveryContext<'_>,
+    key: &str,
+    supplied: &Value,
+    expected: Option<&str>,
+) -> Option<Value> {
+    let rel = supplied["workspace"].as_str()?;
+    let store = ctx.artifact_store?;
+    // DSH workspace-write runs in the private task folder. Only a missing
+    // shared basename can refer to its namesake there. Never mask a rejected
+    // shared entry (including a dangling link) or a failed permission check.
+    let private_file = ctx.dsh_workspace_write
+        && !ctx.isolated
+        && !ctx.shared_cwd
+        && supplied.as_object()?.len() == 1
+        && rel == key
+        && !rel.contains('/')
+        && private_path(rel)
+        && std::fs::symlink_metadata(root.join(rel))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if !private_file {
+        return capture_from(root, rel, store);
+    }
+    let file = private_capture(ctx, rel)?;
+    if !matches_kind(&file, "artifact") {
+        return None;
+    }
+    if expected == Some("text") {
+        let bytes = store.read_blob_bytes(file["sha256"].as_str()?).ok()?;
+        return Some(Value::String(String::from_utf8(bytes).ok()?));
+    }
+    Some(file)
+}
+
 pub(super) fn private_path(rel: &str) -> bool {
     valid_rel_path(rel)
         && rel.split('/').all(|part| {
@@ -457,6 +492,55 @@ mod tests {
             purpose: "execute".into(),
             steps: 1,
         }
+    }
+
+    #[test]
+    fn dsh_workspace_write_recovers_only_missing_same_name_snapshot_files() {
+        let root = env::temp_dir().join(format!("dsh-output-{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(root.clone());
+        let store = ArtifactStore::new(root.join("store")).unwrap();
+        let ws = root.join("work");
+        let team = root.join("team");
+        std::fs::create_dir_all(&team).unwrap();
+        std::fs::create_dir_all(ws.join("dir")).unwrap();
+        std::fs::write(ws.join("dir/data"), "nested").unwrap();
+        std::fs::write(ws.join("result.svg"), "<svg/>").unwrap();
+        let snapshot = store
+            .capture_directory(&ws, &CaptureOptions::default())
+            .unwrap()
+            .to_ref();
+        std::fs::write(ws.join("result.svg"), "changed after capture").unwrap();
+        let files = ai_company_harness::Files::new();
+        let mut ctx = DeliveryContext {
+            isolated: false,
+            dsh_workspace_write: true,
+            artifact_store: Some(&store),
+            latest_manifest: Some(&snapshot),
+            workspace_dir: Some(&ws),
+            ..DeliveryContext::inline(&files)
+        };
+        let key = "result.svg";
+        let submitted = json!({"workspace":key});
+        let get =
+            |ctx: &DeliveryContext<'_>, kind| submission_from(&team, ctx, key, &submitted, kind);
+        assert_eq!(get(&ctx, Some("text")).unwrap(), "<svg/>");
+        let artifact = get(&ctx, None).unwrap();
+        assert!(matches_kind(&artifact, "artifact"));
+        assert_eq!(artifact["size_bytes"], 6);
+        assert!(submission_from(&team, &ctx, "other", &submitted, None).is_none());
+        for path in ["dir", "dir/data", "_inputs", "../result.svg"] {
+            assert!(submission_from(&team, &ctx, path, &json!({"workspace":path}), None).is_none());
+        }
+        ctx.dsh_workspace_write = false;
+        assert!(get(&ctx, None).is_none());
+        ctx.dsh_workspace_write = true;
+        ctx.shared_cwd = true;
+        assert!(get(&ctx, None).is_none());
+        ctx.shared_cwd = false;
+        std::fs::write(team.join(key), "shared content").unwrap();
+        let shared = get(&ctx, Some("text")).unwrap();
+        assert_eq!(shared, capture_from(&team, key, &store).unwrap());
+        assert_ne!(shared["sha256"], artifact["sha256"]);
     }
 
     #[test]
