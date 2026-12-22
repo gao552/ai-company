@@ -136,9 +136,11 @@ pub(super) async fn apply(
         audit(&mut tx, actor, id, event, json!(op)).await?;
     }
     // Only operational metadata, never private prompts, tool sessions or drafts.
-    let result=sqlx::query_scalar("WITH work AS (
+    let query = format!("WITH work AS (
         SELECT j.id,j.employment_id,j.task_id,j.purpose,j.steps,j.state,j.updated_at,j.failures,
             j.owner_request IS NOT NULL AS assistance,
+            CASE WHEN j.state='failed' THEN (SELECT retry_at FROM ({}) recovery
+                WHERE recovery.id=j.id AND recovery.steps=j.steps) END AS retry_at,
             EXISTS(SELECT FROM restartable_jobs r WHERE r.id=j.id) AS restartable
             FROM job_projects x
             JOIN runtime_jobs j ON j.id=x.id JOIN scoped_runtime_jobs s ON s.id=j.id
@@ -173,8 +175,15 @@ pub(super) async fn apply(
           AND NOT EXISTS(SELECT FROM project_waits w WHERE w.task=t.id)
           AND NOT EXISTS(SELECT FROM work w WHERE w.task_id=t.id)
           AND NOT EXISTS(SELECT FROM hiring_requests h WHERE h.related_task_id=t.id AND h.status='pending')),'[]'))
-        FROM project_usage u JOIN projects p ON p.id=u.project_id WHERE p.id=$1 AND p.owner_id=$2")
-        .bind(id).bind(owner.into_uuid()).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(Error::NotFound)?;
+        FROM project_usage u JOIN projects p ON p.id=u.project_id WHERE p.id=$1 AND p.owner_id=$2",
+        crate::autonomous::AUTO_RECOVERY);
+    let result = sqlx::query_scalar(&query)
+        .bind(id)
+        .bind(owner.into_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(Error::NotFound)?;
     tx.commit().await.map_err(db_error)?;
     Ok(result)
 }

@@ -18,22 +18,30 @@ else:
     from learning import Learning, MAX_TURNS, Paused, TrainingError
 
 
-def failure_category(stderr):
+class TransientModelError(TrainingError):
+    pass
+
+
+def model_failure(stderr, elapsed=None):
     """Report a fixed label only. Model stderr may contain credentials or user data."""
     detail = stderr.lower()
-    for markers, label in (
-        ((b"400 terminated",), "HTTP 400 terminated"),
-        ((b"invalid_request", b"bad request"), "请求被拒绝"),
-        ((b"worker timeout", b"worker timed out"), "worker 超时"),
-        ((b"acp step idle timeout",), "ACP 等待超时"),
-        ((b"deadline has elapsed", b"timed out", b"timeout"), "请求超时"),
-        ((b"connection reset", b"connection refused", b"10054", b"10061"), "连接中断或拒绝"),
-        ((b"rate limit", b"too many requests"), "服务限流"),
-        ((b"expected value", b"trailing characters", b"eof while parsing"), "返回格式无效"),
+    for markers, label, error in (
+        ((b"400 terminated",), "HTTP 400 terminated", TrainingError),
+        ((b"invalid_request", b"bad request", b"unauthorized", b"forbidden"), "请求被拒绝", TrainingError),
+        ((b"expected value", b"trailing characters", b"eof while parsing"), "返回格式无效", TrainingError),
+        ((b"worker timeout", b"worker timed out"), "worker 超时", TransientModelError),
+        ((b"acp step idle timeout",), "ACP 等待超时", TransientModelError),
+        ((b"deadline has elapsed", b"timed out", b"timeout"), "请求超时", TransientModelError),
+        ((b"connection reset", b"connection refused", b"10054", b"10061"), "连接中断或拒绝", TransientModelError),
+        ((b"rate limit", b"too many requests", b"http 429"), "服务限流", TransientModelError),
+        ((b"http 502", b"http 503", b"http 504", b"bad gateway", b"service unavailable"), "服务临时不可用", TransientModelError),
     ):
         if any(marker in detail for marker in markers):
-            return label
-    return "未分类"
+            break
+    else:
+        label, error = "未分类", TrainingError
+    duration = "" if elapsed is None else f"，用时 {elapsed:.1f} 秒"
+    return error(f"培训模型未完成请求（{label}{duration}）")
 
 
 def training_env(env):
@@ -123,7 +131,7 @@ class StudyWindow:
             raw = reply.result()
             if not raw:
                 self.errors.seek(0)
-                raise TrainingError("培训模型未完成请求（" + failure_category(self.errors.read()) + "）")
+                raise model_failure(self.errors.read())
             answer = json.loads(raw)
             if answer["answer"] is None:
                 self.close()
@@ -147,7 +155,14 @@ def model_turn(exe, env, stop, instruction, material, *, window=None):
         request["request"] = window.request
         return window.ask(exe, env, stop, json.dumps(request, ensure_ascii=False).encode())
     payload = json.dumps(request, ensure_ascii=False).encode()
-    with tempfile.TemporaryDirectory(prefix="role-study-", dir=env.get("RUNTIME_DSH_TEMP_ROOT")) as work:
+    # DSH encodes the working directory in its session path, which can exceed
+    # MAX_PATH. Use extended paths for Python cleanup only, not the child cwd.
+    root = os.path.abspath(env.get("RUNTIME_DSH_TEMP_ROOT") or tempfile.gettempdir())
+    storage = root
+    if os.name == "nt" and env.get("RUNTIME_HARNESS") == "dsh" and not root.startswith("\\\\?\\"):
+        storage = "\\\\?\\UNC\\" + root[2:] if root.startswith("\\\\") else "\\\\?\\" + root
+    with tempfile.TemporaryDirectory(prefix="role-study-", dir=storage) as directory:
+        work = os.path.join(root, os.path.basename(directory))
         child_env = study_env(env, work)
         started = time.monotonic()
         with subprocess.Popen([exe, "training-turn"], cwd=work, env=child_env, stdin=subprocess.PIPE,
@@ -163,7 +178,7 @@ def model_turn(exe, env, stop, instruction, material, *, window=None):
                         stop_child(proc)
                         raise TrainingError("培训已停止")
     if proc.returncode:
-        raise TrainingError(f"培训模型未完成请求（{failure_category(stderr)}，用时 {time.monotonic()-started:.1f} 秒）")
+        raise model_failure(stderr, time.monotonic()-started)
     return json.loads(raw)
 
 
@@ -379,6 +394,26 @@ class Onboarding:
             update(**turn_usage(record, reply))
             return reply["answer"]
 
+        def retry_model(call, *args):
+            failures = 0
+            while True:
+                completed = record["turns"]
+                try:
+                    return call(*args)
+                except TransientModelError as exc:
+                    update()
+                    if not learning.state["finished"] and learning.state["used"] >= learning.state["limit"]:
+                        raise Paused("学习轮次已用完，可追加预算后继续") from None
+                    if record["turns"] > completed:
+                        failures = 0
+                    if failures == 2:
+                        raise
+                    failures += 1
+                    stage = record["stage"]
+                    update(stage=f"{exc}，{failures} 秒后自动重试（{failures}/2）")
+                    self.stop.wait(failures)
+                    update(stage=stage)
+
         def study(learning):
             if env["RUNTIME_HARNESS"] != "codex" or not env.get("RUNTIME_CODEX_HOME"):
                 return learning.run(ask)
@@ -400,8 +435,10 @@ class Onboarding:
                         learning.state["finished"] = False
                         learning.goals[0]["complete"] = False
                         learning.checkpoint("继续研究")
-                    docs = study(learning)
-                    book = build_handbook(role, docs, ask, update)
+                    # Re-enter the same graph so every study request reserves a
+                    # turn and checks its budget before opening a fresh window.
+                    docs = retry_model(study, learning)
+                    book = build_handbook(role, docs, lambda i, m: retry_model(ask, i, m), update)
                 with self.lock:
                     running()
                     # psql receives only normalized UUIDs and hex, never model-supplied SQL.

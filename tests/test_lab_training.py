@@ -18,6 +18,71 @@ import training
 
 
 class TrainingUsageTest(unittest.TestCase):
+    def _training(self, limit):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        lab = Mock(company_dir=Path(folder.name), bindings={})
+        board = training.Onboarding(lab, threading.RLock(), "stub", {"LAB_LEARNING_TURNS": str(limit)})
+        req = dict(id=str(uuid4()), actor=str(uuid4()), dept=str(uuid4()), version=1,
+                   title="专员", department="部门", skills="核对")
+        record = dict(id=req["id"], state="training", stage="学习", candidate=req["title"],
+                      harness="dsh", turns=0, input_tokens=0, output_tokens=0)
+        board.records[req["id"]] = record
+        return board, record, lambda: board._run(req, str(uuid4()), record, False, False)
+
+    def test_transient_model_failures_reenter_budgeted_study_once_per_attempt(self):
+        board, record, run = self._training(3)
+        reply = dict(answer=dict(action="pause", reason="本人暂停"), input_tokens=12, output_tokens=8)
+        responses = [training.model_failure(b"HTTP 503 secret"), training.model_failure(b"ACP step idle timeout"), reply]
+        with patch.object(training, "model_turn", side_effect=responses) as model, patch.object(board.stop, "wait") as wait:
+            run()
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 2])
+        self.assertEqual([call.args[4]["remaining"] for call in model.call_args_list], [2, 1, 0])
+        self.assertNotIn("secret", str(model.call_args_list))
+        self.assertEqual((record["state"], record["turns"], record["learning"]["used"]), ("paused", 1, 3))
+        self.assertEqual((record["input_tokens"], record["output_tokens"]), (12, 8))
+        board.lab.appoint.assert_not_called()
+
+    def test_handbook_retry_does_not_replay_study_or_appointment(self):
+        board, record, run = self._training(1)
+        board.lab.appoint.return_value = str(uuid4())
+        docs = dict(sources=[{"id": 1}, {"id": 2}], goals=[])
+        book = dict(purpose="岗位定位", concepts="岗位知识", standards=[
+            dict(name=f"维度{i}", good="有效", bad="缺陷", check="检查", source=1+i%2) for i in range(3)])
+        responses = [training.model_failure(b"HTTP 502"), dict(answer=book, input_tokens=3, output_tokens=4)]
+        with patch.object(training.Learning, "run", return_value=docs) as study, patch.object(board.stop, "wait"), \
+                patch.object(training, "model_turn", side_effect=responses) as model:
+            run()
+        self.assertEqual((record["state"], record["turns"], model.call_count), ("active", 1, 2))
+        study.assert_called_once()
+        board.lab.appoint.assert_called_once()
+        board.lab.api.assert_called_once()
+
+    def test_training_recovery_stops_on_limit_owner_request_or_permanent_error(self):
+        for limit, reason, interrupt, attempts, status in (
+                (8, b"connection reset", None, 3, "failed"),
+                (1, b"http 429", None, 1, "paused"),
+                (8, b"unauthorized", None, 1, "failed"),
+                (8, b"trailing characters", None, 1, "failed"),
+                (8, b"worker timeout", "pause", 1, "paused"),
+                (8, b"worker timeout", "stop", 1, "training")):
+            with self.subTest(reason=reason, interrupt=interrupt):
+                board, record, run = self._training(limit)
+
+                def backoff(_):
+                    if interrupt == "pause":
+                        board.pause(record["id"])
+                    elif interrupt == "stop":
+                        board.stop.set()
+
+                error = training.model_failure(reason + b" secret")
+                with patch.object(training, "model_turn", side_effect=error) as model, \
+                        patch.object(board.stop, "wait", side_effect=backoff):
+                    run()
+                self.assertEqual((model.call_count, record["state"]), (attempts, status))
+                self.assertNotIn("secret", record["stage"])
+                board.lab.appoint.assert_not_called()
+
     def test_reader_uses_lab_python_without_control_plane_settings(self):
         with tempfile.TemporaryDirectory() as root, patch.object(training.subprocess, "Popen") as launch:
             env = dict(AI_COMPANY_USAGE_PYTHON="untrusted.exe", ai_company_usage_python="other.exe",
@@ -37,6 +102,28 @@ class TrainingUsageTest(unittest.TestCase):
             self.assertEqual(settings["RUNTIME_HARNESS"], "dsh")
             self.assertFalse(set(settings).intersection(env.keys() - {"AI_COMPANY_USAGE_PYTHON", "RUNTIME_HARNESS"}))
             self.assertFalse(Path(launch.call_args.kwargs["cwd"]).exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows long paths")
+    def test_dsh_turn_cleans_deep_session_before_returning_success(self):
+        with tempfile.TemporaryDirectory(dir="\\\\?\\" + tempfile.gettempdir()) as parent, \
+                patch.object(training.subprocess, "Popen") as launch:
+            root = Path(parent.removeprefix("\\\\?\\"))
+            board = training.Onboarding(Mock(company_dir=root), threading.RLock(), "stub", {"RUNTIME_HARNESS": "dsh"})
+
+            def respond(payload, timeout):
+                cwd = launch.call_args.kwargs["cwd"]
+                self.assertEqual(Path(cwd).parent, root / "cache" / "tmp")
+                session = Path("\\\\?\\" + cwd) / ".dsh" / "projects" / ("x" * 180) / "sessions"
+                session.mkdir(parents=True)
+                (session / ("a" * 60 + ".json")).write_bytes(b"{}")
+                return b'{"answer":{"action":"search"}}', b""
+
+            child = launch.return_value.__enter__.return_value
+            child.communicate.side_effect = respond
+            child.returncode = 0
+            reply = training.model_turn("stub", board.env, board.stop, "test", {})
+            self.assertEqual(reply["answer"]["action"], "search")
+            self.assertEqual(list((root / "cache" / "tmp").iterdir()), [])
 
     def test_optional_counters_do_not_recount_legacy_tokens(self):
         record = dict(turns=0, input_tokens=0, output_tokens=0)

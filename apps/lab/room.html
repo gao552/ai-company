@@ -363,7 +363,7 @@ function jobLabel(j){
   return '待调度';
  }
  if(j.owner_request)return '待你协助';
- if(j.state==='failed')return '运行失败';
+ if(j.state==='failed')return state.operations?.jobs?.some(x=>x.id===j.id&&x.retry_at)?'等待自动重试':'运行失败';
  if(j.state==='queued')return '等待发言';
  return title(j.state);
 }
@@ -764,8 +764,9 @@ document.addEventListener('click',async e=>{
 function draw(){
  drawProject();drawOperations();
  const idle=state.phase=='idle', company=state.phase==='company', meeting=state.phase=='meeting', running=state.phase=='running';
- const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>j.state=='ready'&&j.current&&j.purpose==='meeting'&&!j.meeting_id);
- const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id);
+ const recovering=new Set((state.operations?.jobs||[]).filter(j=>j.retry_at).map(j=>j.id));
+ const jobs=state.jobs||[],tasks=state.tasks||[],root=tasks.find(t=>!t.parent),pending=jobs.some(j=>(j.state==='ready'||recovering.has(j.id))&&j.current&&j.purpose==='meeting'&&!j.meeting_id);
+ const failures=jobs.filter(j=>j.current&&j.state==='failed'&&j.task_id&&!recovering.has(j.id));
  const assistance=jobs.filter(j=>j.current&&j.state==='waiting'&&j.owner_request);
  const records=state.training||[],unprocessed=(state.requests||[]).filter(r=>!records.some(t=>t.id===r.id));
  const done=root?.state==='completed',review=root?.state==='submitted';
@@ -840,7 +841,7 @@ function draw(){
  if(company)return;
  const byId=Object.fromEntries(jobs.map(j=>[j.id,j]));
  const messages=state.rounds.map(r=>'<div class="bubble mine"><h3>你 · 主持人</h3>'+info(r.text)+(r.materials||[]).map(m=>materialButtons(m,m.name)).join(' ')+'</div>'+Object.entries(r.jobs).map(([id,j])=>{
-  const m=byId[j];return '<div class="bubble"><h3>'+name(id)+(id===state.director?' · 总结':'')+'</h3>'+info(m?.state==='failed'?'本轮发言失败，可在项目监测中重试。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
+  const m=byId[j];return '<div class="bubble"><h3>'+name(id)+(id===state.director?' · 总结':'')+'</h3>'+info(recovering.has(j)?'系统将自动重试本轮发言。':m?.state==='failed'?'本轮发言失败，可在项目监测中重试。':m?.progress||'等待发言…')+'</div>'}).join('')).join('');
  const dialogues=state.dialogues||[];
  const discussions=dialogues.map(d=>{
   const turns=jobs.filter(j=>j.meeting_id===d.id&&j.state==='done');
@@ -1050,7 +1051,9 @@ function drawOperations(){
  if(s.no_progress)items.push(notice('已超过 '+s.idle_minutes+' 分钟没有新的工作成果或任务进展。'));
  for(const j of s.jobs){
    const who=name(j.employment_id)+' · '+esc(title(j.purpose))+' '+esc(lookup(j.task_id));
-   if(j.state==='failed'||j.restartable)
+   if(j.retry_at)
+     items.push(notice(who+' · 将于 '+new Date(j.retry_at).toLocaleTimeString()+' 自动重试'));
+   else if(j.state==='failed'||j.restartable)
      items.push(notice(who+' · '+(j.state==='waiting'?'已暂停':j.failures>1?'重复失败 '+j.failures+' 次':'执行失败'),
        j.restartable?'<button class="link" data-retry="'+esc(j.id)+'" data-step="'+j.steps+'">'+(j.state==='waiting'?'条件已满足，继续':'重试这一步')+'</button>':''));
    else if(j.stalled)items.push(notice(who+' · 长时间没有更新'));

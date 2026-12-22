@@ -14,20 +14,58 @@ use ai_company_domain::{
 use sqlx::Row;
 use uuid::Uuid;
 
+// Only a scheduler attempt with a committed failure is safe to consider. A
+// failed tool turn can have external effects even without a terminal event.
+// The operations view uses this same query for its next retry time.
+pub(super) const AUTO_RECOVERY: &str = "
+    SELECT j.id,j.steps,j.updated_at + CASE j.failures
+        WHEN 1 THEN interval '2 seconds' WHEN 2 THEN interval '10 seconds'
+        WHEN 3 THEN interval '30 seconds' END AS retry_at
+    FROM runtime_jobs j
+    JOIN restartable_jobs r ON r.id=j.id
+    JOIN job_projects x ON x.id=j.id
+    LEFT JOIN project_usage u ON u.project_id=x.project_id
+    WHERE j.state='failed' AND j.failures BETWEEN 1 AND 3
+      AND (x.project_id IS NULL OR u.enabled)
+      AND EXISTS (SELECT FROM work_attempts a
+          WHERE a.job_id=j.id AND a.step=j.steps AND a.started_at IS NOT NULL
+            AND a.job_state='failed' AND a.action='failed'
+            AND a.outcome IN ('failed','timeout','runtime_error')
+            AND NOT EXISTS (SELECT FROM work_tool_calls c WHERE c.attempt_id=a.id))";
+
 impl Database {
+    async fn recover_failed_jobs(&self) -> StoreResult<()> {
+        // Compare the seat and step again in case an explicit retry won the race.
+        sqlx::query(&format!(
+            "UPDATE runtime_jobs j SET state='ready',queue_position=DEFAULT,updated_at=now()
+             FROM ({AUTO_RECOVERY}) retry
+             WHERE j.id=retry.id AND j.steps=retry.steps AND j.state='failed'
+               AND j.owner_request IS NULL AND retry.retry_at<=now()"
+        ))
+        .execute(self.pool())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     pub async fn advance_deliveries(&self) -> StoreResult<()> {
         self.schedule_meetings().await?;
         crate::input_delivery::reconcile(self.pool(), None).await?;
-        // A wake-up asks for a new decision. It cannot resolve a block, renew
-        // a failed step, bypass a human request, or override a paused project.
+        // Keep the idle poll cheap. Resolve project quotas and restartability
+        // only if a failed seat could be due for recovery.
         let epoch = std::env::var("AI_COMPANY_EXECUTION_EPOCH").ok();
-        let changed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM runtime_jobs j
+        let (changed,failed):(bool,bool)=sqlx::query_as("SELECT EXISTS(SELECT FROM runtime_jobs j
             JOIN tasks t ON t.id=j.task_id AND t.version=j.task_version
             LEFT JOIN project_automation a ON a.project_id=t.project_id
             WHERE j.state='waiting' AND j.purpose IN ('unblock','integrate')
             AND j.reviewed_conditions IS NOT NULL AND j.owner_request IS NULL AND NOT coalesce(a.paused,false)
-            AND j.reviewed_conditions IS DISTINCT FROM task_review_conditions(t.id,$1))")
+            AND j.reviewed_conditions IS DISTINCT FROM task_review_conditions(t.id,$1)),
+            EXISTS(SELECT FROM runtime_jobs WHERE state='failed' AND failures BETWEEN 1 AND 3
+                AND owner_request IS NULL AND updated_at<=now()-interval '2 seconds')")
             .bind(epoch.as_deref()).fetch_one(self.pool()).await.map_err(db_error)?;
+        if failed {
+            self.recover_failed_jobs().await?;
+        }
         if changed {
             sqlx::query(
                 "UPDATE runtime_jobs j SET state='ready',queue_position=DEFAULT,updated_at=now()

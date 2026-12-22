@@ -823,7 +823,7 @@ class Lab(CompanyLifecycle):
         failed_training = [v["id"] for v in records.values() if v.get("state") == "failed"]
         alerts = []
         for j in ops.get("jobs", []):
-            kind = ("failed" if j["state"] == "failed" else "stalled" if j["stalled"]
+            kind = ("failed" if j["state"] == "failed" and not j.get("retry_at") else "stalled" if j["stalled"]
                     else "waiting" if j["state"] == "waiting" and not j["assistance"] else None)
             if kind:
                 alerts.append(dict(kind=kind, id=j["id"], task=j["task_id"], step=j["steps"],

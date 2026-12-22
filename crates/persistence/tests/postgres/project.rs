@@ -1127,6 +1127,14 @@ async fn folder_membership_is_stable_scoped_and_independent_from_attendance() {
 #[tokio::test]
 async fn owner_can_recover_only_the_failed_seat_and_limit_only_automatic_dispatch() {
     use ai_company_application::{project::Operation::*, runtime::Work};
+    async fn age_failure(db: &Database, id: Uuid) {
+        sqlx::query("UPDATE runtime_jobs SET updated_at=now()-interval '1 minute' WHERE id=$1")
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
     async fn check(db: &Database) {
         let (org, root, lead) = setup(db).await;
         let (person, seat) = org
@@ -1253,7 +1261,19 @@ async fn owner_can_recover_only_the_failed_seat_and_limit_only_automatic_dispatc
             .await
             .unwrap();
         let job = db.automatic_job(person.id).await.unwrap().unwrap();
-        db.checkpoint(&job, &failure).await.unwrap();
+        // An interrupted tool may have written externally. Never replay it.
+        let tracked = db.start_attempt(&job).await.unwrap();
+        tracked
+            .tool_started(Uuid::new_v4(), "write", chrono::Utc::now())
+            .await
+            .unwrap();
+        tracked.checkpoint(&job, &failure).await.unwrap();
+        age_failure(db, first).await;
+        db.advance_deliveries().await.unwrap();
+        assert_eq!(
+            db.status(staff, first).await.unwrap().unwrap().state,
+            "failed"
+        );
         let state = db.operations(human, pid, None).await.unwrap();
         assert!(state["jobs"]
             .as_array()
@@ -1267,9 +1287,61 @@ async fn owner_can_recover_only_the_failed_seat_and_limit_only_automatic_dispatc
             .unwrap();
         let next = db.ready_agents().await.unwrap();
         assert_eq!(next.len(), 1);
-        let summary = db.automatic_job(next[0]).await.unwrap().unwrap();
+        let mut summary = db.automatic_job(next[0]).await.unwrap().unwrap();
         assert_eq!(summary.id, last);
         assert!(summary.prompt.contains("公开意见"));
+
+        for (index, (cause, delay)) in [
+            (None, 2),
+            (Some("timeout"), 10),
+            (Some("runtime_error"), 30),
+            (None, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.start_attempt(&summary)
+                .await
+                .unwrap()
+                .checkpoint_attempt(&summary, &failure, None, None, cause)
+                .await
+                .unwrap();
+            let state = db.operations(human, pid, None).await.unwrap();
+            let seat = &state["jobs"][0];
+            if delay == 0 {
+                assert!(seat["retry_at"].is_null());
+            } else {
+                let time = |field: &str| {
+                    chrono::DateTime::parse_from_rfc3339(seat[field].as_str().unwrap()).unwrap()
+                };
+                assert_eq!((time("retry_at") - time("updated_at")).num_seconds(), delay);
+            }
+            age_failure(db, last).await;
+            if index == 0 {
+                for settings in [config(3, true, None), config(4, false, Some(1))] {
+                    db.operations(human, pid, settings).await.unwrap();
+                    db.advance_deliveries().await.unwrap();
+                    assert_eq!(
+                        db.status(lead, last).await.unwrap().unwrap().state,
+                        "failed"
+                    );
+                }
+                db.operations(human, pid, config(5, false, None))
+                    .await
+                    .unwrap();
+            }
+            db.advance_deliveries().await.unwrap();
+            let status = db.status(lead, last).await.unwrap().unwrap();
+            assert_eq!(status.steps, index as i64 + 1);
+            if delay == 0 {
+                assert_eq!(status.state, "failed");
+            } else {
+                assert_eq!(status.state, "ready");
+                summary = db.automatic_job(next[0]).await.unwrap().unwrap();
+                assert_eq!(summary.id, last);
+                assert_eq!(summary.progress, failure.progress);
+            }
+        }
     }
     with_db(check).await;
 }
