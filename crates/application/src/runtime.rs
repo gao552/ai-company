@@ -105,6 +105,33 @@ impl Vacancy {
 }
 
 impl Delegation {
+    const HANDOFF_FIELDS: [&'static str; 3] = ["bindings", "depends_on", "forward_inputs"];
+
+    /// Repair misplaced package fields before review and persistence. Leave
+    /// conflicting values intact so strict validation rejects the proposal.
+    pub fn normalize_handoffs(value: &mut serde_json::Value) {
+        let Some(packages) = value.get_mut("packages").and_then(|v| v.as_array_mut()) else {
+            return;
+        };
+        for package in packages {
+            for field in Self::HANDOFF_FIELDS {
+                if package
+                    .get(field)
+                    .is_some_and(|top| Some(top) != package["brief"].get(field))
+                {
+                    continue;
+                }
+                if let Some(item) = package
+                    .get_mut("brief")
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|brief| brief.remove(field))
+                {
+                    package[field] = item;
+                }
+            }
+        }
+    }
+
     // Assignment of a whole job delegates authority, not authorship of the brief.
     pub fn inherit_whole(value: &mut serde_json::Value, context: &serde_json::Value) {
         if !context["delivery_keys"].is_array() {
@@ -147,6 +174,11 @@ impl Delegation {
             let detail = error.inner().to_string();
             let hint = if detail.starts_with("missing field") || detail.starts_with("checks[") {
                 detail
+            } else if let Some((package, field)) = path
+                .rsplit_once(".brief.")
+                .filter(|(_, field)| Self::HANDOFF_FIELDS.contains(field))
+            {
+                format!("请核对交接内容，只在 {package}.{field} 保留一份，与 brief 同级。")
             } else if path.contains(".owner") {
                 "请指定一个获授权的 report 或 vacancy。".into()
             } else {
@@ -216,7 +248,7 @@ impl Delegation {
             }
             match &work.owner{
                 Target::Report(id) if *id==manager.into_uuid() || !reports.contains(id)=>
-                    return Err(at("owner.report", "只能委派 direct_reports 中的任职 ID，不能分给自己。无人可用时填写 vacancy。")),
+                    return Err(at("owner.report", "只能填写当前可派名单 direct_reports 中的任职 ID，不能分给自己或直接使用通讯录。可邀请时先请合适的同部门同事入组，确实缺人再填写 vacancy。")),
                 Target::Vacancy(role) => {
                     if role.title().is_empty() || role.title().contains('\0')
                        || matches!(role, Vacancy::Defined(def) if !def.valid()) {
@@ -327,6 +359,34 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn is_kickoff(&self) -> bool {
+        self.purpose == "kickoff"
+            || self.purpose == "meeting"
+                && serde_json::from_str::<serde_json::Value>(&self.prompt)
+                    .is_ok_and(|data| data["opening"].is_string())
+    }
+
+    /// Only proposals that can leave the speaker/planner need a fresh review.
+    pub fn needs_publication_review(&self, outcome: Outcome, progress: &str) -> bool {
+        match outcome {
+            Outcome::Done | Outcome::FollowUp | Outcome::Wait => {
+                self.is_kickoff() || self.purpose == "plan"
+            }
+            Outcome::Coordinate => {
+                let action =
+                    serde_json::from_str::<serde_json::Value>(progress).unwrap_or_default();
+                match action["action"].as_str() {
+                    Some("request_hire" | "append_task") => true,
+                    Some(
+                        "message" | "meet" | "request_support" | "request_input" | "report_issue",
+                    ) => self.is_kickoff() || self.purpose == "plan",
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn study(&self) -> Option<&serde_json::Value> {
         self.coordination.as_ref()?.get("study")
     }
@@ -564,6 +624,39 @@ mod tests {
         assert!(
             error.contains("packages[4].brief.checks") && !error.contains("report"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn misplaced_handoffs_preserve_values_and_cannot_override_package_fields() {
+        use serde_json::json;
+        let manager = EmploymentId::generate();
+        let report = Uuid::new_v4();
+        let mut draft = json!({"packages":[
+            {"owner":{"report":report},"objective":"核查","brief":{"outputs":["record"]}},
+            {"owner":{"report":report},"objective":"汇编","depends_on":[0],"brief":{
+                "outputs":["summary"],"depends_on":[0],
+                "bindings":[{"source":0,"output":"record","input":"entry","kind":"text","required_at":"execute"}],
+                "forward_inputs":[{"name":"appendix","required_at":"reference"}]
+            }}
+        ]});
+        let original = draft["packages"][1]["brief"].clone();
+        Delegation::normalize_handoffs(&mut draft);
+        let package = &draft["packages"][1];
+        assert_eq!(package["brief"], json!({"outputs":["summary"]}));
+        for field in Delegation::HANDOFF_FIELDS {
+            assert_eq!(package[field], original[field]);
+        }
+        assert!(Delegation::validate(draft.clone(), manager, &[report]).is_ok());
+        assert!(Delegation::validate(draft.clone(), manager, &[]).is_err());
+
+        draft["packages"][1]["brief"]["bindings"] = json!([]);
+        let conflict = draft.clone();
+        Delegation::normalize_handoffs(&mut draft);
+        assert_eq!(draft, conflict);
+        let error = Delegation::validate(draft, manager, &[report]).unwrap_err();
+        assert!(
+            error.contains("packages[1].brief.bindings") && error.contains("packages[1].bindings")
         );
     }
 

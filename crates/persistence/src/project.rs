@@ -71,6 +71,20 @@ async fn close_invitation(tx: &mut Tx<'_>, plan: Uuid) -> Result<()> {
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
+    sqlx::query(
+        "UPDATE runtime_jobs j SET state='ready',queue_position=DEFAULT,updated_at=now(),
+        prompt=(j.prompt::jsonb-'waiting_invitation')::text,
+        progress=CASE WHEN m.status='active' THEN '受邀同事已入组，请根据最新可派名单继续分工。'
+                      ELSE '本次邀请未成行，请选择其他人选或按实际缺口申请补员。' END
+        FROM project_members m JOIN tasks t ON t.project_id=m.project_id
+        WHERE m.invitation=$1 AND j.task_id=t.id AND j.employment_id=m.reports_to
+          AND j.purpose='plan' AND j.state='waiting'
+          AND j.prompt::jsonb->>'waiting_invitation'=$1::uuid::text",
+    )
+    .bind(plan)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 

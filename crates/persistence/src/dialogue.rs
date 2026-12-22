@@ -285,16 +285,32 @@ pub(super) async fn coordinate(
                 support_minutes,
                 reports_to: Some(host),
             };
-            let note =
-                match crate::project::change(tx, Participant::Employee(job.employment), pid, op)
-                    .await
-                {
-                    Ok(()) => "邀请已发送，接受后才加入项目。",
-                    Err(ai_company_application::employee::EmployeeToolError::Store(e)) => {
-                        return Err(e)
-                    }
-                    Err(_) => "未发送，请检查是否同部门、在职或已入组。跨部门可请求协助。",
-                };
+            let note = match crate::project::change(
+                tx,
+                Participant::Employee(job.employment),
+                pid,
+                op,
+            )
+            .await
+            {
+                Ok(()) if job.purpose == "plan" && support_minutes.is_none() => {
+                    // Keep this planning turn waiting for its own invitation. The
+                    // employee gets to decide before the manager plans again.
+                    sqlx::query("UPDATE runtime_jobs j SET
+                            prompt=jsonb_set(j.prompt::jsonb,'{waiting_invitation}',to_jsonb(m.invitation))::text,
+                            progress=$4
+                            FROM project_members m WHERE j.id=$1 AND m.project_id=$2 AND m.employee=$3")
+                            .bind(job.id).bind(pid).bind(employee)
+                            .bind(format!("{progress}\n已发出入组邀请，等待本人答复。"))
+                            .execute(&mut **tx).await.map_err(db_error)?;
+                    return Ok(());
+                }
+                Ok(()) => "邀请已发送，接受后才加入项目。",
+                Err(ai_company_application::employee::EmployeeToolError::Store(e)) => {
+                    return Err(e)
+                }
+                Err(_) => "未发送，请检查是否同部门、在职或已入组。跨部门可请求协助。",
+            };
             resume(tx, job.id, &format!("{progress}\\n{note}")).await
         }
         Some(Coordination::ReadProjectGoal { source, progress }) => {

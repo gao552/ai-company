@@ -537,6 +537,7 @@ async fn project_reporting_controls_kickoff_delegation_and_pinned_inputs() {
 
 #[tokio::test]
 async fn teams_are_local_and_only_official_department_orders_create_new_teams() {
+    use ai_company_application::runtime::Work;
     use ai_company_domain::task::Action;
     async fn check(db: &Database) {
         let (org, root, boss) = setup(db).await;
@@ -562,7 +563,7 @@ async fn teams_are_local_and_only_official_department_orders_create_new_teams() 
             ..one
         };
         let (_, left) = org.hire(profile("甲主管"), one).await.unwrap();
-        let (_, right) = org.hire(profile("乙主管"), two).await.unwrap();
+        let (manager, right) = org.hire(profile("乙主管"), two).await.unwrap();
         let left = left.snapshot().id;
         let right = right.snapshot().id;
         org.set_department_leader(a.id, 1, Some(left))
@@ -572,7 +573,7 @@ async fn teams_are_local_and_only_official_department_orders_create_new_teams() 
             .await
             .unwrap();
         // Even an explicit company reporting line does not allow direct reassignment.
-        let (_, person) = org.hire(profile("第二部专员"), two).await.unwrap();
+        let (employee, person) = org.hire(profile("第二部专员"), two).await.unwrap();
         let specialist = person.snapshot().id;
         let source = Source::initial();
         let pid = source.id;
@@ -639,7 +640,7 @@ async fn teams_are_local_and_only_official_department_orders_create_new_teams() 
             })
         };
         let main = TaskService::new(db, Human(owner))
-            .propose_delivery(None, proposal(None, boss), Some(brief.clone()), false)
+            .propose_delivery(None, proposal(None, boss), Some(brief.clone()), true)
             .await
             .unwrap();
         let top = TaskService::new(db, Employee(boss));
@@ -692,20 +693,44 @@ async fn teams_are_local_and_only_official_department_orders_create_new_teams() 
             .is_err());
         let peer = TaskService::new(db, Employee(right));
         peer.change(second.id, 1, Action::Accept).await.unwrap();
-        db.change_project(
-            Employee(right),
-            pid,
-            Change::Invite {
-                employee: specialist.into_uuid(),
-                reports_to: None,
-                support_minutes: None,
-            },
-        )
-        .await
-        .unwrap();
-        db.change_project(Employee(specialist), pid, Change::Accept)
-            .await
-            .unwrap();
+        let id = db.enqueue(right, Work::Plan(second.id)).await.unwrap();
+        let mut plan = db.next_job(manager.id).await.unwrap().unwrap();
+        let invite = json!({"action":"invite_project","employee":specialist.into_uuid(),"progress":"邀请同部门专员"}).to_string();
+        for reply in ["decline_project", "accept_project"] {
+            let data: Value = serde_json::from_str(&plan.prompt).unwrap();
+            assert_eq!(data["direct_reports"], json!([]));
+            let (out, body) = action::decision(&plan, &invite).unwrap();
+            db.checkpoint(&plan, &step(out, &body)).await.unwrap();
+            assert_eq!(
+                db.status(right, id).await.unwrap().unwrap().state,
+                "waiting"
+            );
+            assert!(db.resume(right, id).await.is_err());
+            assert!(peer
+                .tasks()
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| t.parent != Some(second.id)));
+            assert!(peer
+                .propose_brief(None, proposal(Some(second.id), specialist), sub())
+                .await
+                .is_err());
+
+            db.advance_plans().await.unwrap();
+            let invitation = db.next_job(employee.id).await.unwrap().unwrap();
+            let (out, body) =
+                action::decision(&invitation, &json!({"action":reply}).to_string()).unwrap();
+            db.checkpoint(&invitation, &step(out, &body)).await.unwrap();
+            assert_eq!(db.status(right, id).await.unwrap().unwrap().state, "ready");
+            plan = db.next_job(manager.id).await.unwrap().unwrap();
+            assert_eq!(plan.id, id);
+        }
+        let data: Value = serde_json::from_str(&plan.prompt).unwrap();
+        assert_eq!(
+            data["direct_reports"][0]["id"],
+            specialist.into_uuid().to_string()
+        );
         let local_members = |v: Value| v["members"].as_array().unwrap().len();
         assert_eq!(
             local_members(db.project(Employee(left), pid).await.unwrap()),

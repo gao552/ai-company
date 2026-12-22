@@ -42,5 +42,8 @@ pub fn external_decision(
     {
         return None;
     }
+    // The direct employee endpoint has no independent reviewer. It must not
+    // publish a proposal by bypassing the reviewed runtime dispatch.
     crate::action::decision(job, &raw.to_string())
+        .filter(|(outcome, progress)| !job.needs_publication_review(*outcome, progress))
 }

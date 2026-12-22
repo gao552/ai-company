@@ -260,7 +260,7 @@ impl RuntimeStore for Database {
         let mut tx = self.pool().begin().await.map_err(db_error)?;
         let (purpose, task) = work.scope();
         let mut opening_materials: &[Uuid] = &[];
-        let (prompt, version) = match work {
+        let (mut prompt, version) = match work {
             Work::Opening {
                 summarize,
                 source,
@@ -435,10 +435,6 @@ impl RuntimeStore for Database {
                             .bind(id).fetch_one(&mut *tx).await.map_err(db_error)?.into();
                     }
                     Work::Plan(_) => {
-                        if autonomous {
-                            data["minutes"]=sqlx::query_scalar::<_,String>("SELECT note FROM task_events WHERE task_id=$1 AND action='kickoff_minutes' ORDER BY version DESC LIMIT 1")
-                                .bind(id).fetch_optional(&mut *tx).await.map_err(db_error)?.into();
-                        }
                         data["direct_reports"] = reports(&mut tx,actor,Some(id)).await?;
                         data["pending_kickoff"] = sqlx::query_scalar::<_, bool>(
                             "SELECT pending_kickoff IS NOT NULL FROM tasks WHERE id=$1",
@@ -500,6 +496,10 @@ impl RuntimeStore for Database {
                 (data, Some(version))
             }
         };
+        if matches!(work, Work::Opening { .. } | Work::Kickoff(_)) && prompt["summarize"] == true {
+            prompt["planning_summary_scope"] =
+                serde_json::json!(["目标", "职责", "依赖", "交付接口", "既有约束", "待确认事项"]);
+        }
         let id:Uuid=sqlx::query_scalar("INSERT INTO runtime_jobs(employment_id,prompt,meeting_turn,purpose,task_id,task_version)
             VALUES($1,$2,$3,$4,$5,$6) RETURNING id")
             .bind(actor.into_uuid()).bind(prompt.to_string()).bind(task.is_none()).bind(purpose)
@@ -538,6 +538,7 @@ impl RuntimeStore for Database {
             updated_at=now(),queue_position=DEFAULT FROM scoped_runtime_jobs s
             WHERE j.id=$1 AND j.employment_id=$2 AND s.id=j.id
             AND j.state IN ('waiting','failed') AND j.owner_request IS NULL
+                AND NOT CASE WHEN j.purpose='plan' THEN j.prompt::jsonb ? 'waiting_invitation' ELSE false END
                 AND NOT EXISTS(SELECT FROM employee_plans a WHERE a.support_origin=j.id AND a.support_step=j.steps AND a.closed_at IS NULL)
                 AND NOT EXISTS(
                 SELECT FROM project_dialogues d WHERE d.origin=j.id AND d.blocking AND d.closed_at IS NULL)
@@ -891,7 +892,22 @@ impl Database {
                 'department',dept.name,'scope',CASE WHEN r.department_id=e.department_id THEN 'team' ELSE 'department' END) ORDER BY r.id)
               FROM employments r JOIN agents n ON n.id=r.agent_id JOIN positions pos ON pos.id=r.position_id
               JOIN departments dept ON dept.id=r.department_id
-              WHERE r.id IN (SELECT task_recipients(j.task_id,j.employment_id))),'[]')))::text
+              WHERE r.id IN (SELECT task_recipients(j.task_id,j.employment_id))),'[]'))
+              -- The event note is an audit transcript. Replace even previously queued
+              -- minutes with the final chair turn from this exact kickoff, or null.
+              || CASE WHEN j.purpose='plan' THEN jsonb_build_object('minutes',(
+                SELECT CASE WHEN chair.prompt::jsonb ? 'planning_summary_scope' THEN chair.progress END
+                FROM (SELECT version,occurred_at,snapshot FROM task_events
+                      WHERE task_id=j.task_id AND action='kickoff_minutes' AND actor_employment=j.employment_id
+                      ORDER BY version DESC LIMIT 1) ev
+                JOIN runtime_jobs chair ON chair.employment_id=j.employment_id AND chair.state='done'
+                    AND chair.updated_at<=ev.occurred_at
+                WHERE (chair.purpose='kickoff' AND chair.task_id=j.task_id AND chair.task_version=ev.version-1)
+                   OR (ev.version=3 AND ev.snapshot->>'parent_id' IS NULL AND EXISTS(
+                       SELECT FROM opening_turns o WHERE o.id=chair.id AND o.chair
+                           AND o.project=ev.snapshot#>>'{brief,source,id}'))
+                ORDER BY chair.updated_at DESC,chair.id DESC LIMIT 1
+              )) ELSE '{}'::jsonb END)::text
             WHEN j.purpose='agenda' AND EXISTS(SELECT FROM pending_project_invitations WHERE job_id=j.id)
             THEN (SELECT jsonb_build_object('source','project_invitation','invitation',to_jsonb(i)-'job_id')::text
                 FROM pending_project_invitations i WHERE i.job_id=j.id)

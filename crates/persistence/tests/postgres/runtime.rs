@@ -9,6 +9,12 @@ use ai_company_application::{
 
 #[tokio::test]
 async fn opening_passes_all_prior_speeches_in_order() {
+    use ai_company_application::{
+        context::{Fragment, Requirement, Source, TaskBrief},
+        task::{Proposal, TaskService, TaskStore},
+    };
+    use ai_company_domain::{task::Participant::Human, HumanId};
+    use serde_json::Value;
     async fn check(db: &Database) {
         let (org, root, boss) = setup(db).await;
         let hire = Assignment {
@@ -17,7 +23,7 @@ async fn opening_passes_all_prior_speeches_in_order() {
         };
         let (_, a) = org.hire(profile("算法"), hire).await.unwrap();
         let (_, b) = org.hire(profile("美术"), hire).await.unwrap();
-        let source = uuid::Uuid::new_v4();
+        let source = Source::initial();
         let mut ids = vec![];
         for speaker in [a.snapshot().id, b.snapshot().id, boss] {
             let id = db
@@ -25,7 +31,7 @@ async fn opening_passes_all_prior_speeches_in_order() {
                     speaker,
                     Work::Opening {
                         summarize: speaker == boss,
-                        source,
+                        source: source.id,
                         topic: "主持人原话",
                         discussion: "上一轮讨论",
                         prior_jobs: &ids,
@@ -66,6 +72,63 @@ async fn opening_passes_all_prior_speeches_in_order() {
             .await
             .unwrap();
         }
+        let owner = Human(HumanId::from_uuid(
+            sqlx::query_scalar("SELECT owner_id FROM companies")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+        ));
+        db.publish_requirement(
+            owner,
+            source.clone(),
+            Requirement {
+                content: "原文".into(),
+                fragments: vec![Fragment {
+                    key: "a".into(),
+                    text: "原文".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        TaskService::new(db, owner)
+            .propose_delivery(
+                None,
+                Proposal {
+                    parent: None,
+                    candidate: boss,
+                    objective: "项目目标".into(),
+                    criteria: "验收".into(),
+                    dependencies: vec![],
+                },
+                Some(TaskBrief {
+                    source: Some(source),
+                    refs: vec!["a".into()],
+                    outputs: vec!["report".into()],
+                    checks: vec![],
+                    spec_refs: vec![],
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        db.advance_deliveries().await.unwrap();
+        db.advance_deliveries().await.unwrap();
+        let lead = db.ready_agents().await.unwrap()[0];
+        let plan = db.next_job(lead).await.unwrap().unwrap();
+        assert_eq!(plan.purpose, "plan");
+        assert_eq!(
+            serde_json::from_str::<Value>(&plan.prompt).unwrap()["minutes"],
+            "发言2"
+        );
+        // An old chair turn and a queued transcript must not acquire trust on upgrade.
+        sqlx::query("UPDATE runtime_jobs SET prompt=(prompt::jsonb - 'planning_summary_scope')::text WHERE id=$1")
+            .bind(ids[2]).execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE runtime_jobs SET prompt=jsonb_set(prompt::jsonb,'{minutes}',to_jsonb('旧纪要'::text))::text WHERE id=$1")
+            .bind(plan.id).execute(db.pool()).await.unwrap();
+        let reloaded = db.next_job(lead).await.unwrap().unwrap();
+        assert!(serde_json::from_str::<Value>(&reloaded.prompt).unwrap()["minutes"].is_null());
+        assert!(!reloaded.prompt.contains("旧纪要"));
     }
     with_db(check).await;
 }
@@ -707,9 +770,9 @@ async fn staffing_and_delivery_events() {
         .await
         .unwrap();
         assert!(released);
-        assert!(
-            plan.prompt.find("建议先画插画").unwrap() < plan.prompt.find("总结：先画插画").unwrap()
-        );
+        let context: serde_json::Value = serde_json::from_str(&plan.prompt).unwrap();
+        assert_eq!(context["minutes"], "总结：先画插画，整合时填数");
+        assert!(!plan.prompt.contains("建议先画插画"));
         assert!(plan.prompt.contains(&emp.to_string()));
         db.checkpoint(&plan,&done(json!({"follow_up":{"title":"跟进工作","wake_on":"progress"},"packages":[{"owner":{"report":emp.into_uuid()},"objective":"禁止改构图","criteria":"固定图元数量"}]}))).await.unwrap();
         tick().await;
