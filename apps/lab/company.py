@@ -287,11 +287,16 @@ class CompanyLifecycle:
         self.phase, self.rounds, self.source = "company", [], str(uuid.uuid4())
         self.save_session_state()
 
-    def scoped(self, sql):
+    def scoped(self, sql, *, stage_query=None):
         root = f"'{uuid.UUID(self.root)}'::uuid" if self.root else "NULL::uuid"
         source = uuid.UUID(self.source)
+        # Read the selected stage and its tasks from the same database snapshot.
+        stage = ""
+        if stage_query:
+            stage = f"current_stage AS ({stage_query}),"
+            root = f"coalesce((SELECT id FROM current_stage), {root})"
         return f"""
-        WITH selected AS (SELECT task_id FROM project_tasks WHERE root_id={root}),
+        WITH {stage} selected AS (SELECT task_id FROM project_tasks WHERE root_id={root}),
         scoped_submissions AS (SELECT s.* FROM task_submissions s JOIN tasks t ON t.id=s.task_id
             WHERE t.project_id='{source}' OR (t.project_id IS NULL AND t.id IN (SELECT * FROM selected))),
         other_consultations AS (SELECT job_id FROM employee_plans

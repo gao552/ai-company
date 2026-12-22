@@ -177,6 +177,17 @@ pub(super) async fn apply(
           AND NOT EXISTS(SELECT FROM hiring_requests h WHERE h.related_task_id=t.id AND h.status='pending')),'[]'))
         FROM project_usage u JOIN projects p ON p.id=u.project_id WHERE p.id=$1 AND p.owner_id=$2",
         crate::autonomous::AUTO_RECOVERY);
+    // Expanding the nested job and wait views makes join-order search cost
+    // more than the read itself. Reuse a plan (never results) on each pooled
+    // connection, without changing the planner for subsequent transactions.
+    sqlx::query(
+        "SELECT set_config('join_collapse_limit','1',true),
+                set_config('from_collapse_limit','1',true),
+                set_config('plan_cache_mode','force_generic_plan',true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
     let result = sqlx::query_scalar(&query)
         .bind(id)
         .bind(owner.into_uuid())

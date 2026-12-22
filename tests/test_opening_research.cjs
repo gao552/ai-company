@@ -33,7 +33,7 @@ function lab(overrides = {}) {
   get('prepField').hidden = true;
   const source = [
     section('const $=id=>', 'async function api('),
-    section('async function act(', 'async function refresh('),
+    section('function beginAction(', 'async function refresh('),
     section('function render(id,html)', '\n'),
     section('function info(t)', '\n'),
     section('const selectedMaterials=', 'function drawProject('),
@@ -43,7 +43,7 @@ function lab(overrides = {}) {
     '({draw, selectedMaterials})',
   ].join('\n');
   const ui = runInNewContext(source, {
-    snapshot:state, document:{getElementById:get, querySelectorAll:()=>[]},
+    snapshot:state, performance, document:{getElementById:get, querySelectorAll:()=>[]},
     async api(action, body) {
       calls.push([action, JSON.parse(JSON.stringify(body))]);
       return state;
@@ -60,6 +60,46 @@ function lab(overrides = {}) {
   }
   return {...ui, state, get, select, control, calls};
 }
+
+test('polling waits after completion and yields to actions and hidden tabs', async () => {
+  let tick, visibility, now=0;
+  const requests=[], buttons=[{disabled:false},{disabled:true}];
+  const document={
+    hidden:false,
+    querySelectorAll:selector=>selector.includes(':enabled')?buttons.filter(b=>!b.disabled):buttons,
+    addEventListener(name,fn){if(name==='visibilitychange')visibility=fn;},
+  };
+  const ui=runInNewContext([
+    section('let state=', 'async function api('),
+    section('function beginAction(', 'function render(id,html)'),
+    js.slice(js.indexOf("document.addEventListener('visibilitychange'")),
+    '({act, current:()=>state})',
+  ].join('\n'), {
+    document, performance:{now:()=>now}, setInterval(fn){tick=fn;},
+    api(action){return new Promise(resolve=>requests.push({action,resolve}));},
+    error(e){throw e;}, draw(){}, show(){}, txt(){},
+  });
+  now=3000;
+  requests[0].resolve({phase:'meeting'});
+  await new Promise(setImmediate);
+  now=4999;tick();
+  assert.equal(requests.length,1);
+  now=5000;tick();tick();
+  const submit=ui.act('operations');
+  await ui.act('operations');
+  assert.deepEqual(requests.map(r=>r.action),['state','state','operations']);
+  assert.equal(buttons[0].disabled,true);
+  requests[2].resolve({phase:'running'});
+  await submit;
+  requests[1].resolve({phase:'meeting'});
+  await new Promise(setImmediate);
+  assert.equal(ui.current().phase,'running');
+  assert.deepEqual(buttons.map(b=>b.disabled),[false,true]);
+  document.hidden=true;visibility();now=9000;tick();
+  assert.equal(requests.length,3);
+  document.hidden=false;visibility();
+  assert.equal(requests[3].action,'state');
+});
 
 test('research sends only new employees, includes the lead and preserves the meeting inputs', async () => {
   const {get, select, calls, state, selectedMaterials, draw} = lab();

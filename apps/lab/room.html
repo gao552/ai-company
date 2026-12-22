@@ -257,7 +257,7 @@ dialog{padding:26px;width:min(630px,94%);max-height:89vh;color:inherit}dialog::b
 <button type="submit" class="primary">保存记录</button></form></dialog>
 <script>
 const $=id=>document.getElementById(id), show=(id,b)=>$(id).hidden=!b, txt=(id,t)=>$(id).textContent=t;
-let state={phase:'idle'},busy=false,polling=false,harnessSynced=false;
+let state={phase:'idle'},busy=false,polling=null,nextPoll=0,harnessSynced=false;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const names={append_task:'追加任务',requirement_changed:'需求变更',agenda:'个人工作',iterate:'重新执行',iteration_requested:'发起迭代',kickoff:'部门启动会',meeting:'启动会发言',plan:'规划分工',execute:'执行任务',review:'验收',unblock:'处理阻塞',integrate:'整合',reflect:'总结',proposed:'待接单',working:'执行中',submitted:'待验收',blocked:'已阻塞',completed:'已通过',queued:'等待前序发言',ready:'待调度或处理中',done:'已完成',failed:'失败',waiting:'等待中',propose:'派发任务',accept:'接单',approve:'通过验收',return:'退回整改',block:'报告阻塞',resolve:'解除阻塞',submit:'提交成果',kickoff_minutes:'会议纪要',staffed:'人员到岗',resume:'恢复任务',bind_input:'绑定输入'};
 const title=k=>names[k]||k, name=id=>esc(state.people?.[id]?.name||(id?'员工 '+String(id).slice(0,8):'主持人'));
@@ -267,9 +267,18 @@ async function api(action,payload={}){
  const data=await r.json();if(!r.ok)throw Error(data.error||'连接已失效，请刷新页面');return data;
 }
 function error(e){txt('error',e.message);show('error',true);if($('form').open||$('accessDialog').open)alert(e.message)}
+function beginAction(){
+ busy=true;polling=null;show('error',false);
+ const buttons=document.querySelectorAll('button:enabled:not([onclick],#moreCalls,[data-inspect],#allFiles,#saveFile)');
+ buttons.forEach(b=>b.disabled=true);
+ return ()=>{
+  busy=false;buttons.forEach(b=>b.disabled=false);draw();
+  nextPoll=performance.now()+2000;
+ };
+}
 async function act(action,payload={}){
- if(busy)return;busy=true;show('error',false);
- document.querySelectorAll('button').forEach(b=>b.disabled=true);
+ if(busy)return;
+ const done=beginAction();
  txt('live',action=='speak'&&state.phase=='idle'?'正在初始化…':'处理中…');
  try{
   const next=await api(action,payload);
@@ -286,11 +295,15 @@ async function act(action,payload={}){
   if(action=='stop'){location.reload();return}
   if(action==='operations'&&payload.action==='publish_policy')delete $('policyForm').dataset.dirty;
   state=next;
- }catch(e){error(e)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);draw()}
+ }catch(e){error(e)}finally{done()}
 }
 async function refresh(){
- if(busy||polling)return;polling=true;const prev=state;
- try{const next=await api('state');if(!busy&&prev===state){state=next;draw()}}catch(e){error(e)}finally{polling=false}
+ if(busy||polling)return;
+ const request=api('state');
+ polling=request;
+ try{const next=await request;if(polling===request){state=next;draw()}}
+ catch(e){if(polling===request)error(e)}
+ finally{if(polling===request){polling=null;nextPoll=performance.now()+2000}}
 }
 function render(id,html){if($(id)._last!==html){$(id).innerHTML=html;$(id)._last=html}}
 const pageSize=40;
@@ -734,8 +747,7 @@ $('uploadProject').onclick=()=>{publishing=true;$('materialFile').click()};
 $('materialFile').onchange=async e=>{
  const files=Array.from(e.target.files);e.target.value='';
  if(busy||!files.length)return;
- busy=true;show('error',false);
- document.querySelectorAll('button').forEach(b=>b.disabled=true);
+ const done=beginAction();
  try{
   for(const f of files){
    if(!f.size||f.size>64*1024*1024)throw Error('请选择非空文件，每份最大 64 MiB');
@@ -747,7 +759,7 @@ $('materialFile').onchange=async e=>{
    else {drawProject();$('libraryFile').value=data.id;txt('uploadStatus','已上传，请确认发布范围')}
   }
   $('times').value='';
- }catch(err){error(err)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);draw()}
+ }catch(err){error(err)}finally{done()}
 };
 document.addEventListener('click',async e=>{
  if(busy)return;
@@ -1026,7 +1038,7 @@ $('saveStyle').onclick=async()=>{
   if(!row.local_time||(key==='duty'&&row.cadence!=='off'&&!row.description)){txt('styleError','请填写有效时间和已启用的岗位职责。');return}
  }
  $('saveStyle').disabled=true;
- try{await api('work-profile',{employee:p.employment_id,profile});$('workStyle').close();await refresh()}
+ try{await api('work-profile',{employee:p.employment_id,profile});$('workStyle').close();polling=null;await refresh()}
  catch(err){txt('styleError',err.message)}
  finally{$('saveStyle').disabled=false}
 };
@@ -1225,5 +1237,8 @@ document.addEventListener('click',async e=>{
  if(b.dataset.inspect!==undefined)inspectFile(currentDelivery.files[Number(b.dataset.inspect)]);
  if(b.dataset.retry)act('operations',{project:state.operations.project_id,action:'retry',job:b.dataset.retry,step:Number(b.dataset.step)});
 });
-draw();refresh();setInterval(()=>{if(state.phase!='idle')refresh()},2000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+draw();refresh();setInterval(()=>{
+ if(!document.hidden&&state.phase!=='idle'&&performance.now()>=nextPoll)refresh();
+},250);
 </script></html>

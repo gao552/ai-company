@@ -3,6 +3,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
@@ -17,7 +18,8 @@ class OpeningPreparationTest(unittest.TestCase):
     def setUp(self):
         # Bypass executable discovery, company startup and all external services.
         lab = self.lab = room.Lab.__new__(room.Lab)
-        lab.phase, lab.source = "meeting", "project"
+        lab.phase, lab.source = "meeting", str(uuid4())
+        lab.project_id, lab.root = "project", None
         lab.company_id = None
         lab.director = lab.project_lead = "lead"
         lab.people = {who: {"name": who} for who in ("lead", "a", "b", "other")}
@@ -27,15 +29,35 @@ class OpeningPreparationTest(unittest.TestCase):
         lab.check_dsh_gateway = lambda staff: None
         lab.save_session_state = lambda: None
         self.state = {"consultations": [], "jobs": []}
-        lab.snapshot = lambda: self.state
+        lab._check_service = lambda: None
+        lab.snapshot = lambda: self.fail("command preflight must not rebuild the dashboard")
+        lab.query = lambda sql: self.state["jobs"]
         self.sent = []
 
-        def send(path, body):
+        def send(path, body=None, method="POST"):
+            if method == "GET":
+                self.assertEqual(path, f"/owner/v1/consultations/{lab.source}")
+                return self.state["consultations"]
             self.assertEqual(path, "/owner/v1/meetings/turn")
             self.sent.append(json.loads(json.dumps(body)))
             return {"job_id": f"job-{len(self.sent)}"}
 
         lab.api = send
+
+    def test_release_rechecks_last_turn_and_requires_the_lead(self):
+        lab = self.lab
+        lab.rounds = [{"jobs": {"lead": "previous"}}, {"jobs": {"a": "member", "lead": "summary"}}]
+        jobs = [dict(id="previous", state="done"), dict(id="summary", state="done")]
+        lab.query = lambda sql: [j["id"] for j in jobs if j["state"] == "done"]
+        self.assertFalse(lab._can_release(jobs))
+        with self.assertRaisesRegex(ValueError, "请等待本轮"):
+            lab.release({})
+        jobs.append(dict(id="member", state="done"))
+        self.assertTrue(lab._can_release(jobs))
+        self.assertTrue(lab._can_release())
+        del lab.rounds[-1]["jobs"]["lead"]
+        self.assertFalse(lab._can_release(jobs))
+        self.assertFalse(lab._can_release())
 
     def test_matching_preparation_is_private_and_does_not_gate_the_round(self):
         self.state["consultations"] = [
@@ -44,6 +66,7 @@ class OpeningPreparationTest(unittest.TestCase):
             response("old", "a", "核实样品的成本", "相似题目", "sample"),
             response("foreign", "a", "核实样品", "别的项目", source="another"),
             response("private", "other", "核实样品", "其他员工"),
+            response("research", "a", "核实样品", "私有调研", research=True),
             response("waiting", "b", "核实样品", None),
             response("chief", "lead", "核实样品", "负责人的准备"),
         ]
