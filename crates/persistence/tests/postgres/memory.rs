@@ -13,6 +13,102 @@ use ai_company_domain::{
 use ai_company_persistence::Database;
 
 #[tokio::test]
+async fn private_index_ranks_live_sources_and_survives_rehire() {
+    use super::inspection::personal_agenda;
+    use ai_company_application::{
+        knowledge::KnowledgeStore,
+        runtime::{Outcome, RuntimeStore, Step},
+    };
+    use serde_json::{json, Value};
+
+    async fn check(db: &Database) {
+        let (org, root, boss) = setup(db).await;
+        let role = Assignment {
+            manager_id: Some(boss),
+            ..root
+        };
+        let (person, first) = org.hire(profile("灯光"), role).await.unwrap();
+        let emp = first.snapshot().id;
+        let knowledge = async |cmd: Value| {
+            db.knowledge(emp, &serde_json::from_value(cmd).unwrap())
+                .await
+                .unwrap()
+        };
+        let save = |title| json!({"op":"save_knowledge","title":title,"content":"仅供本人核对"});
+        let old = knowledge(save("很久以前")).await;
+        let hot = knowledge(save("常用经验")).await;
+        sqlx::query(
+            "UPDATE memory_entries SET created_at=now()-interval '100 days' WHERE agent_id=$1",
+        )
+        .bind(person.id.into_uuid())
+        .execute(db.pool())
+        .await
+        .unwrap();
+        knowledge(json!({"op":"read_knowledge","id":hot["id"]})).await;
+        knowledge(save("新经验")).await;
+        let (_, job) = personal_agenda(db, emp).await;
+        let index = &job.coordination.as_ref().unwrap()["memory_index"];
+        assert_eq!(index.as_array().unwrap().len(), 2);
+        assert_eq!(index[0]["sources"][0]["id"], hot["id"]);
+        assert!(!index.to_string().contains("仅供本人核对"));
+        db.checkpoint(
+            &job,
+            &Step {
+                outcome: Outcome::Done,
+                progress: "整理完成".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let (a, b) = tokio::join!(
+            db.claim_memory_index(&job, 60.),
+            db.claim_memory_index(&job, 60.)
+        );
+        let mut claimed: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+        assert_eq!(claimed.len(), 1);
+        db.finish_memory_index(
+            &job,
+            claimed.pop().unwrap(),
+            Some(r#"{"entries":[{"summary":"合并的经验","sources":[1,2]}]}"#),
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(db.claim_memory_index(&job, 60.).await.unwrap().is_none());
+        let (_, other) = personal_agenda(db, boss).await;
+        assert!(other.coordination.unwrap().get("memory_index").is_none());
+        org.end_employment(emp, 1).await.unwrap();
+        let back = org.rehire(person.id, role).await.unwrap().snapshot().id;
+        let (_, resumed) = personal_agenda(db, back).await;
+        assert_eq!(
+            resumed.coordination.unwrap()["memory_index"][0]["summary"],
+            "合并的经验"
+        );
+        let change = json!({"op":"archive_knowledge","id":hot["id"],"expected":1});
+        db.knowledge(back, &serde_json::from_value(change).unwrap())
+            .await
+            .unwrap();
+        let refreshed = db.next_job(person.id).await.unwrap().unwrap();
+        assert!(refreshed
+            .coordination
+            .unwrap()
+            .get("memory_index")
+            .is_none());
+        let read = json!({"op":"read_knowledge","id":old["id"]});
+        assert_eq!(
+            db.knowledge(back, &serde_json::from_value(read).unwrap())
+                .await
+                .unwrap()["title"],
+            "很久以前"
+        );
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn knowledge_work_history_pins_feedback_across_revisions_and_rehire() {
     use ai_company_application::{
         delivery::Verification,
@@ -107,6 +203,18 @@ async fn knowledge_work_history_pins_feedback_across_revisions_and_rehire() {
             "字迹清晰"
         );
         let original = read(&returned["record"]);
+        let candidates: Vec<Value> = sqlx::query_scalar("SELECT memory_index_candidates($1,true)")
+            .bind(agent.id.into_uuid())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates
+            .iter()
+            .any(|c| c["record"] == *check && c["excerpt"].as_str().unwrap().contains("字迹清晰")));
+        assert!(candidates
+            .iter()
+            .any(|c| c["record"] == returned["record"] && c["excerpt"] == "反光遮挡台阶"));
         assert_eq!(
             me(original.clone()).await["metadata"]["delivery"],
             "雨夜初版"

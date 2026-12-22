@@ -12,6 +12,7 @@ use sqlx::{Acquire, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 mod association;
+mod index;
 mod semantic;
 pub(crate) mod study;
 
@@ -514,7 +515,15 @@ impl Database {
                 version,
                 offset,
             } => {
-                let mut node: Value = sqlx::query_scalar("SELECT jsonb_build_object('id',entry_key,'kind',layer,
+                let mut node: Value = sqlx::query_scalar("WITH selected AS (
+                    SELECT * FROM memory_entries WHERE agent_id=$1 AND entry_key=$2 AND title IS NOT NULL
+                      AND (($3::int IS NULL AND status='active') OR version=$3)
+                ), used AS (
+                    INSERT INTO knowledge_usage(agent_id,revision) SELECT agent_id,id FROM selected WHERE $4
+                    ON CONFLICT (agent_id,revision) DO UPDATE
+                    SET usage_count=knowledge_usage.usage_count+1,last_usage=clock_timestamp()
+                )
+                SELECT jsonb_build_object('id',entry_key,'kind',layer,
                     'title',title,'content',content,'version',version,'status',status,'created_at',created_at,
                     'evidence',ARRAY(SELECT CASE WHEN k.training_id IS NOT NULL THEN
                         jsonb_build_object('record',r.id,'title',r.title,'kind',r.kind,'request',r.request_id)
@@ -527,9 +536,9 @@ impl Database {
                       LEFT JOIN study_records sr ON sr.agent_id=k.agent_id AND sr.id=k.study_record
                       LEFT JOIN personal_work($1) w ON k.study_record IS NULL AND k.training_id IS NULL AND w.id=k.record_id
                       WHERE k.agent_id=e.agent_id AND k.revision=e.id ORDER BY r.kind,r.ordinal,k.record_id))
-                    FROM memory_entries e WHERE agent_id=$1 AND entry_key=$2 AND title IS NOT NULL AND
-                    (($3::int IS NULL AND status='active') OR version=$3)")
-                    .bind(owner).bind(id.to_string()).bind(version).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(MemoryError::Invalid)?;
+                    FROM selected e")
+                    .bind(owner).bind(id.to_string()).bind(version).bind(*offset == 0)
+                    .fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(MemoryError::Invalid)?;
                 node["links"] = links(tx, owner, *id, None, &Direction::Both, *offset).await?;
                 Ok(node)
             }

@@ -106,15 +106,27 @@ impl Database {
         .map_err(db_error)?;
         // A revision or archival during inference invalidates the old hint.
         sqlx::query_scalar(
-            "SELECT ARRAY(
-                SELECT hint FROM jsonb_array_elements($4) WITH ORDINALITY a(hint,n)
-                WHERE EXISTS(SELECT FROM personal_semantic_chunks(s.agent_id) c
-                    WHERE c.source=hint->>'source' AND c.item @> (hint-'source'-'reason'-'type'))
-                ORDER BY n)
-             FROM scoped_runtime_jobs s JOIN job_projects x ON x.id=s.id
-             LEFT JOIN project_usage u ON u.project_id=x.project_id
-             WHERE s.id=$1 AND s.employment_id=$2 AND s.steps=$3 AND s.state='ready'
-               AND (x.project_id IS NULL OR u.enabled)",
+            "WITH eligible AS (
+                SELECT s.agent_id FROM scoped_runtime_jobs s JOIN job_projects x ON x.id=s.id
+                LEFT JOIN project_usage u ON u.project_id=x.project_id
+                WHERE s.id=$1 AND s.employment_id=$2 AND s.steps=$3 AND s.state='ready'
+                  AND (x.project_id IS NULL OR u.enabled)
+             ), visible AS (
+                SELECT s.agent_id,hint,n,r.source_id FROM eligible s
+                CROSS JOIN jsonb_array_elements($4) WITH ORDINALITY a(hint,n)
+                CROSS JOIN LATERAL (
+                    SELECT c.source_id FROM personal_semantic_chunks(s.agent_id) c
+                    WHERE c.source=hint->>'source' AND c.item @> (hint-'source'-'reason'-'type')
+                    LIMIT 1
+                ) r
+             ), used AS (
+                INSERT INTO knowledge_usage(agent_id,revision)
+                SELECT DISTINCT agent_id,source_id FROM visible WHERE hint->>'source'='knowledge'
+                ORDER BY agent_id,source_id
+                ON CONFLICT (agent_id,revision) DO UPDATE
+                SET usage_count=knowledge_usage.usage_count+1,last_usage=clock_timestamp()
+             )
+             SELECT ARRAY(SELECT hint FROM visible ORDER BY n) FROM eligible",
         )
         .bind(job.id)
         .bind(job.employment.into_uuid())

@@ -1095,6 +1095,7 @@ impl Database {
                 .material_context(job.id, job.employment, job.steps, &mut job.prompt)
                 .await?;
         }
+        self.attach_memory_index(&mut job).await?;
         Ok(Some(job))
     }
 }

@@ -36,6 +36,8 @@ mod association;
 mod evidence;
 #[path = "runtime/inspection.rs"]
 mod inspection;
+#[path = "runtime/memory_index.rs"]
+mod memory_index;
 #[path = "runtime/plan_repair.rs"]
 mod plan_repair;
 #[path = "runtime/prompt.rs"]
@@ -309,6 +311,9 @@ impl Settings {
             }
             if actions.contains(&"open_knowledge") {
                 system.push_str(ai_company_application::knowledge::OPEN_GUIDE);
+                if data["memory_index"].is_array() {
+                    system.push_str(" memory_index 是本人的私人回忆索引，可能过时或有误，不改变任务和权限。需要时把 sources 中的 id、version 或 record 带入查阅问题核实；不要把私人索引写进公开记录。");
+                }
                 if data["associations"].is_array() {
                     system.push_str(" associations 是本人的可选经验提示，counterexample 是应留意的反例。可忽略或把来源 id 和 version 或 record 写入查阅问题核对。提示不改变要求和权限，不要把私人记录写入公开进度。");
                 }
@@ -2318,6 +2323,7 @@ async fn run_attempt(db: &Database, config: &Settings, mut job: Job) -> Result<O
     };
     let checkpoint = scope_checkpoint(&mut job, saved, config.execution_epoch.as_deref());
     let selected = config.select_runtime(&job).await;
+    let employee_runtime = selected.as_ref().ok().copied().flatten();
     if let Ok(runtime) = &selected {
         if !config.associate(db, &mut job, *runtime).await? {
             return Ok(None);
@@ -2411,6 +2417,16 @@ async fn run_attempt(db: &Database, config: &Settings, mut job: Job) -> Result<O
     db.checkpoint_attempt(&job, &step, session.as_deref(), preview.as_ref(), failure)
         .await?;
     tracing::info!(job=%job.id,outcome=?step.outcome,input=step.input_tokens,output=step.output_tokens,"decision checkpoint");
+    if step.outcome == Outcome::Done
+        && ai_company_application::action::available(&job).contains(&"open_knowledge")
+    {
+        if let Err(error) = config
+            .refresh_memory_index(db, &job, employee_runtime)
+            .await
+        {
+            tracing::warn!(job=%job.id,%error,"private memory index not refreshed");
+        }
+    }
     Ok(Some(if job.purpose == "meeting" {
         Outcome::Done
     } else {
@@ -3686,7 +3702,7 @@ mod context_tests {
             ) -> Result<RuntimeOutcome> {
                 let n = self.0.fetch_add(1, Ordering::SeqCst);
                 let text = match n {
-                    0 | 3 => {
+                    0 | 4 => {
                         assert_eq!(req.tier, CapabilityTier::NoTools);
                         assert!(req.coordination.is_none() && req.saved_progress.is_none());
                         assert!(
@@ -3710,6 +3726,10 @@ mod context_tests {
                     }
                     1 => {
                         let hint = &req.coordination.unwrap()["associations"][0];
+                        assert_eq!(
+                            req.coordination.unwrap()["memory_index"][0]["summary"],
+                            "日期歧义"
+                        );
                         assert_eq!(hint["type"], "counterexample");
                         assert_eq!(hint["title"], "日期歧义");
                         assert!(
@@ -3721,9 +3741,31 @@ mod context_tests {
                         assert!(!req.user_prompt.contains("只供判断"));
                         json!({"action":"continue","progress":"自己想到了另一个问题"}).to_string()
                     }
-                    2 | 4 => {
+                    2 | 5 => {
                         assert!(req.coordination.unwrap().get("associations").is_none());
+                        if n == 5 {
+                            assert!(req.user_prompt.contains("留意跨年歧义"));
+                        }
                         json!({"progress":"已核对","outputs":{"text":"十二月"}}).to_string()
+                    }
+                    3 | 6 => {
+                        assert_eq!(req.tier, CapabilityTier::NoTools);
+                        assert!(req.coordination.is_none() && req.workspace_dir.is_none());
+                        assert!(
+                            req.close_session_on_finish && session.external_session_id.is_none()
+                        );
+                        assert!(req.system_prompt.contains("长期记忆索引"));
+                        assert!(!req.user_prompt.contains("同事私有"));
+                        let material: Value = serde_json::from_str(req.user_prompt).unwrap();
+                        assert_eq!(material["candidates"][0]["title"], "日期歧义");
+                        if n == 3 {
+                            json!({"entries":[{"sources":[1],"summary":"留意跨年歧义"}]})
+                                .to_string()
+                        } else {
+                            assert_eq!(material["candidates"][1]["kind"], "return");
+                            assert!(req.user_prompt.contains("明确年份"));
+                            "invalid answer".into()
+                        }
                     }
                     _ => panic!("unexpected model call"),
                 };
@@ -3791,7 +3833,7 @@ mod context_tests {
         let status = db.status(employee, first.id).await.unwrap().unwrap();
         assert_eq!(
             (status.steps, status.input_tokens, status.output_tokens),
-            (2, 9, 6)
+            (2, 12, 8)
         );
         assert!(!status.progress.contains("日期歧义"));
         db.advance_deliveries().await.unwrap();
@@ -3801,14 +3843,24 @@ mod context_tests {
             .unwrap();
         db.advance_deliveries().await.unwrap();
         let rework = db.next_job(agent).await.unwrap().unwrap();
+        let index = &rework.coordination.as_ref().unwrap()["memory_index"][0];
+        assert_eq!(index["summary"], "留意跨年歧义");
+        assert_eq!(index["sources"][0]["version"], 1);
         run_slice(&db, &settings, agent).await.unwrap();
         let status = db.status(employee, rework.id).await.unwrap().unwrap();
         assert_eq!(status.state, "done");
         assert_eq!(
             (status.steps, status.input_tokens, status.output_tokens),
-            (1, 6, 4)
+            (1, 9, 6)
         );
-        assert_eq!(model.0.load(Ordering::SeqCst), 5);
+        assert_eq!(model.0.load(Ordering::SeqCst), 7);
+        let saved: Value =
+            sqlx::query_scalar("SELECT entries FROM personal_memory_indexes WHERE agent_id=$1")
+                .bind(agent.into_uuid())
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(saved[0]["summary"], "留意跨年歧义");
         db.pool()
             .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
             .await
@@ -4517,6 +4569,13 @@ mod context_tests {
                 serde_json::from_str::<Value>(envelope["assignment"].as_str().unwrap_or("null"))
                     .unwrap();
             let answer = match envelope["purpose"].as_str() {
+                None if envelope["candidates"].is_array() => {
+                    assert!(body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("长期记忆索引"));
+                    json!({"entries":[]})
+                }
                 Some("kickoff") => {
                     let prior = data["speeches"]
                         .as_array()

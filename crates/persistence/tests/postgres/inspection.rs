@@ -134,6 +134,17 @@ async fn association_claims_each_event_once_and_rechecks_the_source() {
             .unwrap()
             .unwrap()
             .is_empty());
+        let usage = || {
+            sqlx::query_as::<_, (i32, i64)>(
+                "SELECT e.version,u.usage_count FROM knowledge_usage u
+                 JOIN memory_entries e ON e.agent_id=u.agent_id AND e.id=u.revision
+                 WHERE u.agent_id=$1 AND e.entry_key=$2",
+            )
+            .bind(f.worker.into_uuid())
+            .bind(source["id"].as_str().unwrap())
+            .fetch_all(db.pool())
+        };
+        assert!(usage().await.unwrap().is_empty());
         act(
             db,
             &work,
@@ -189,6 +200,25 @@ async fn association_claims_each_event_once_and_rechecks_the_source() {
             .await
             .unwrap()
             .is_none());
+        let hint = json!({"source":"knowledge","id":source["id"],"version":2,
+            "title":"混音经验","type":"reference","reason":"核对脚步声"});
+        let visible = indexed
+            .finish_association(&resumed, 0, 0, vec![hint.clone()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(visible, vec![hint]);
+        assert_eq!(usage().await.unwrap(), [(2, 1)]);
+        for offset in [0, 12] {
+            indexed
+                .knowledge(
+                    f.staff,
+                    &save(json!({"op":"read_knowledge","id":source["id"],"offset":offset})),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(usage().await.unwrap(), [(2, 2)]);
         db.pause(f.staff, resumed.id).await.unwrap();
         assert!(indexed
             .finish_association(&resumed, 3, 1, vec![])
