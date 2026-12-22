@@ -203,7 +203,18 @@ def field(obj, key, limit=400):
 def build_handbook(role, docs, ask, update):
     update(stage="整理岗位手册")
     ids = Learning.handbook_sources(docs)
-    instruction = """作为 AI 员工，依据 readings.goals 的结论归纳岗位知识和三个可验证的质量标准。结合自己能获得的反馈设计检查方法。readings.approach 如有将原样保留，个人探索不构成固定流程或工具授权。每项结论的 sources 对应 readings.sources 中的资料编号，memo 是个人摘记。保留适用范围、未决问题和实践局限，不把未验证的建议写成已实践的结论。同一场景对比正反例，标注对应的资料编号 source，覆盖至少两份。不要虚构引用。
+    standards = []
+    task = "归纳三个可验证的质量标准。"
+    for doc in docs["sources"]:
+        if "case" in doc:
+            standard = {key: doc["case"][key] for key in ("name", "good", "bad", "check")}
+            standards.append(dict(standard, source=doc["id"]))
+            task = (f"资料 {doc['id']} 的 case 已作为手册首条标准。只补充另外两个不同维度的质量标准，"
+                    "不要重复首条，补充项至少引用一份其他资料。")
+            break
+    instruction = """作为 AI 员工，依据 readings.goals 和 readings.sources 中的案例归纳岗位知识。""" + task + """
+围绕本岗位实际成果，说明什么细节使它有效、同一场景下哪些差异会导致失败、自己怎样检查并改进。区分实际观察与推演，说明适用条件。工具操作和格式检查不能代替专业判断。
+readings.approach 如有将原样保留，个人探索不构成固定流程或工具授权。每项结论的 sources 对应 readings.sources 中的资料编号，memo 是个人摘记。保留未决问题和实践局限。标注对应的资料编号 source，整本手册覆盖至少两份。不要虚构引用。
 返回 {"purpose":"岗位定位","concepts":"核心概念与联系","standards":[{"name":"维度","good":"好例与原因","bad":"差例与原因","check":"检查方法","source":1}]}。"""
     material = {"role": role, "readings": docs}
     result = ask(instruction, material)
@@ -211,7 +222,6 @@ def build_handbook(role, docs, ask, update):
         result = ask("上次手册格式无效，请只返回一个完整的 JSON 对象，不要附加说明或工具调用标记。\n" + instruction, material)
         if result is None:
             raise TrainingError("岗位手册连续两次回复格式无效，已保留学习记录，可重试整理手册")
-    standards = []
     for item in result.get("standards", []):
         entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
         source = item.get("source")

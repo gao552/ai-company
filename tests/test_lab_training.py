@@ -13,7 +13,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import monitor, room
-from lab_setup import choose, fixture_doc, prepare_company, research
+from lab_setup import CASE, choose, fixture_doc, prepare_company, research
 import training
 
 
@@ -142,7 +142,7 @@ class TrainingTest(unittest.TestCase):
                 return {"decision":"submit", "task":"已核对方案", "role":"实测留到实施阶段"}
             if "readings" in x:
                 return dict(purpose="专业岗位", concepts="核心知识", standards=[
-                    dict(name=f"维度{i}", good="正例", bad="反例", check="可观察检查", source=1+i%2) for i in range(3)])
+                    dict(name=f"维度{i}", good="正例", bad="反例", check="可观察检查", source=1+i%2) for i in range(2)])
             if "goals" in x:
                 return choose(x)
             data = json.loads(x["assignment"])
@@ -258,6 +258,8 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(len(lab.people),3)
             self.assertEqual(calls[4],("概念设计师","kickoff"))
             self.assertIn("核心知识",executions[0])
+            self.assertIn(CASE["good"], executions[0])
+            self.assertEqual(reviews[0]["standards"][0], CASE)
             self.assertIn("可交接资料",executions[0])
             self.assertEqual(len(state["team"]["members"]),3)
             members = {m["employee"]: m for m in state["team"]["members"]}

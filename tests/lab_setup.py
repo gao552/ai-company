@@ -9,11 +9,13 @@ import research
 
 APPROACH = dict(capabilities="可读取文本", method="对照原文归纳", feedback="仅研究资料，拟回读核对",
                 limits="尚未实测")
+CASE = dict(source=2, name="责任能否落实", good="案例写明小李周五复核，接手人知道谁何时处理",
+            bad="推演只写尽快复核，容易遗漏", check="从记录里找出责任人和期限")
 
 
 def fixture_doc(url, limit):
     assert url.startswith("https://example.org/")
-    data = ("<title>资料 " + url[-1] + "</title><p>岗位说明和练习案例</p>").encode()
+    data = ("<title>资料 " + url[-1] + "</title><p>岗位说明和练习案例：小李周五复核。</p>").encode()
     return research.Download(url, "text/html", data)
 
 
@@ -21,15 +23,17 @@ def choose(material):
     count = len(material["sources"])
     if count < 2:
         return dict(action="fetch", goal=1, url=f"https://example.org/{count+1}")
-    return dict(action="finish", goal=1, conclusion="结合资料理解岗位职责", sources=[1, 2], approach=APPROACH)
+    return dict(action="finish", goal=1, conclusion="结合资料理解岗位职责", sources=[1, 2],
+                approach=APPROACH, case=CASE)
 
 
 def lesson(exe, env, stop, instruction, material):
     if "readings" in material:
         assert set(material) == {"role", "readings"}
         answer = dict(purpose="管理团队", concepts="协作与验收·" + material["role"]["title"], standards=[
-            dict(name=f"标准{i}", good="正确示例", bad="错误示例", check="核对产出", source=1+i%2)
-            for i in range(3)])
+            dict(name=f"标准{i}", good="正确示例", bad="错误示例", check="核对产出",
+                 source=material["readings"]["sources"][i]["id"])
+            for i in range(2)])
     else:
         assert "goals" in material
         answer = choose(material)

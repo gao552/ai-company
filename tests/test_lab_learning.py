@@ -16,7 +16,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
-from lab_setup import APPROACH, fixture_doc, lesson, prepare_company
+from lab_setup import APPROACH, CASE, fixture_doc, lesson, prepare_company
 from company import save_json, read_json
 import learning
 import research
@@ -24,6 +24,49 @@ import training
 
 
 class ResearchTests(unittest.TestCase):
+    def test_vector_search_points_to_original_not_thumbnail(self):
+        page = research.Download("https://openclipart.org/search/", "text/html",
+                                 b'<a href="/detail/12/bike">Bike</a><a href="/image/200px/12">Small</a>')
+        with patch.object(research, "download", return_value=page):
+            self.assertEqual(research.search("bike", research.OPENCLIPART), [
+                dict(title="Bike", page="https://openclipart.org/detail/12/bike",
+                     url="https://openclipart.org/download/12")])
+
+    def test_bing_result_cards_and_original_images(self):
+        html = """<h2><a href="https://search.test/login">Login</a></h2>
+            <li class="b_algo extra"><a href="https://ref.test/">Home</a>
+            <h2><a href="https://ref.test/art">Example <strong>work</strong></a></h2>
+            <p>How <b>shapes</b> work</p></li>
+            <a class="iusc" m="invalid"></a>
+            <a class="iusc" m='{"murl":"file:///not-public","t":"Invalid"}'></a>
+            <a class="iusc" m='{"t":"Scene","murl":"https://ref.test/scene.svg",
+               "purl":"https://ref.test/art","turl":"https://ref.test/thumb"}'></a>"""
+        page = research.Download("https://cn.bing.com/", "text/html", html.encode())
+        with patch.object(research, "download", return_value=page) as fetch:
+            self.assertEqual(research.search("shape", research.BING_SEARCH), [
+                dict(url="https://ref.test/art", title="Example work", snippet="How shapes work")])
+            self.assertEqual(research.search("shape", research.BING_IMAGES), [
+                dict(url="https://ref.test/scene.svg", title="Scene", page="https://ref.test/art")])
+            self.assertEqual(fetch.call_count, 2)
+            page.data = b'<a href="https://search.test/help">Verify</a>'
+            with self.assertRaises(research.ResearchError):
+                research.search("shape", research.BING_SEARCH)
+
+    def test_search_snippets_in_rss_and_json(self):
+        snippet = "text" * 40
+        rss = (f"<rss><channel><item><title>Work</title><link>https://ref.test/work</link>"
+               f"<description>{snippet}</description></item></channel></rss>")
+        result = dict(title="Work", url="https://ref.test/work", snippet=snippet)
+        page = research.Download("https://www.bing.com/", "text/xml", rss.encode())
+        with patch.object(research, "download", return_value=page):
+            expected = [dict(result, snippet=snippet[:140])]
+            self.assertEqual(research.search("work", research.BING_RSS), expected)
+            page.data = b"<!DOCTYPE rss>" + page.data
+            with self.assertRaises(research.ResearchError):
+                research.search("work", research.BING_RSS)
+            page.mime, page.data = "application/json", json.dumps(dict(results=[result])).encode()
+            self.assertEqual(research.search("work", "https://ref.test/?q={query}"), expected)
+
     def test_pinned_public_https_rejects_local_and_redirects(self):
         for address in ("file:///private", "https://user:pass@site.org", "http://site.org",
                         "https://site.org:99", "https://host.local", "https://site.org/\nHost:test"):
@@ -73,11 +116,17 @@ class ResearchTests(unittest.TestCase):
             self.assertIn("Chapter One", research.extract(doc)[1])
 
     def test_html_search_and_picture(self):
-        html = b'<a class="result__a" href="//x.test/?uddg=https%3A%2F%2Fref.test%2Fbook">Book</a>'
-        with patch.object(research, "download", return_value=research.Download(
-                "https://search.test/", "text/html", html)):
+        html = (b'<a class="result__a" href="//x.test/?uddg=https%3A%2F%2Fref.test%2Fbook">Book</a>'
+                b'<img alt="Scene" src="/scene.svg"><img src="file:///private.png">')
+        page = research.Download("https://search.test/", "text/html", html)
+        with patch.object(research, "download", return_value=page):
             self.assertEqual(research.search("topic", research.DEFAULT_SEARCH),
                              [dict(url="https://ref.test/book", title="Book")])
+        self.assertEqual(research.extract(page, image_links=True)[2], research.extract(page)[2] + [
+            dict(url="https://search.test/scene.svg", title="图片 Scene")])
+        gallery = research.Download("https://ref.test/", "text/html", b'<img src="/scene.svg">')
+        _, text, links, preview = research.extract(gallery, image_links=True)
+        self.assertEqual((text, links[0]["url"], preview), ("", "https://ref.test/scene.svg", None))
         from PIL import Image
         buf = io.BytesIO()
         Image.new("RGB", (13, 15), "red").save(buf, "PNG")
@@ -168,8 +217,9 @@ class GraphTests(unittest.TestCase):
             self.assertFalse(resumed.state["finished"])
             self.assertFalse(resumed.state["revisions"])
             with patch.object(research, "download", fixture_doc):
-                resumed.apply(dict(action="fetch", url="https://example.org/2"))
-            result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[2], approach=APPROACH))
+                resumed.state["last"] = resumed.apply(dict(action="fetch", url="https://example.org/2"))
+            result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[2],
+                                                approach=APPROACH, case=CASE))
             self.assertEqual(result["goals"][1]["conclusion"], "可复用的结论")
             self.assertEqual(result["goals"][1]["sources"], [1])
             self.assertEqual([s["id"] for s in result["sources"]], [2, 1])
@@ -273,7 +323,21 @@ class GraphTests(unittest.TestCase):
         with patch.object(research, "download", fixture_doc):
             for suffix in "12":
                 resumed.apply(dict(action="fetch", url="https://example.org/" + suffix))
-        finish = dict(action="finish", conclusion="归纳", sources=[1, 2], practices=[2])
+        example = research.Download("https://ref.test/scene.svg", "image/svg+xml", svg.encode())
+        with patch.object(research, "download", return_value=example):
+            resumed.state["last"] = resumed.apply(dict(action="fetch", url=example.url))
+        png = resumed.context()["_png"]
+        self.assertTrue(png)
+        self.assertNotEqual(png, context["_png"])
+        self.assertEqual(resumed.state["last"]["text"], svg)
+        resumed.checkpoint("查看外部案例")
+        self.assertNotIn(png, resumed.path.read_text(encoding="utf-8"))
+        resumed = self.open(exe=exe)
+        resumed.state["last"] = resumed.apply(dict(action="read", source=3))
+        self.assertEqual(resumed.context()["_png"], png)
+        self.assertEqual(len(resumed.practices), 2)
+        self.assertEqual(resumed.files(), {path: svg})
+        finish = dict(action="finish", conclusion="归纳", sources=[3, 1], practices=[2])
         with self.assertRaisesRegex(learning.InvalidAction, "approach"):
             resumed.apply(finish)
         for ref in [dict(practice=1, path=path), dict(practice=2, path="../unknown")]:
@@ -281,10 +345,13 @@ class GraphTests(unittest.TestCase):
                 resumed.apply(dict(finish, approach=dict(APPROACH, reuse=[ref])))
         self.assertFalse(resumed.state["finished"])
         approach = dict(APPROACH, feedback="局部预览呈黑色", reuse=[dict(practice=2, path=path)])
-        docs = resumed.run(lambda *_: dict(finish, approach=approach))
+        case = dict(source=3, name="形状辨识", good="实见左半黑色与右半留白形成清晰边界",
+                    bad="推演两侧同色会丢失边界", check="缩小后检查轮廓是否仍可分辨")
+        docs = resumed.run(lambda *_: dict(finish, approach=approach, case=case))
         self.assertEqual(docs["approach"], dict(approach, practices=[2]))
         self.assertNotIn(context["_png"], json.dumps(docs))
         book = training.build_handbook(self.role, docs, lambda i, m: lesson(None, {}, None, i, m)["answer"], {}.update)
+        self.assertEqual(book["standards"][0], case)
         self.assertEqual(book["approach"]["reuse"], approach["reuse"])
         self.assertEqual(book["approach"]["practices"], [2])
 
@@ -316,6 +383,71 @@ class GraphTests(unittest.TestCase):
         self.assertFalse(session.state["finished"])
         with self.assertRaises(learning.InvalidAction):
             session.apply(dict(action="finish", sources=[], conclusion="未读原文"))
+
+    def test_web_and_image_results_have_separate_ranks_and_fetch_recovery(self):
+        session = self.open()
+        session.env.pop("LAB_STUDY_SEARCH", None)
+        web = [dict(title="工具介绍", url="https://intro.test/", snippet="文字介绍")]
+        images = [dict(title="作品一", url="https://one.test/1.png", page="https://ref.test/a"),
+                  dict(title="作品二", url="https://two.test/2.png")]
+        with patch.object(research, "search", side_effect=[web, images]) as search:
+            query = dict(action="search", query="人物 自行车")
+            self.assertIn("偏题", session.apply(query)["notice"])
+            self.assertEqual(search.call_args.args[1], research.BING_SEARCH)
+            found = session.apply(dict(query, kind="images"))
+            self.assertEqual(search.call_args.args[1], research.BING_IMAGES)
+            self.assertEqual(found["results"][0], dict(rank=1, title="作品一", host="one.test"))
+            self.assertEqual(session.apply(dict(query, kind="images"))["same_as"], 2)
+            self.assertEqual(session.apply(dict(action="results", search=2))["results"], images)
+        with patch.object(research, "download", side_effect=research.ResearchError("连接失败")) as download:
+            failed = session.apply(dict(action="fetch", search=2, rank=1))
+        self.assertEqual(download.call_args.args[0], images[0]["url"])
+        self.assertEqual(failed["alternatives"], [dict(rank=2, title="作品二")])
+        challenge = research.Download("https://one.test/captcha/", "text/html", b"<title>challenge</title>")
+        with patch.object(research, "download", return_value=challenge):
+            refused = session.apply(dict(action="fetch", search=2, rank=1))
+            self.assertIn("未返回图片", refused["error"])
+            with self.assertRaisesRegex(research.ResearchError, "验证页"):
+                session.apply(dict(action="fetch", url=challenge.url))
+        self.assertFalse(session.sources)
+
+    def test_same_search_hits_warn_without_stopping_new_queries(self):
+        session = self.open(4)
+        queries = iter(["构图 例子", "构图 技法", "构图 分析", "构图 案例"])
+        hits = [dict(title="构图", url="https://ref.test/")]
+        with patch.object(research, "search", return_value=hits), self.assertRaises(learning.TurnLimit):
+            session.run(lambda *_: dict(action="search", query=next(queries)))
+        self.assertIn("换首词", session.state["last"]["notice"])
+        self.assertEqual(session.state["history"][-1]["repeat_of"], 3)
+
+    def test_alternating_reviews_warn_then_pause_and_allow_new_work(self):
+        session = self.open(9)
+        recall = dict(action="recall", goal=1)
+        inspect = dict(action="inspect", practice=1)
+        steps = iter([dict(action="practice", tool="list_files", purpose="检查工作区"),
+                      dict(recall, memo="目录为空", next="研究案例"), inspect,
+                      dict(recall, query="不存在"), inspect, recall])
+        seen = []
+
+        def ask(_, material):
+            seen.append(material)
+            return next(steps)
+
+        with patch.object(learning, "practice", return_value=({}, {"files":[]})), self.assertRaisesRegex(
+                learning.Paused, "重复查阅"):
+            session.run(ask)
+        self.assertEqual(seen[2]["practices"][0]["memo"], "目录为空")
+        self.assertEqual(seen[2]["next"], "研究案例")
+        self.assertIn("第 2 轮", seen[4]["last"]["notice"])
+        self.assertEqual(seen[5]["recent"][-1]["practice"], 1)
+        self.assertEqual(session.state["used"], 6)
+        self.assertTrue(session.state["history"][-1]["blocked"])
+        resumed = self.open()
+        steps = iter([recall, dict(action="note", conclusion="保存新的判断", complete=False), recall])
+        with self.assertRaises(learning.TurnLimit):
+            resumed.run(lambda *_: next(steps))
+        self.assertEqual(resumed.state["last"]["goal"]["conclusion"], "保存新的判断")
+        self.assertNotIn("repeat_of", resumed.state["history"][-1])
 
     def test_duplicate_hits_can_be_inspected_or_fetched_directly_after_resume(self):
         hits = [dict(title=f"标题{i}", url=f"https://ref.test/{'a' * 80}/{i}") for i in (1, 2)]
@@ -445,6 +577,39 @@ class GraphTests(unittest.TestCase):
             study.run(ask)
         self.assertEqual(seen, [None, True, None])
 
+    def test_case_needs_a_displayed_page_and_follows_its_citation_across_resume(self):
+        study = self.open(5)
+        finish = dict(action="finish", conclusion="只掌握了工具说明", sources=[1, 2], approach=APPROACH)
+        steps = iter([dict(action="fetch", url="https://example.org/1"),
+                      dict(action="fetch", url="https://example.org/2"),
+                      finish, dict(action="read", source=2, offset=3),
+                      dict(action="fetch", url="https://example.org/3", case=CASE)])
+        seen = []
+
+        def ask(_, material):
+            seen.append(material)
+            return next(steps)
+
+        with patch.object(research, "download", fixture_doc), self.assertRaises(learning.TurnLimit):
+            study.run(ask)
+        self.assertIn("好坏对比", seen[3]["last"]["error"])
+        self.assertFalse(study.state["finished"])
+        self.assertFalse(study.goals[0]["conclusion"])
+        resumed = self.open(6)
+        self.assertEqual(resumed.context()["sources"][1]["case"]["offset"], 3)
+        with self.assertRaisesRegex(learning.InvalidAction, "刚读"):
+            resumed.record_case(CASE)  # The last page was from source 3.
+        with self.assertRaisesRegex(learning.InvalidAction, "差异"):
+            resumed.record_case(dict(CASE, source=3, bad=CASE["good"]))
+        with self.assertRaisesRegex(learning.InvalidAction, "好坏对比"):
+            resumed.apply(dict(finish, sources=[1, 3]))
+        resumed.state["last"] = resumed.apply(dict(action="read", source=2, link_offset=0))
+        with self.assertRaisesRegex(learning.InvalidAction, "刚读"):
+            resumed.record_case(CASE)
+        result = resumed.run(lambda *_: dict(finish, conclusion="能判断交接记录中的责任缺口"))
+        self.assertEqual(result["sources"][1]["case"]["good"], CASE["good"])
+        self.assertEqual(resumed.state["used"], 6)
+
     def test_handbook_has_one_full_note_per_goal_and_only_cited_material(self):
         study = self.open()
         ending = "未做工具实践，尚未在真实项目中验证。"
@@ -459,8 +624,9 @@ class GraphTests(unittest.TestCase):
             study.apply(dict(action="note", goal=i+2, conclusion=f"结论{i}", sources=[2], complete=i > 0))
         with patch.object(learning, "practice", return_value=({}, {"content":"练习私有输出"})):
             study.apply(dict(action="practice", tool="list_files", purpose="检索练习"))
+        study.state["last"] = study.apply(dict(action="read", source=2))
         result = study.run(lambda *_: dict(action="finish", sources=[1, 2, 3], approach=APPROACH,
-                                          conclusion=conclusion, practices=[1]))
+                                          conclusion=conclusion, practices=[1], case=CASE))
         data = json.dumps(result, ensure_ascii=False)
         self.assertEqual(data.count(conclusion), 1)
         self.assertEqual(len(result["goals"]), 5)
@@ -478,8 +644,8 @@ class GraphTests(unittest.TestCase):
         with patch.object(research, "download", fixture_doc):
             study.apply(dict(action="fetch", url="https://example.org/1"))
             study.apply(dict(action="note", goal=1, conclusion="旧结论", sources=[1], complete=False))
-            study.apply(dict(action="fetch", url="https://example.org/2"))
-        steps = iter([dict(action="finish", conclusion="暂缺", sources=[2], approach=APPROACH),
+            study.state["last"] = study.apply(dict(action="fetch", url="https://example.org/2"))
+        steps = iter([dict(action="finish", conclusion="暂缺", sources=[2], approach=APPROACH, case=CASE),
                       dict(action="finish", conclusion="已补齐", sources=[1, 2], approach=APPROACH)])
         seen = []
 
@@ -511,6 +677,8 @@ class GraphTests(unittest.TestCase):
         study.apply(dict(action="note", goal=2, conclusion="长"*3000, sources=[3], complete=True))
         study.apply(dict(action="discover", title="短记录", relation="补充"))
         study.apply(dict(action="note", goal=3, conclusion="短结论", sources=[2], complete=True))
+        study.state["last"] = study.apply(dict(action="read", source=2))
+        study.record_case(CASE)
         action = dict(action="finish", conclusion="总述", sources=[1], approach=APPROACH)
         with patch.object(learning, "MAX_READINGS_CHARS", 1024):
             with self.assertRaisesRegex(learning.InvalidAction, "include_goals"):

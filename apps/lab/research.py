@@ -10,10 +10,15 @@ import subprocess
 import sys
 import time
 from urllib.parse import parse_qs, quote, urljoin, urlsplit, urlunsplit
+from xml.etree import ElementTree
 
 MAX_FILE = 16 * 1024 * 1024
 MAX_TEXT = 2_000_000
 DEFAULT_SEARCH = "https://html.duckduckgo.com/html/?q={query}"
+BING_SEARCH = "https://cn.bing.com/search?q={query}"
+BING_IMAGES = "https://cn.bing.com/images/search?q={query}"
+BING_RSS = "https://www.bing.com/search?format=rss&q={query}"
+OPENCLIPART = "https://openclipart.org/search/?query={query}"
 
 
 class ResearchError(ValueError):
@@ -110,9 +115,10 @@ def download(url, limit=MAX_FILE):
 
 
 class Page(HTMLParser):
-    def __init__(self, base):
+    def __init__(self, base, *, image_links=False):
         super().__init__()
         self.base, self.hidden, self.title, self.anchor = base, None, "", None
+        self.image_links = image_links
         self.body, self.links = [], []
         self.in_title = False
 
@@ -126,6 +132,20 @@ class Page(HTMLParser):
         if tag == "a" and len(self.links) < 200:
             props = dict(attrs)
             self.anchor = [props.get("href") or "", "", "result__a" in (props.get("class") or "")]
+        if tag == "img" and self.image_links:
+            props = dict(attrs)
+            self.add_link(props.get("src"), "图片 " + (props.get("alt") or props.get("title") or ""))
+
+    def add_link(self, href, label, result=False):
+        if len(self.links) >= 200 or not label.strip() or not href or href.startswith("#"):
+            return
+        try:
+            url = urljoin(self.base, href)
+            if result:
+                url = parse_qs(urlsplit(url).query).get("uddg", [url])[0]
+            self.links.append(dict(title=label.strip()[:180], url=public_url(url), result=result))
+        except ValueError:
+            pass
 
     def handle_endtag(self, tag):
         if self.hidden:
@@ -135,17 +155,8 @@ class Page(HTMLParser):
         if tag == "title":
             self.in_title = False
         if tag == "a" and self.anchor:
-            href, label, result = self.anchor
+            self.add_link(*self.anchor)
             self.anchor = None
-            if not label.strip() or not href or href.startswith("#"):
-                return
-            try:
-                url = urljoin(self.base, href)
-                if result:
-                    url = parse_qs(urlsplit(url).query).get("uddg", [url])[0]
-                self.links.append(dict(title=label.strip()[:180], url=public_url(url), result=result))
-            except ValueError:
-                pass
 
     def handle_data(self, data):
         if self.hidden or not data.strip():
@@ -164,11 +175,83 @@ def decoded(doc):
         raise ResearchError("不支持的资料编码") from exc
 
 
+class BingResults(HTMLParser):
+    """Take only result cards, never navigation links or image thumbnails."""
+    def __init__(self, images):
+        super().__init__()
+        self.images, self.hits = images, []
+        self.card, self.heading, self.field = None, False, None
+
+    def handle_starttag(self, tag, attrs):
+        props = dict(attrs)
+        classes = (props.get("class") or "").split()
+        if self.images:
+            if tag == "a" and "iusc" in classes:
+                try:
+                    data = json.loads(props.get("m") or "")
+                except (ValueError, RecursionError):
+                    return
+                if isinstance(data, dict):
+                    self.hits.append(dict(url=data.get("murl"), title=data.get("t", ""), page=data.get("purl")))
+            return
+        if tag == "li" and "b_algo" in classes:
+            self.card = {}
+            self.hits.append(self.card)
+        if self.card is None:
+            return
+        if tag == "h2":
+            self.heading = True
+        elif tag == "a" and self.heading and "url" not in self.card:
+            self.card["url"] = props.get("href")
+            self.field = "title"
+        elif tag == "p" and "url" in self.card and "snippet" not in self.card:
+            self.field = "snippet"
+
+    def handle_endtag(self, tag):
+        if tag == "li":
+            self.card = None
+        if tag in ("li", "h2"):
+            self.heading = False
+        if tag in ("li", "h2", "p") or (tag == "a" and self.field == "title"):
+            self.field = None
+
+    def handle_data(self, data):
+        if self.field:
+            self.card[self.field] = (self.card.get(self.field, "") + data)[:240]
+
+
+def bing_rss(doc):
+    xml = decoded(doc)
+    if "<!DOCTYPE" in xml:
+        raise ResearchError("搜索结果不允许 XML 文档类型声明")
+    try:
+        feed = ElementTree.fromstring(xml)
+    except ElementTree.ParseError as exc:
+        raise ResearchError("搜索服务未返回有效的 RSS") from exc
+    return [dict(url=item.findtext("link"), title=item.findtext("title", ""),
+                 snippet=item.findtext("description")) for item in feed.findall("channel/item")]
+
+
 def search(query, endpoint):
     if "{query}" not in endpoint:
         raise ResearchError("搜索地址缺少 {query} 参数")
     doc = download(endpoint.replace("{query}", quote(query, safe="")), 2 * 1024 * 1024)
-    if doc.mime == "application/json":
+    if endpoint in (BING_SEARCH, BING_IMAGES):
+        page = BingResults(endpoint == BING_IMAGES)
+        page.feed(decoded(doc))
+        hits = page.hits
+    elif endpoint == BING_RSS:
+        hits = bing_rss(doc)
+    elif endpoint == OPENCLIPART:
+        page = Page(doc.url)
+        page.feed(decoded(doc))
+        hits = []
+        for link in page.links:
+            path = urlsplit(link["url"]).path.split("/")
+            if link["url"].startswith("https://openclipart.org/detail/") and path[2].isdigit():
+                hits.append(dict(title=link["title"], page=link["url"],
+                                 url="https://openclipart.org/download/" + path[2]))
+    elif doc.mime == "application/json":
         try:
             data = json.loads(decoded(doc))
         except ValueError as exc:
@@ -188,7 +271,15 @@ def search(query, endpoint):
             url = public_url(hit.get("url"))
         except ResearchError:
             continue
-        results[url] = dict(url=url, title=str(hit.get("title", ""))[:180])
+        result = dict(url=url, title=str(hit.get("title", "")).strip()[:180])
+        if isinstance(hit.get("snippet"), str) and hit["snippet"].strip():
+            result["snippet"] = " ".join(hit["snippet"].split())[:140]
+        if hit.get("page"):
+            try:
+                result["page"] = public_url(hit["page"])
+            except ResearchError:
+                pass
+        results[url] = result
         if len(results) == 10:
             break
     if not results:
@@ -196,11 +287,11 @@ def search(query, endpoint):
     return list(results.values())
 
 
-def extract(doc):
+def extract(doc, *, image_links=False):
     """Return title, readable content, outgoing references and an optional case preview."""
     title, links, jpeg = urlsplit(doc.url).hostname, [], None
     if doc.mime in ("text/html", "application/xhtml+xml"):
-        page = Page(doc.url)
+        page = Page(doc.url, image_links=image_links)
         page.feed(decoded(doc))
         title, body = page.title or title, "\n".join(page.body)
         links = [dict(title=x["title"], url=x["url"]) for x in page.links]
@@ -239,6 +330,6 @@ for number, page in enumerate(PdfReader(io.BytesIO(sys.stdin.buffer.read())).pag
         body = decoded(doc)
     else:
         raise ResearchError("暂不支持该资料格式")
-    if not body.strip():
+    if not body.strip() and not (image_links and links):
         raise ResearchError("没有可阅读的内容")
     return title, body[:MAX_TEXT], links, jpeg
