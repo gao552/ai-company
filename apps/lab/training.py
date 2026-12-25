@@ -241,21 +241,18 @@ def build_handbook(role, docs, ask, update):
 围绕本岗位实际成果，说明什么细节使它有效、同一场景下哪些差异会导致失败、自己怎样检查并改进。区分实际观察与推演，说明适用条件。工具操作和格式检查不能代替专业判断。
 readings.approach 如有将原样保留，个人探索不构成固定流程或工具授权。每项结论的 sources 对应 readings.sources 中的资料编号，memo 是个人摘记。保留未决问题和实践局限。标注对应的资料编号 source，整本手册覆盖至少两份。不要虚构引用。
 返回 {"purpose":"岗位定位","concepts":"核心概念与联系","standards":[{"name":"维度","good":"好例与原因","bad":"差例与原因","check":"检查方法","source":1}]}。"""
+    instruction += f"\n每个标准的 source 必须是以下资料编号中的单个整数，不能写成数组、字符串或网址：{sorted(ids)}。"
     material = {"role": role, "readings": docs}
-    result = ask(instruction, material)
-    if result is None:
-        result = ask("上次手册格式无效，请只返回一个完整的 JSON 对象，不要附加说明或工具调用标记。\n" + instruction, material)
-        if result is None:
-            raise TrainingError("岗位手册连续两次回复格式无效，已保留学习记录，可重试整理手册")
-    for item in result.get("standards", []):
-        entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
-        source = item.get("source")
-        if type(source) is not int or source not in ids or entry["good"] == entry["bad"]:
-            raise TrainingError("案例或资料编号无效，请重新学习")
-        standards.append(dict(entry, source=source))
-    if not 3 <= len(standards) <= 5 or len({x["name"] for x in standards}) != len(standards) or len({x["source"] for x in standards}) < 2:
-        raise TrainingError("需要至少三个不同维度，并标注有效的学习依据")
-    book = dict(purpose=field(result, "purpose", 600), concepts=field(result, "concepts", 900), standards=standards)
+    prompt = instruction
+    for attempt in range(2):
+        result = ask(prompt, material)
+        try:
+            book = validate_handbook(result, standards.copy(), ids)
+            break
+        except TrainingError as exc:
+            if attempt:
+                raise TrainingError(f"岗位手册连续两次回复格式无效，{exc}。已保留学习记录，可重试整理手册") from None
+            prompt = f"上次手册格式无效，{exc}。请修正后返回完整手册。\n" + instruction
     # Carry the learner's own account through without letting the summary turn rewrite evidence.
     if "approach" in docs:
         approach = docs["approach"]
@@ -263,6 +260,22 @@ readings.approach 如有将原样保留，个人探索不构成固定流程或�
                                 else "未引用练习，方法待验证")
     update(stage="岗位手册已整理", handbook=book)
     return book
+
+
+def validate_handbook(result, standards, ids):
+    if not isinstance(result, dict) or not isinstance(result.get("standards"), list):
+        raise TrainingError("请只返回含 standards 数组的完整 JSON 对象，不要附加说明或工具调用标记")
+    for index, item in enumerate(result["standards"], 1):
+        entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
+        source = item.get("source")
+        if type(source) is not int or source not in ids:
+            raise TrainingError(f"补充标准第 {index} 项的 source 必须是单个有效资料编号")
+        if entry["good"] == entry["bad"]:
+            raise TrainingError(f"补充标准第 {index} 项的好坏案例不能相同")
+        standards.append(dict(entry, source=source))
+    if not 3 <= len(standards) <= 5 or len({x["name"] for x in standards}) != len(standards) or len({x["source"] for x in standards}) < 2:
+        raise TrainingError("需要至少三个不同维度，并标注有效的学习依据")
+    return dict(purpose=field(result, "purpose", 600), concepts=field(result, "concepts", 900), standards=standards)
 
 
 class Onboarding:

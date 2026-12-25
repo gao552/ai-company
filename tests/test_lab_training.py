@@ -225,6 +225,28 @@ class TrainingTest(unittest.TestCase):
         with self.assertRaises(training.TrainingError):
             training.build_handbook(role, docs, ask, {}.update)
 
+    def test_handbook_repairs_invalid_citation_without_replaying_study(self):
+        docs = dict(sources=[dict(id=3, case=CASE), dict(id=6)])
+        book = dict(purpose="岗位定位", concepts="核心概念", standards=[
+            dict(name="任务范围", good="范围清楚", bad="界限不清", check="核对边界", source=3),
+            dict(name="结果验收", good="可以复核", bad="无从复查", check="核实证据", source=6)])
+        for invalid, reason in ((dict(source=[3, 6]), "source"), (dict(source=1), "source"),
+                                (dict(bad="可以复核"), "好坏案例")):
+            broken = dict(book, standards=[book["standards"][0], dict(book["standards"][1], **invalid)])
+            ask = Mock(side_effect=[broken, book])
+            result = training.build_handbook({}, docs, ask, {}.update)
+            self.assertEqual([s["source"] for s in result["standards"]], [3, 3, 6])
+            self.assertEqual(ask.call_count, 2)
+            self.assertIn("第 2 项", ask.call_args.args[0])
+            self.assertIn(reason, ask.call_args.args[0])
+            self.assertIs(ask.call_args.args[1]["readings"], docs)
+        ask = Mock(return_value=broken)
+        record = {}
+        with self.assertRaisesRegex(training.TrainingError, "好坏案例"):
+            training.build_handbook({}, docs, ask, record.update)
+        self.assertEqual(ask.call_count, 2)
+        self.assertNotIn("handbook", record)
+
     def test_wait_training_retry_and_review(self):
         lab = room.Lab()
         started, proceed = threading.Event(), threading.Event()
