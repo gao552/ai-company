@@ -260,6 +260,20 @@ class TrainingTest(unittest.TestCase):
             self.assertIn(reason, ask.call_args.args[0])
             self.assertNotIn('"source": 1', ask.call_args.args[0])
 
+    def test_handbook_echo_neither_replaces_the_case_nor_counts_as_extra_evidence(self):
+        docs = dict(sources=[dict(id=2, case=CASE), dict(id=4)])
+        echo = dict(CASE, good="改写首条", source=4)
+        item = dict(name="证据范围", good="清楚", bad="缺失", check="对照原文", source=2)
+        other = dict(item, name="验证步骤", source=4)
+        book = dict(purpose="岗位定位", concepts="核心概念", standards=[echo, item, other])
+        ask = Mock(return_value=book)
+        result = training.build_handbook({}, docs, ask, {}.update)
+        self.assertEqual(result["standards"], [CASE, item, other])
+        self.assertEqual(ask.call_count, 1)
+        for rows, error in (([echo, item], "请返回 2 项"), ([echo, item, dict(other, source=2)], "只引用了资料 2")):
+            with self.assertRaisesRegex(training.TrainingError, error):
+                training.build_handbook({}, docs, Mock(return_value=dict(book, standards=rows)), {}.update)
+
     def test_wait_training_retry_and_review(self):
         lab = room.Lab()
         started, proceed = threading.Event(), threading.Event()

@@ -255,7 +255,7 @@ readings.approach 如有将原样保留，个人探索不构成固定流程或�
         except TrainingError as exc:
             if attempt:
                 raise TrainingError(f"岗位手册连续两次回复格式无效，{exc}。已保留学习记录，可重试整理手册") from None
-            prompt = f"上次手册格式无效，{exc}。请修正后返回完整手册。\n" + instruction
+            prompt = f"上次手册格式无效，{exc}。请修正后重新返回 JSON，standards 仅列补充项。\n" + instruction
     # Carry the learner's own account through without letting the summary turn rewrite evidence.
     if "approach" in docs:
         approach = docs["approach"]
@@ -268,10 +268,16 @@ readings.approach 如有将原样保留，个人探索不构成固定流程或�
 def validate_handbook(result, standards, ids):
     if not isinstance(result, dict) or not isinstance(result.get("standards"), list):
         raise TrainingError("请只返回含 standards 数组的完整 JSON 对象，不要附加说明或工具调用标记")
-    count = len(result["standards"])
+    supplements = result["standards"]
+    # Some replies echo the prefilled case before adding new standards. Keep
+    # the employee's original case and never count the echo as another source.
+    if (standards and supplements and isinstance(supplements[0], dict)
+            and supplements[0].get("name") == standards[0]["name"]):
+        supplements = supplements[1:]
+    count = len(supplements)
     if not 3 <= len(standards) + count <= 5:
         raise TrainingError(f"系统已有 {len(standards)} 项标准，本次收到 {count} 项。请返回 {3-len(standards)} 项补充标准")
-    for index, item in enumerate(result["standards"], 1):
+    for index, item in enumerate(supplements, 1):
         entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
         source = item.get("source")
         if type(source) is not int or source not in ids:
