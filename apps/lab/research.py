@@ -4,6 +4,7 @@ from html.parser import HTMLParser
 from http.client import HTTPSConnection, HTTPException
 from ipaddress import ip_address
 import json
+import re
 import socket
 import ssl
 import subprocess
@@ -232,9 +233,101 @@ def bing_rss(doc):
                  snippet=item.findtext("description")) for item in feed.findall("channel/item")]
 
 
+def search_terms(query):
+    words = re.findall(r"[a-z][a-z0-9]+|[\u3400-\u9fff]{2,}", query.casefold())
+    ignored = {"the", "to", "of", "on", "in", "for", "and", "or", "how", "with", "what", "is", "an", "site"}
+    return list(dict.fromkeys(w for w in words if w not in ignored))
+
+
+def search_relevance(query, hit):
+    """Score concrete articles by distinct query terms in their title and snippet."""
+    target = urlsplit(hit["url"])
+    if not target.path.strip("/") and not target.query:
+        return 0
+    title = hit["title"].casefold()
+    text = title + " " + hit.get("snippet", "").casefold()
+    terms = search_terms(query)
+    matches = [word for word in terms if word in text]
+    # Chinese compounds can be split in the article (e.g. two terms with
+    # intervening punctuation). A partial match alone is insufficient.
+    partial = any(len(word) >= 4 and not word.isascii() and word not in matches
+                  and (word[:2] in text or word[-2:] in text) for word in terms)
+    if not matches or len(matches) + partial < min(2, len(terms)):
+        return 0
+    return 2 * len(matches) + sum(word in title for word in matches)
+
+
+def alternate_articles(query):
+    # Only the default web search can use a second provider. Keep caller-supplied
+    # endpoints, images and SVG searches confined to their configured source.
+    terms = search_terms(query)
+    if not terms:
+        return []
+    if any(not term.isascii() for term in terms):
+        doc = download("https://so.csdn.net/api/v3/search?t=blog&q=" + quote(query, safe=""), 2 * 1024 * 1024)
+        try:
+            data = json.loads(decoded(doc))
+        except ValueError as exc:
+            raise ResearchError("博客搜索未返回有效数据") from exc
+        rows = data.get("result_vos") if isinstance(data, dict) else None
+        hits = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            url = str(row.get("url", "")).split("?", 1)[0]
+            if re.fullmatch(r"https://blog\.csdn\.net/[^/?#]+/article/details/\d+", url):
+                hits.append(dict(url=url, title=re.sub(r"</?em>", "", str(row.get("title") or "")),
+                                 snippet=re.sub(r"</?em>", "", str(row.get("description") or ""))))
+        return hits
+    expr = " AND ".join("all:" + word for word in terms[:3])
+    doc = download("https://export.arxiv.org/api/query?search_query=" + quote(expr) + "&max_results=10",
+                   2 * 1024 * 1024)
+    xml = decoded(doc)
+    if "<!DOCTYPE" in xml:
+        raise ResearchError("搜索结果不允许 XML 文档类型声明")
+    try:
+        feed = ElementTree.fromstring(xml)
+    except ElementTree.ParseError as exc:
+        raise ResearchError("论文搜索未返回有效数据") from exc
+    hits = []
+    for item in feed.findall("{*}entry"):
+        paper = re.fullmatch(r"https?://arxiv\.org/abs/([\w./-]+)", item.findtext("{*}id", ""))
+        if paper:
+            abstract = " ".join(item.findtext("{*}summary", "").split())
+            # The terms may occur late in an abstract; retain a matching excerpt.
+            starts = [max(0, abstract.casefold().find(term) - 30) for term in terms]
+            snippet = max((abstract[start:start+140] for start in starts),
+                          key=lambda part: sum(term in part.casefold() for term in terms))
+            hits.append(dict(url="https://arxiv.org/pdf/" + paper[1], page="https://arxiv.org/abs/" + paper[1],
+                             title=" ".join(item.findtext("{*}title", "").split()),
+                             snippet=snippet))
+    return hits
+
+
 def search(query, endpoint):
     if "{query}" not in endpoint:
         raise ResearchError("搜索地址缺少 {query} 参数")
+    if endpoint == BING_SEARCH:
+        try:
+            hits = search_provider(query, endpoint)
+        except ResearchError:
+            hits = []
+        results = ranked_articles(query, hits)
+        if not results or (len(search_terms(query)) > 1 and
+                           len({urlsplit(hit["url"]).hostname for hit in results}) < 2):
+            try:
+                results = ranked_articles(query, hits + alternate_articles(query))
+            except ResearchError:
+                if not results:
+                    raise
+    else:
+        results = search_results(search_provider(query, endpoint))
+    if not results:
+        raise ResearchError("没有可读搜索结果，可调整查询、直接取资料或暂停")
+    return results[:10]
+
+
+def search_provider(query, endpoint):
     doc = download(endpoint.replace("{query}", quote(query, safe="")), 2 * 1024 * 1024)
     if endpoint in (BING_SEARCH, BING_IMAGES):
         page = BingResults(endpoint == BING_IMAGES)
@@ -263,6 +356,22 @@ def search(query, endpoint):
         page = Page(doc.url)
         page.feed(decoded(doc))
         hits = [v for v in page.links if v["result"] or endpoint != DEFAULT_SEARCH]
+    return hits
+
+
+def ranked_articles(query, hits):
+    scored = [(search_relevance(query, hit), hit) for hit in search_results(hits)]
+    hosts, first, other = set(), [], []
+    for score, hit in sorted(scored, key=lambda pair: -pair[0]):
+        if not score:
+            break
+        host = urlsplit(hit["url"]).hostname
+        (other if host in hosts else first).append(hit)
+        hosts.add(host)
+    return first + other
+
+
+def search_results(hits):
     results = {}
     for hit in hits:
         if not isinstance(hit, dict):
@@ -280,10 +389,6 @@ def search(query, endpoint):
             except ResearchError:
                 pass
         results[url] = result
-        if len(results) == 10:
-            break
-    if not results:
-        raise ResearchError("没有可读搜索结果，可调整查询、直接取资料或暂停")
     return list(results.values())
 
 
