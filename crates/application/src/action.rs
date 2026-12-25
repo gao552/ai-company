@@ -92,6 +92,13 @@ pub enum Coordination {
         request: String,
         progress: String,
     },
+    RequestInputReview {
+        source: Uuid,
+        submission: i32,
+        output: String,
+        question: String,
+        progress: String,
+    },
     ForwardInputs {
         task_id: Uuid,
         inputs: Vec<ForwardInput>,
@@ -213,6 +220,7 @@ const UPDATE_INTRODUCTION: &str = "update_introduction";
 const RECALL_TEAM: &str = "recall_team";
 const REMEMBER_COLLEAGUE: &str = "remember_colleague";
 const REQUEST_INPUT: &str = "request_input";
+const REQUEST_INPUT_REVIEW: &str = "request_input_review";
 const FORWARD_INPUTS: &str = "forward_inputs";
 const SHOW_PROGRESS: &str = "show_progress";
 const REQUEST_INSPECTION: &str = "request_inspection";
@@ -227,6 +235,7 @@ pub const STANDALONE_ACTIONS: &[&str] = &[
     RECALL_TEAM,
     REMEMBER_COLLEAGUE,
     REQUEST_INPUT,
+    REQUEST_INPUT_REVIEW,
     FORWARD_INPUTS,
     SHOW_PROGRESS,
     REQUEST_INSPECTION,
@@ -285,6 +294,10 @@ fn can_inspect(inspection: &Value) -> bool {
 
 fn request_purpose(purpose: &str) -> bool {
     matches!(purpose, "plan" | "execute" | "integrate" | "agenda")
+}
+
+fn review_input_purpose(purpose: &str) -> bool {
+    matches!(purpose, "execute" | "review" | "integrate")
 }
 
 fn forward_purpose(purpose: &str) -> bool {
@@ -374,6 +387,23 @@ impl Coordination {
                     && valid(request)
                     && request.chars().count() <= 500
                     && valid(progress) =>
+            {
+                Some(command)
+            }
+            Self::RequestInputReview {
+                source,
+                submission,
+                output,
+                question,
+                progress,
+            } if review_input_purpose(purpose)
+                && !source.is_nil()
+                && *submission > 0
+                && valid(output)
+                && output.chars().count() <= crate::context::BRIEF_CHAR_LIMIT
+                && valid(question)
+                && question.chars().count() <= 500
+                && valid(progress) =>
             {
                 Some(command)
             }
@@ -606,6 +636,13 @@ pub fn available(job: &Job) -> Vec<&'static str> {
         if data["project"].is_object() {
             if job.purpose != "agenda" {
                 result.extend(["request_support", "report_issue"]);
+                if review_input_purpose(&job.purpose)
+                    && data["accepted_inputs"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    result.push(REQUEST_INPUT_REVIEW);
+                }
                 if matches!(job.purpose.as_str(), "execute" | "integrate") {
                     result.push("request_access");
                 }
@@ -740,6 +777,7 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                     | LIST_INSPECTIONS
                     | INSPECTION_FEEDBACK
                     | REQUEST_INPUT
+                    | REQUEST_INPUT_REVIEW
                     | FORWARD_INPUTS
                     | OPEN_STUDY
                     | STUDY
@@ -815,6 +853,21 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
             {
                 return None;
             }
+            Coordination::RequestInputReview {
+                source,
+                submission,
+                output,
+                ..
+            } => {
+                let inputs = job.coordination.as_ref()?["accepted_inputs"].as_array()?;
+                if !inputs.iter().any(|i| {
+                    uuid(&i["source"]) == Some(source)
+                        && i["submission"] == submission
+                        && i["output"] == output
+                }) {
+                    return None;
+                }
+            }
             Coordination::ForwardInputs {
                 task_id, inputs, ..
             } => {
@@ -851,4 +904,49 @@ pub fn decision(job: &Job, raw: &str) -> Option<(Outcome, String)> {
         Outcome::Done
     };
     (!text.is_empty() && !text.contains('\0')).then(|| (outcome, text.to_owned()))
+}
+
+#[test]
+fn input_review_checks_the_offered_source_version_and_output() {
+    use serde_json::json;
+    let source = Uuid::new_v4();
+    let mut job = Job {
+        id: Uuid::new_v4(),
+        employment: ai_company_domain::EmploymentId::generate(),
+        coordination: Some(json!({"project": {}, "accepted_inputs": [
+            {"source":source,"submission":3,"output":"answer"}
+        ]})),
+        images: vec![],
+        name: String::new(),
+        position: String::new(),
+        prompt: "{}".into(),
+        progress: String::new(),
+        purpose: "plan".into(),
+        steps: 0,
+    };
+    let command = json!({"action":REQUEST_INPUT_REVIEW, "source":source, "submission":3,
+        "output":"answer","question":"请确认计算假设","progress":"等待核对"});
+    let raw = command.to_string();
+    assert!(decision(&job, &raw).is_none());
+    for phase in ["review", "integrate", "execute"] {
+        job.purpose = phase.into();
+        assert!(matches!(
+            decision(&job, &raw),
+            Some((Outcome::Coordinate, _))
+        ));
+    }
+    for (field, value) in [
+        ("source", json!(Uuid::new_v4())),
+        ("submission", json!(2)),
+        ("output", json!("other")),
+        ("question", json!(" ")),
+        ("question", json!("字".repeat(501))),
+        ("recipients", json!([Uuid::new_v4()])),
+    ] {
+        let mut invalid = command.clone();
+        invalid[field] = value;
+        assert!(decision(&job, &invalid.to_string()).is_none());
+    }
+    job.coordination.as_mut().unwrap()["accepted_inputs"] = json!([]);
+    assert!(!available(&job).contains(&REQUEST_INPUT_REVIEW));
 }
