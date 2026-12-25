@@ -43,6 +43,22 @@ class TrainingUsageTest(unittest.TestCase):
         self.assertEqual((record["input_tokens"], record["output_tokens"]), (12, 8))
         board.lab.appoint.assert_not_called()
 
+    def test_unclassified_third_turn_recovers_without_replaying_completed_actions(self):
+        board, record, run = self._training(4)
+        answers = [dict(action="discover", title="案例", relation="核对依据"),
+                   dict(action="catalog"), dict(action="pause", reason="本人暂停")]
+        replies = [dict(answer=a, input_tokens=3, output_tokens=1) for a in answers]
+        replies.insert(2, training.model_failure(b"opaque error secret", 2.8))
+        with patch.object(training, "model_turn", side_effect=replies) as model, patch.object(board.stop, "wait") as wait:
+            run()
+        wait.assert_called_once_with(1)
+        self.assertEqual([call.args[4]["remaining"] for call in model.call_args_list], [3, 2, 1, 0])
+        graph = json.loads((board.root / record["id"] / "graph.json").read_text(encoding="utf8"))
+        self.assertEqual([h["action"] for h in graph["history"]], ["discover", "catalog", "pause"])
+        self.assertEqual((record["state"], record["turns"], graph["used"]), ("paused", 3, 4))
+        self.assertNotIn("secret", str(replies[2]))
+        board.lab.appoint.assert_not_called()
+
     def test_handbook_retry_does_not_replay_study_or_appointment(self):
         board, record, run = self._training(1)
         board.lab.appoint.return_value = str(uuid4())
@@ -61,8 +77,15 @@ class TrainingUsageTest(unittest.TestCase):
     def test_training_recovery_stops_on_limit_owner_request_or_permanent_error(self):
         for limit, reason, interrupt, attempts, status in (
                 (8, b"connection reset", None, 3, "failed"),
+                (8, b"ACP server closed stdout while waiting for session/prompt", None, 3, "failed"),
+                (8, b"incomplete training answer", None, 3, "failed"),
+                (8, b"opaque failure", None, 2, "failed"),
+                (1, b"opaque failure", None, 1, "paused"),
+                (8, b"opaque failure", "pause", 1, "paused"),
                 (1, b"http 429", None, 1, "paused"),
                 (8, b"unauthorized", None, 1, "failed"),
+                (8, b"HTTP 403", None, 1, "failed"),
+                (8, b"invalid RUNTIME_DSH_PERMISSION_MODE", None, 1, "failed"),
                 (8, b"trailing characters", None, 1, "failed"),
                 (8, b"worker timeout", "pause", 1, "paused"),
                 (8, b"worker timeout", "stop", 1, "training")):

@@ -19,7 +19,12 @@ else:
 
 
 class TransientModelError(TrainingError):
-    pass
+    retries = 2
+
+
+class UnclassifiedModelError(TransientModelError):
+    # A no-tools request can be retried once without replaying a learning action.
+    retries = 1
 
 
 def model_failure(stderr, elapsed=None):
@@ -27,19 +32,24 @@ def model_failure(stderr, elapsed=None):
     detail = stderr.lower()
     for markers, label, error in (
         ((b"400 terminated",), "HTTP 400 terminated", TrainingError),
-        ((b"invalid_request", b"bad request", b"unauthorized", b"forbidden"), "请求被拒绝", TrainingError),
+        ((b"invalid_request", b"bad request", b"unauthorized", b"forbidden", b"http 400", b"http 401",
+          b"http 403", b"http 404", b"http 413", b"http 415", b"http 422"), "请求被拒绝", TrainingError),
+        ((b"training model unavailable", b"failed to spawn", b"permission denied", b"access is denied",
+          b"runtime_dsh_", b"unexpected native tool", b"unexpected session"), "模型配置或权限异常", TrainingError),
         ((b"expected value", b"trailing characters", b"eof while parsing"), "返回格式无效", TrainingError),
         ((b"worker timeout", b"worker timed out"), "worker 超时", TransientModelError),
         ((b"acp step idle timeout",), "ACP 等待超时", TransientModelError),
+        ((b"acp connection interrupted", b"acp server closed stdout", b"incomplete training answer",
+          b"study interrupted"), "模型响应中断", TransientModelError),
         ((b"deadline has elapsed", b"timed out", b"timeout"), "请求超时", TransientModelError),
         ((b"connection reset", b"connection refused", b"10054", b"10061"), "连接中断或拒绝", TransientModelError),
         ((b"rate limit", b"too many requests", b"http 429"), "服务限流", TransientModelError),
-        ((b"http 502", b"http 503", b"http 504", b"bad gateway", b"service unavailable"), "服务临时不可用", TransientModelError),
+        ((b"http 500", b"http 502", b"http 503", b"http 504", b"bad gateway", b"service unavailable"), "服务临时不可用", TransientModelError),
     ):
         if any(marker in detail for marker in markers):
             break
     else:
-        label, error = "未分类", TrainingError
+        label, error = "未分类", UnclassifiedModelError
     duration = "" if elapsed is None else f"，用时 {elapsed:.1f} 秒"
     return error(f"培训模型未完成请求（{label}{duration}）")
 
@@ -406,11 +416,11 @@ class Onboarding:
                         raise learning.turn_limit() from None
                     if record["turns"] > completed:
                         failures = 0
-                    if failures == 2:
+                    if failures >= exc.retries:
                         raise
                     failures += 1
                     stage = record["stage"]
-                    update(stage=f"{exc}，{failures} 秒后自动重试（{failures}/2）")
+                    update(stage=f"{exc}，{failures} 秒后自动重试（{failures}/{exc.retries}）")
                     self.stop.wait(failures)
                     update(stage=stage)
 
