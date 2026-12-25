@@ -21,6 +21,7 @@ DEFAULT_TURNS = 64
 MAX_TURNS = 4096
 MAX_LIBRARY = 64 * 1024 * 1024
 CHUNK = 5000
+SEARCH_WINDOW = 8
 # Bound the whole handoff, never a prefix of an individual conclusion.
 MAX_READINGS_CHARS = 48_000
 
@@ -146,7 +147,6 @@ class Learning:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "graph.json"
         self.env, self.exe, self.commit = env, exe, commit
-        self.failed_urls = set()
         self.tools = dict(FILE_TOOLS)
         if env.get("RUNTIME_SANDBOX_IMAGE"):
             self.tools.update(shell=["command"], run_python=["code"])
@@ -333,10 +333,12 @@ class Learning:
         hits = answer["results"]
         known = {u for d in self.sources for u in (d["url"], d["requested"], *d["aliases"])}
         tried = set()
+        failed = self.failed_urls()
+        unavailable = research.unavailable_hosts(failed)
         for rank, hit in enumerate(hits, 1):
             url = hit["url"]
             host = urlsplit(url).hostname
-            if (url in known or url in self.failed_urls or host in tried
+            if (url in known or url in failed or host in tried or host in unavailable
                     or not research.search_relevance(answer["query"], hit)):
                 continue
             tried.add(host)
@@ -347,6 +349,21 @@ class Learning:
             answer.setdefault("attempts", []).append(dict(rank=rank, error=page.get("error", "原文重复")))
             if len(tried) == 3:
                 break
+
+    def failed_urls(self):
+        return {url for url, step in self.state.get("failed_urls", {}).items()
+                if self.state["used"] - step <= SEARCH_WINDOW}
+
+    def stalled_searches(self, kind=None):
+        # Looking up a catalog or repeating a read does not supply another original.
+        recent = []
+        for step in reversed(self.state["history"][-SEARCH_WINDOW:]):
+            if step.get("new_source"):
+                break
+            if (step["action"] == "search" and not step.get("source")
+                    and (kind is None or step.get("kind", "web") == kind)):
+                recent.append(step)
+        return recent
 
     def search(self, query, goal, kind="web"):
         if kind not in ("web", "images", "svg"):
@@ -362,7 +379,12 @@ class Learning:
         else:
             endpoint = {"images": research.BING_IMAGES, "svg": research.OPENCLIPART,
                         "web": self.env.get("LAB_STUDY_SEARCH", research.BING_SEARCH)}[kind]
-            hits = research.search(query, endpoint, failed_urls=self.failed_urls)
+            if any(key == normalized(h["empty_query"]) for h in self.stalled_searches(kind) if h.get("empty_query")):
+                return dict(error="近期相同查询没有可读结果，未重复访问。请换来源、read 已有资料或 practice 验证。")
+            try:
+                hits = research.search(query, endpoint, failed_urls=self.failed_urls())
+            except research.NoResults as exc:
+                return dict(error=str(exc), empty_query=query)
             # Ignore changes to snippets when comparing the same ranked results.
             def destinations(rows):
                 return [(h["url"], h["title"]) for h in rows]
@@ -492,13 +514,16 @@ class Learning:
                     return dict(last, error="先阅读刚展示的资料并附摘记，或 read 续读。无关时用 skip 说明原因再搜索")
             if "skip" in action:
                 text(action, "skip", 180)
-            recent = self.state["history"][-4:]
-            if len(recent) == 4 and all(h["action"] == "search" and not h.get("source") for h in recent):
-                if recent[-1].get("needs_reading"):
+            kind = action.get("kind", "web")
+            recent = self.stalled_searches(kind)
+            if len(recent) >= 4:
+                # Only an uninterrupted run of searches can trigger a pause.
+                if recent[0].get("needs_reading") and recent[:5] == self.state["history"][-5:][::-1]:
                     return dict(paused="连续搜索未取得原文，请核对可用资料来源后继续")
-                return dict(error="连续搜索没有读到内容，先用 fetch 打开已有结果或具体文章，用 read 查阅资料，或暂停说明需要的资源",
-                            needs_reading=True, searches=[h["search"] for h in recent if h.get("search")])
-            return self.search(text(action, "query", 350), current["id"], action.get("kind", "web"))
+                if not any(h.get("needs_reading") for h in recent[:4]):
+                    return dict(error="多次搜索未新增原文。用 fetch 打开已有结果或具体文章、read 精读、practice 实践，或换检索类型。",
+                                needs_reading=True, searches=[h["search"] for h in recent if h.get("search")])
+            return self.search(text(action, "query", 350), current["id"], kind)
         if op in ("fetch", "read"):
             if op == "fetch":
                 kind = "web"
@@ -514,16 +539,18 @@ class Learning:
                 try:
                     doc, reused = self.fetch(url, kind)
                 except research.ResearchError as exc:
-                    self.failed_urls.add(url)
+                    self.state.setdefault("failed_urls", {})[url] = self.state["used"]
                     if "search" not in action:
                         raise
                     known = {u for d in self.sources for u in (d["url"], d["requested"], *d["aliases"])}
+                    failed = self.failed_urls()
                     others = [(i, h) for i, h in enumerate(item["results"], 1)
-                              if h["url"] not in self.failed_urls and h["url"] not in known]
+                              if h["url"] not in failed and h["url"] not in known]
                     host = urlsplit(url).hostname
                     others.sort(key=lambda pair: urlsplit(pair[1]["url"]).hostname == host)
                     return dict(error=str(exc), search=action["search"], failed_rank=action["rank"],
                                 alternatives=[dict(rank=i, title=h["title"]) for i, h in others[:3]])
+                self.state.get("failed_urls", {}).pop(url, None)
             else:
                 doc, reused = get_item(self.sources, action.get("source")), True
             if (op == "fetch" and reused and "shown" in doc
@@ -604,17 +631,27 @@ class Learning:
         s = self.state
         last = s["last"]
         # The checkpoint still needs timestamps and action hashes for audit and loop detection.
-        recent = [{k: h[k] for k in ("step", "action", "goal", "search", "failed_rank", "source", "practice", "repeat_of", "error")
+        recent = [{k: h[k] for k in ("step", "action", "goal", "search", "kind", "empty_query",
+                                     "failed_rank", "source", "practice", "repeat_of", "error")
                    if h.get(k) is not None}
                   for h in s["history"][-5:]]
         for entry in recent:
             if "search" in entry and entry["search"] != (last or {}).get("search"):
                 entry["query"] = get_item(s["searches"], entry["search"])["query"][:80]
         pending = []
+        unavailable = research.unavailable_hosts(self.failed_urls())
+        if unavailable:
+            pending.append("多个链接取回失败，优先选择其他站点，暂避 " + "、".join(sorted(unavailable)))
+        stalled = self.stalled_searches()
+        studied = sum(self.studied(d) for d in self.sources)
+        if len(stalled) >= 2:
+            advice = ("已有至少两份阅读记录，建议转入 practice 应用和检验，或 read 深入查阅。"
+                      if studied >= 2 else "先 fetch 具体链接或 read 已有原文。缺材料时换来源、检索类型或核心词，避免只改尾词。")
+            pending.append(f"近期 {len(stalled)} 次搜索未新增资料。" + advice)
         shown = sum(self.shown(d) for d in self.sources)
         if shown < 2:
             pending.append(f"还缺 {2-shown} 份不同原文或图片，按编号 read 正文或用 fetch 加 search 编号和 rank 取回")
-        if sum(self.studied(d) for d in self.sources) < 2 and shown:
+        if studied < 2 and shown:
             pending.append("需要两份有阅读记录的资料。studied=false 时用 read 重读，随下步附 quote 和 memo，图片只需 memo。case 可代替 memo")
         if not any("case" in doc for doc in self.sources):
             pending.append("缺好坏对比，看到具体案例时立即随操作附 case" if (last or {}).get("source")
@@ -715,7 +752,12 @@ class Learning:
                     if case is not None and op != "pause":
                         self.record_case(case)
                     result = self.apply(action)
-                    for field in ("practice", "source", "search", "rank", "failed_rank", "attempts", "needs_reading"):
+                    if op == "search" and action.get("kind") in ("svg", "images"):
+                        entry["kind"] = action["kind"]
+                    if (op in ("search", "fetch") and "error" not in result and not result.get("reused")
+                            and (result.get("text", "").strip() or result.get("image"))):
+                        entry["new_source"] = True
+                    for field in ("practice", "source", "search", "rank", "failed_rank", "attempts", "needs_reading", "empty_query"):
                         if field in result:
                             entry[field] = result[field]
                     if op in ("recall", "inspect", "catalog", "results", "search") and not ("error" in result or "paused" in result):

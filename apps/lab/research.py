@@ -1,4 +1,5 @@
 """Public HTTPS reading for training. Never share company credentials or project mounts."""
+from collections import Counter
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from http.client import HTTPSConnection, HTTPException
@@ -23,6 +24,10 @@ OPENCLIPART = "https://openclipart.org/search/?query={query}"
 
 
 class ResearchError(ValueError):
+    pass
+
+
+class NoResults(ResearchError):
     pass
 
 
@@ -272,7 +277,12 @@ def community_articles(term):
     return list(articles.values())
 
 
-def alternate_articles(query, failed_urls):
+def unavailable_hosts(failed_urls):
+    failures = Counter(urlsplit(url).hostname for url in failed_urls)
+    return {host for host, count in failures.items() if count >= 2}
+
+
+def alternate_articles(query, unavailable):
     # Only the default web search can use a second provider. Keep caller-supplied
     # endpoints, images and SVG searches confined to their configured source.
     terms = search_terms(query)
@@ -280,7 +290,9 @@ def alternate_articles(query, failed_urls):
         return []
     chinese = [term for term in terms if not term.isascii()]
     if chinese:
-        if sum(urlsplit(url).hostname == "blog.csdn.net" for url in failed_urls) >= 2:
+        if "blog.csdn.net" in unavailable:
+            if "cloud.tencent.com" in unavailable:
+                return []
             return community_articles(next((word for word in chinese if 3 <= len(word) <= 6), chinese[0]))
         doc = download("https://so.csdn.net/api/v3/search?t=blog&q=" + quote(query, safe=""), 2 * 1024 * 1024)
         try:
@@ -297,6 +309,8 @@ def alternate_articles(query, failed_urls):
                 hits.append(dict(url=url, title=re.sub(r"</?em>", "", str(row.get("title") or "")),
                                  snippet=re.sub(r"</?em>", "", str(row.get("description") or ""))))
         return hits
+    if "arxiv.org" in unavailable:
+        return []
     expr = " AND ".join("all:" + word for word in terms[:3])
     doc = download("https://export.arxiv.org/api/query?search_query=" + quote(expr) + "&max_results=10",
                    2 * 1024 * 1024)
@@ -326,22 +340,28 @@ def search(query, endpoint, *, failed_urls=()):
     if "{query}" not in endpoint:
         raise ResearchError("搜索地址缺少 {query} 参数")
     if endpoint == BING_SEARCH:
+        unavailable = unavailable_hosts(failed_urls)
+
+        def readable(rows):
+            return [hit for hit in ranked_articles(query, rows)
+                    if hit["url"] not in failed_urls and urlsplit(hit["url"]).hostname not in unavailable]
+
         try:
             hits = search_provider(query, endpoint)
         except ResearchError:
             hits = []
-        results = ranked_articles(query, hits)
+        results = readable(hits)
         if not results or (len(search_terms(query)) > 1 and
                            len({urlsplit(hit["url"]).hostname for hit in results}) < 2):
             try:
-                results = ranked_articles(query, hits + alternate_articles(query, failed_urls))
+                results = readable(hits + alternate_articles(query, unavailable))
             except ResearchError:
                 if not results:
                     raise
     else:
         results = search_results(search_provider(query, endpoint))
     if not results:
-        raise ResearchError("没有可读搜索结果，可调整查询、直接取资料或暂停")
+        raise NoResults("没有可读搜索结果，可调整查询、直接取资料或暂停")
     return results[:10]
 
 
