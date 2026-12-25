@@ -38,6 +38,17 @@ class SearchTests(unittest.TestCase):
                                       title="实践案例", snippet="迭代 评审要点"),
                                  dict(url="https://ref.test/one", title="迭代 评审")])
 
+    def test_repeated_unavailable_articles_switch_to_another_public_source(self):
+        failed = {"https://blog.csdn.net/a/article/details/1", "https://blog.csdn.net/a/article/details/2"}
+        url = "https://cloud.tencent.com/developer/article/123"
+        html = (f'<a href="{url}">工作分解结构实践</a><a href="{url}">如何制作 WBS</a>'
+                '<a href="/help">工作分解结构 WBS</a>')
+        with patch.object(research, "download", side_effect=[page(""), page(html)]) as get:
+            found = research.search("工作分解结构 WBS", research.BING_SEARCH, failed_urls=failed)
+        self.assertEqual(get.call_count, 2)
+        self.assertTrue(get.call_args.args[0].startswith("https://cloud.tencent.com/developer/search/"))
+        self.assertEqual(found, [dict(url=url, title="工作分解结构实践", snippet="如何制作 WBS")])
+
     def test_english_fallback_uses_article_and_matching_excerpt(self):
         feed = page('<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
                     '<id>http://arxiv.org/abs/2511.12345v1</id><title>A study</title><summary>'

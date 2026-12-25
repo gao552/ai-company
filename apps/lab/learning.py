@@ -362,7 +362,7 @@ class Learning:
         else:
             endpoint = {"images": research.BING_IMAGES, "svg": research.OPENCLIPART,
                         "web": self.env.get("LAB_STUDY_SEARCH", research.BING_SEARCH)}[kind]
-            hits = research.search(query, endpoint)
+            hits = research.search(query, endpoint, failed_urls=self.failed_urls)
             # Ignore changes to snippets when comparing the same ranked results.
             def destinations(rows):
                 return [(h["url"], h["title"]) for h in rows]
@@ -705,7 +705,7 @@ class Learning:
             try:
                 last = s["last"] or {}
                 if not repeat:
-                    if quote is not None and op != "pause":
+                    if quote is not None and op != "pause" and not last.get("image"):
                         self.record_quote(quote)
                     if isinstance(memo, str) and memo.strip() and len(memo) <= 120 and "\0" not in memo:
                         if (last.get("text", "").strip() or last.get("image")) and "source" in last:

@@ -257,13 +257,31 @@ def search_relevance(query, hit):
     return 2 * len(matches) + sum(word in title for word in matches)
 
 
-def alternate_articles(query):
+def community_articles(term):
+    # The community search takes one topic. Match its articles against the
+    # complete query below, and ignore links to the site's help and navigation.
+    rows = search_provider(term, "https://cloud.tencent.com/developer/search/article-{query}")
+    articles = {}
+    for row in rows:
+        url = row["url"]
+        if re.fullmatch(r"https://cloud\.tencent\.com/developer/article/\d+", url):
+            if url in articles:
+                articles[url]["snippet"] = row["title"]
+            else:
+                articles[url] = dict(url=url, title=row["title"])
+    return list(articles.values())
+
+
+def alternate_articles(query, failed_urls):
     # Only the default web search can use a second provider. Keep caller-supplied
     # endpoints, images and SVG searches confined to their configured source.
     terms = search_terms(query)
     if not terms:
         return []
-    if any(not term.isascii() for term in terms):
+    chinese = [term for term in terms if not term.isascii()]
+    if chinese:
+        if sum(urlsplit(url).hostname == "blog.csdn.net" for url in failed_urls) >= 2:
+            return community_articles(next((word for word in chinese if 3 <= len(word) <= 6), chinese[0]))
         doc = download("https://so.csdn.net/api/v3/search?t=blog&q=" + quote(query, safe=""), 2 * 1024 * 1024)
         try:
             data = json.loads(decoded(doc))
@@ -304,7 +322,7 @@ def alternate_articles(query):
     return hits
 
 
-def search(query, endpoint):
+def search(query, endpoint, *, failed_urls=()):
     if "{query}" not in endpoint:
         raise ResearchError("搜索地址缺少 {query} 参数")
     if endpoint == BING_SEARCH:
@@ -316,7 +334,7 @@ def search(query, endpoint):
         if not results or (len(search_terms(query)) > 1 and
                            len({urlsplit(hit["url"]).hostname for hit in results}) < 2):
             try:
-                results = ranked_articles(query, hits + alternate_articles(query))
+                results = ranked_articles(query, hits + alternate_articles(query, failed_urls))
             except ResearchError:
                 if not results:
                     raise
