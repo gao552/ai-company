@@ -237,10 +237,13 @@ def build_handbook(role, docs, ask, update):
             task = (f"资料 {doc['id']} 的 case 已作为手册首条标准。只补充另外两个不同维度的质量标准，"
                     "不要重复首条，补充项至少引用一份其他资料。")
             break
+    example = [dict(name=f"维度{i+1}", good="好例与原因", bad="差例与原因", check="检查方法", source=source)
+               for i, source in enumerate((sorted(ids) * 2)[:3-len(standards)])]
     instruction = """作为 AI 员工，依据 readings.goals 和 readings.sources 中的案例归纳岗位知识。""" + task + """
 围绕本岗位实际成果，说明什么细节使它有效、同一场景下哪些差异会导致失败、自己怎样检查并改进。区分实际观察与推演，说明适用条件。工具操作和格式检查不能代替专业判断。
 readings.approach 如有将原样保留，个人探索不构成固定流程或工具授权。每项结论的 sources 对应 readings.sources 中的资料编号，memo 是个人摘记。保留未决问题和实践局限。标注对应的资料编号 source，整本手册覆盖至少两份。不要虚构引用。
-返回 {"purpose":"岗位定位","concepts":"核心概念与联系","standards":[{"name":"维度","good":"好例与原因","bad":"差例与原因","check":"检查方法","source":1}]}。"""
+按以下示例返回完整 JSON，编号按实际依据选择。"""
+    instruction += json.dumps(dict(purpose="岗位定位", concepts="核心概念与联系", standards=example), ensure_ascii=False)
     instruction += f"\n每个标准的 source 必须是以下资料编号中的单个整数，不能写成数组、字符串或网址：{sorted(ids)}。"
     material = {"role": role, "readings": docs}
     prompt = instruction
@@ -265,6 +268,9 @@ readings.approach 如有将原样保留，个人探索不构成固定流程或�
 def validate_handbook(result, standards, ids):
     if not isinstance(result, dict) or not isinstance(result.get("standards"), list):
         raise TrainingError("请只返回含 standards 数组的完整 JSON 对象，不要附加说明或工具调用标记")
+    count = len(result["standards"])
+    if not 3 <= len(standards) + count <= 5:
+        raise TrainingError(f"系统已有 {len(standards)} 项标准，本次收到 {count} 项。请返回 {3-len(standards)} 项补充标准")
     for index, item in enumerate(result["standards"], 1):
         entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
         source = item.get("source")
@@ -272,9 +278,12 @@ def validate_handbook(result, standards, ids):
             raise TrainingError(f"补充标准第 {index} 项的 source 必须是单个有效资料编号")
         if entry["good"] == entry["bad"]:
             raise TrainingError(f"补充标准第 {index} 项的好坏案例不能相同")
+        if any(item["name"] == entry["name"] for item in standards):
+            raise TrainingError(f"补充标准第 {index} 项的 name 与已有标准重复，请换一个不同的判断维度")
         standards.append(dict(entry, source=source))
-    if not 3 <= len(standards) <= 5 or len({x["name"] for x in standards}) != len(standards) or len({x["source"] for x in standards}) < 2:
-        raise TrainingError("需要至少三个不同维度，并标注有效的学习依据")
+    cited = {x["source"] for x in standards}
+    if len(cited) < 2:
+        raise TrainingError(f"整本手册只引用了资料 {standards[0]['source']}，请从 {sorted(ids-cited)} 中再选一份资料归纳标准")
     return dict(purpose=field(result, "purpose", 600), concepts=field(result, "concepts", 900), standards=standards)
 
 

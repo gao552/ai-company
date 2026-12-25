@@ -247,6 +247,19 @@ class TrainingTest(unittest.TestCase):
         self.assertEqual(ask.call_count, 2)
         self.assertNotIn("handbook", record)
 
+    def test_handbook_correction_identifies_missing_or_repeated_standards_and_sources(self):
+        docs = dict(sources=[dict(id=2, case=CASE), dict(id=4)])
+        item = dict(name="任务边界", good="清晰", bad="模糊", check="逐项核对", source=2)
+        second = dict(item, name="交付时间", source=4)
+        book = dict(purpose="岗位定位", concepts="核心概念", standards=[item, second])
+        for rows, reason in (([item], "请返回 2 项"), ([item, item], "name 与已有标准重复"),
+                             ([item, dict(second, source=2)], "只引用了资料 2，请从 [4]")):
+            ask = Mock(side_effect=[dict(book, standards=rows), book])
+            result = training.build_handbook({}, docs, ask, {}.update)
+            self.assertEqual(len(result["standards"]), 3)
+            self.assertIn(reason, ask.call_args.args[0])
+            self.assertNotIn('"source": 1', ask.call_args.args[0])
+
     def test_wait_training_retry_and_review(self):
         lab = room.Lab()
         started, proceed = threading.Event(), threading.Event()
