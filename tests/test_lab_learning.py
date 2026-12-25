@@ -16,7 +16,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import room
-from lab_setup import APPROACH, CASE, fixture_doc, lesson, prepare_company
+from lab_setup import APPROACH, CASE, CASE_QUOTE, FIRST_READING, fixture_doc, lesson, prepare_company
 from company import save_json, read_json
 import learning
 import research
@@ -180,13 +180,14 @@ class GraphTests(unittest.TestCase):
 
         def offline(url, limit):
             fetches.append(url)
-            html = '<title>岗位资料</title><script>hidden</script><a href="/c">案例</a>定义' + '文'*6000
+            html = '<title>岗位资料</title><script>hidden</script><a href="/c">案例</a>定义要注明适用范围' + '文'*6000
             return research.Download(url, "text/html", html.encode())
 
         first = self.open(5)
         steps = iter([
             dict(action="fetch", goal=1, url="https://ref.test/a"),
-            dict(action="discover", goal=1, title="基础", relation="理解定义"),
+            dict(action="discover", goal=1, title="基础", relation="理解定义",
+                 quote="定义要注明适用范围", memo="核对适用条件"),
             dict(action="discover", goal=2, title="ABC", relation="前提"),
             dict(action="note", goal=3, conclusion="可复用的结论", sources=[1], complete=True),
             dict(action="discover", goal=1, title="Ａbc ", relation="复用"),
@@ -219,7 +220,7 @@ class GraphTests(unittest.TestCase):
             with patch.object(research, "download", fixture_doc):
                 resumed.state["last"] = resumed.apply(dict(action="fetch", url="https://example.org/2"))
             result = resumed.run(lambda *_: dict(action="finish", conclusion="岗位研究", sources=[2],
-                                                approach=APPROACH, case=CASE))
+                                                approach=APPROACH, quote=CASE_QUOTE, case=CASE))
             self.assertEqual(result["goals"][1]["conclusion"], "可复用的结论")
             self.assertEqual(result["goals"][1]["sources"], [1])
             self.assertEqual([s["id"] for s in result["sources"]], [2, 1])
@@ -323,6 +324,7 @@ class GraphTests(unittest.TestCase):
         with patch.object(research, "download", fixture_doc):
             for suffix in "12":
                 resumed.apply(dict(action="fetch", url="https://example.org/" + suffix))
+        resumed.sources[0].update(FIRST_READING)
         example = research.Download("https://ref.test/scene.svg", "image/svg+xml", svg.encode())
         with patch.object(research, "download", return_value=example):
             resumed.state["last"] = resumed.apply(dict(action="fetch", url=example.url))
@@ -426,6 +428,7 @@ class GraphTests(unittest.TestCase):
         with patch.object(research, "search", return_value=hits), patch.object(research, "download", fixture_doc):
             session.apply(dict(action="search", query="案例"))
             session.apply(dict(action="fetch", search=1, rank=1))
+        session.sources[0].update(FIRST_READING)
         ranks = iter([2, 3, 2, 3, 2])
         ask = Mock(side_effect=lambda *_: dict(action="fetch", search=1, rank=next(ranks)))
         with patch.object(research, "download", side_effect=research.ResearchError("HTTP 403")), \
@@ -438,7 +441,8 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(resumed.state["used"], 5)
         self.assertEqual(len(resumed.sources), 1)
         actions = iter([dict(action="fetch", search=1, rank=2),
-                        dict(action="finish", conclusion="已取得原文", sources=[1, 2], approach=APPROACH, case=CASE)])
+                        dict(action="finish", conclusion="已取得原文", sources=[1, 2], approach=APPROACH,
+                             quote=CASE_QUOTE, case=CASE)])
         with patch.object(research, "download", fixture_doc):
             self.assertEqual(len(resumed.run(lambda *_: next(actions))["sources"]), 2)
         self.assertEqual(resumed.state["used"], 7)
@@ -457,7 +461,7 @@ class GraphTests(unittest.TestCase):
         study = self.open(3)
         finish = dict(action="finish", conclusion="总结", sources=[1, 2], approach=APPROACH)
         steps = iter([dict(action="fetch", url="https://example.org/1", link_offset=0),
-                      dict(action="fetch", url="https://example.org/2"), dict(finish, case=CASE)])
+                      dict(action="fetch", url="https://example.org/2"), dict(finish, quote=CASE_QUOTE, case=CASE)])
         with patch.object(research, "download", fixture_doc), self.assertRaisesRegex(learning.TurnLimit, "还缺 1 份"):
             study.run(lambda *_: next(steps))
         resumed = self.open(5)
@@ -467,7 +471,7 @@ class GraphTests(unittest.TestCase):
         resumed.apply(dict(action="read", source=1, offset=10000))
         with self.assertRaisesRegex(learning.InvalidAction, "尚未展示"):
             resumed.apply(finish)
-        steps = iter([dict(action="read", source=1), finish])
+        steps = iter([dict(action="read", source=1), dict(finish, **FIRST_READING)])
         self.assertEqual(len(resumed.run(lambda *_: next(steps))["sources"]), 2)
         self.assertEqual(resumed.state["used"], 5)
         resumed.sources[1].pop("case")
@@ -619,6 +623,52 @@ class GraphTests(unittest.TestCase):
         self.assertNotIn("next_offset", study.context()["sources"][0])
         self.assertEqual(study.apply(dict(action="fetch", url=url))["text"], text["text"])
 
+    def test_quote_requires_a_contiguous_excerpt_on_the_current_page(self):
+        study = self.open()
+        url = "https://ref.test/guide"
+        html = ("<title>项目交接质量标准</title><p>周四交接   周五复核</p>" + "文" * learning.CHUNK +
+                "<p>交接双方签字确认</p>")
+        with patch.object(research, "download", return_value=research.Download(url, "text/html", html.encode())):
+            study.state["last"] = study.apply(dict(action="fetch", url=url))
+        for excerpt in ("项目交接质量标准", "周四交接", "周四交接复核", "交接双方签字确认", "文" * 101):
+            with self.subTest(excerpt=excerpt), self.assertRaisesRegex(learning.InvalidAction, "quote"):
+                study.record_quote(excerpt)
+        self.assertNotIn("quote", study.sources[0])
+        study.record_quote("周四交接\n周五复核")
+        self.assertEqual(study.sources[0]["quote"], "周四交接 周五复核")
+        study.state["last"] = study.apply(dict(action="read", source=1, link_offset=0))
+        with self.assertRaisesRegex(learning.InvalidAction, "quote"):
+            study.record_quote("周四交接 周五复核")
+        study.state["last"] = study.apply(dict(action="read", source=1, offset=learning.CHUNK))
+        study.record_quote("交接双方签字确认")
+        self.assertEqual(study.sources[0]["quote_offset"], learning.CHUNK)
+
+    def test_text_requires_both_quote_and_observation_for_each_citation(self):
+        study = self.open(3)
+        finish = dict(action="finish", conclusion="比较交接与复核的时限", sources=[1, 2], approach=APPROACH)
+        steps = iter([dict(action="fetch", url="https://example.org/1"),
+                      dict(action="fetch", url="https://example.org/2", memo=FIRST_READING["memo"]),
+                      dict(finish, case=CASE)])
+        with patch.object(research, "download", fixture_doc), self.assertRaises(learning.TurnLimit):
+            study.run(lambda *_: next(steps))
+        resumed = self.open(6)
+        self.assertIn("资料 1 缺阅读记录", resumed.state["last"]["error"])
+        self.assertFalse(any(s["studied"] for s in resumed.context()["sources"]))
+        resumed.state["last"] = resumed.apply(dict(action="read", source=1))
+        with self.assertRaisesRegex(learning.InvalidAction, "quote"):
+            resumed.record_quote(CASE_QUOTE)
+        resumed.record_quote(FIRST_READING["quote"])
+        with self.assertRaisesRegex(learning.InvalidAction, "资料 2 缺阅读记录"):
+            resumed.apply(finish)
+        resumed.sources[0].pop("memo")
+        self.assertFalse(resumed.context()["sources"][0]["studied"])
+        steps = iter([dict(action="read", source=1), dict(action="read", source=2, **FIRST_READING),
+                      dict(finish, quote=CASE_QUOTE)])
+        docs = resumed.run(lambda *_: next(steps))
+        self.assertEqual(len(docs["sources"]), 2)
+        self.assertTrue(all(s["studied"] for s in self.open().context()["sources"]))
+        self.assertEqual(resumed.state["used"], 6)
+
     def test_learner_can_request_a_fresh_turn_without_bypassing_repetition_checks(self):
         study = self.open(4)
         study.env.update(RUNTIME_HARNESS="codex", RUNTIME_CODEX_HOME="company")
@@ -637,9 +687,9 @@ class GraphTests(unittest.TestCase):
         study = self.open(5)
         finish = dict(action="finish", conclusion="只掌握了工具说明", sources=[1, 2], approach=APPROACH)
         steps = iter([dict(action="fetch", url="https://example.org/1"),
-                      dict(action="fetch", url="https://example.org/2"),
+                      dict(action="fetch", url="https://example.org/2", **FIRST_READING),
                       finish, dict(action="read", source=2, offset=3),
-                      dict(action="fetch", url="https://example.org/3", case=CASE)])
+                      dict(action="fetch", url="https://example.org/3", quote=CASE_QUOTE, case=CASE)])
         seen = []
 
         def ask(_, material):
@@ -673,7 +723,8 @@ class GraphTests(unittest.TestCase):
         with patch.object(research, "download", fixture_doc):
             for suffix in "1234":
                 study.apply(dict(action="fetch", url="https://example.org/" + suffix))
-        study.sources[0]["memo"] = "个人摘记，仍需核对"
+        study.sources[0].update(quote=FIRST_READING["quote"], memo="个人摘记，仍需核对")
+        study.sources[2].update(quote=CASE_QUOTE, memo="留意复核期限")
         study.sources[3]["memo"] = "未引用的摘记"
         for i in range(4):
             study.apply(dict(action="discover", title=f"目标{i}", relation="同一依据"))
@@ -682,7 +733,7 @@ class GraphTests(unittest.TestCase):
             study.apply(dict(action="practice", tool="list_files", purpose="检索练习"))
         study.state["last"] = study.apply(dict(action="read", source=2))
         result = study.run(lambda *_: dict(action="finish", sources=[1, 2, 3], approach=APPROACH,
-                                          conclusion=conclusion, practices=[1], case=CASE))
+                                          conclusion=conclusion, practices=[1], quote=CASE_QUOTE, case=CASE))
         data = json.dumps(result, ensure_ascii=False)
         self.assertEqual(data.count(conclusion), 1)
         self.assertEqual(len(result["goals"]), 5)
@@ -699,9 +750,10 @@ class GraphTests(unittest.TestCase):
         study = self.open(4)
         with patch.object(research, "download", fixture_doc):
             study.apply(dict(action="fetch", url="https://example.org/1"))
+            study.sources[0].update(FIRST_READING)
             study.apply(dict(action="note", goal=1, conclusion="旧结论", sources=[1], complete=False))
             study.state["last"] = study.apply(dict(action="fetch", url="https://example.org/2"))
-        steps = iter([dict(action="finish", conclusion="暂缺", sources=[2], approach=APPROACH, case=CASE),
+        steps = iter([dict(action="finish", conclusion="暂缺", sources=[2], approach=APPROACH, quote=CASE_QUOTE, case=CASE),
                       dict(action="finish", conclusion="已补齐", sources=[1, 2], approach=APPROACH)])
         seen = []
 
@@ -729,11 +781,14 @@ class GraphTests(unittest.TestCase):
         with patch.object(research, "download", fixture_doc):
             for suffix in "123":
                 study.apply(dict(action="fetch", url="https://example.org/" + suffix))
+        study.sources[0].update(FIRST_READING)
+        study.sources[2].update(quote=CASE_QUOTE, memo="复核时间应明确")
         study.apply(dict(action="discover", title="长记录", relation="补充"))
         study.apply(dict(action="note", goal=2, conclusion="长"*3000, sources=[3], complete=True))
         study.apply(dict(action="discover", title="短记录", relation="补充"))
         study.apply(dict(action="note", goal=3, conclusion="短结论", sources=[2], complete=True))
         study.state["last"] = study.apply(dict(action="read", source=2))
+        study.record_quote(CASE_QUOTE)
         study.record_case(CASE)
         action = dict(action="finish", conclusion="总述", sources=[1], approach=APPROACH)
         with patch.object(learning, "MAX_READINGS_CHARS", 1024):

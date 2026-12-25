@@ -9,22 +9,25 @@ import research
 
 APPROACH = dict(capabilities="可读取文本", method="对照原文归纳", feedback="仅研究资料，拟回读核对",
                 limits="尚未实测")
+FIRST_READING = dict(quote="小王周四交接", memo="交接记录要写清人和日期")
+CASE_QUOTE = "小李周五复核"
 CASE = dict(source=2, name="责任能否落实", good="案例写明小李周五复核，接手人知道谁何时处理",
             bad="推演只写尽快复核，容易遗漏", check="从记录里找出责任人和期限")
 
 
 def fixture_doc(url, limit):
     assert url.startswith("https://example.org/")
-    data = ("<title>资料 " + url[-1] + "</title><p>岗位说明和练习案例：小李周五复核。</p>").encode()
+    example = FIRST_READING["quote"] if url.endswith("/1") else CASE_QUOTE
+    data = f"<title>资料 {url[-1]}</title><p>岗位说明和练习案例：{example}。</p>".encode()
     return research.Download(url, "text/html", data)
 
 
 def choose(material):
     count = len(material["sources"])
     if count < 2:
-        return dict(action="fetch", goal=1, url=f"https://example.org/{count+1}")
+        return dict(action="fetch", goal=1, url=f"https://example.org/{count+1}", **(FIRST_READING if count else {}))
     return dict(action="finish", goal=1, conclusion="结合资料理解岗位职责", sources=[1, 2],
-                approach=APPROACH, case=CASE)
+                approach=APPROACH, quote=CASE_QUOTE, case=CASE)
 
 
 def lesson(exe, env, stop, instruction, material):
