@@ -1,0 +1,1047 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="2600" viewBox="0 0 1800 2600" role="img" aria-labelledby="svgTitle svgDesc">
+  <title id="svgTitle">云端奇遇：孙悟空驾驶大飞机，鹈鹕在机翼上骑自行车托举北极熊与秦始皇</title>
+  <desc id="svgDesc">孙悟空驾驶大型客机。机翼上，鹈鹕骑着自行车展开双翅，翅膀托着秦始皇的北极熊；秦始皇骑在北极熊背上，用电钻打螺丝。鹈鹕张嘴喊出糖果概率题全文与结果21。</desc>
+
+  <defs>
+    <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#07172f"/>
+      <stop offset="0.22" stop-color="#123a60"/>
+      <stop offset="0.46" stop-color="#2f6e8e"/>
+      <stop offset="0.66" stop-color="#d77f68"/>
+      <stop offset="0.82" stop-color="#f7b77f"/>
+      <stop offset="1" stop-color="#ffe0ad"/>
+    </linearGradient>
+    <radialGradient id="sunGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff5c9" stop-opacity="0.95"/>
+      <stop offset="0.55" stop-color="#ffcf7d" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffcf7d" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sunGrad" cx="0.42" cy="0.38" r="0.65">
+      <stop offset="0" stop-color="#fffbe4"/>
+      <stop offset="0.55" stop-color="#ffd473"/>
+      <stop offset="1" stop-color="#ff9c4c"/>
+    </radialGradient>
+    <linearGradient id="cloudGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff8ea"/>
+      <stop offset="1" stop-color="#e9b99a"/>
+    </linearGradient>
+    <linearGradient id="cloudCoolGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4fbff"/>
+      <stop offset="1" stop-color="#a9c8dc"/>
+    </linearGradient>
+    <linearGradient id="planeBodyGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fffbf0"/>
+      <stop offset="0.55" stop-color="#f8e9cc"/>
+      <stop offset="1" stop-color="#e8cda5"/>
+    </linearGradient>
+    <linearGradient id="tealGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f96a4"/>
+      <stop offset="1" stop-color="#155568"/>
+    </linearGradient>
+    <linearGradient id="goldGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe89c"/>
+      <stop offset="0.55" stop-color="#f2b84b"/>
+      <stop offset="1" stop-color="#d38c26"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f47c5e"/>
+      <stop offset="1" stop-color="#c53d3a"/>
+    </linearGradient>
+    <linearGradient id="wingGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#37a0ad"/>
+      <stop offset="0.55" stop-color="#22788a"/>
+      <stop offset="1" stop-color="#145265"/>
+    </linearGradient>
+    <linearGradient id="engineGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff7e6"/>
+      <stop offset="0.58" stop-color="#ecd6b3"/>
+      <stop offset="1" stop-color="#bfa17e"/>
+    </linearGradient>
+    <linearGradient id="windowGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f7089"/>
+      <stop offset="0.55" stop-color="#143754"/>
+      <stop offset="1" stop-color="#0c2239"/>
+    </linearGradient>
+    <linearGradient id="glassGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.5"/>
+      <stop offset="0.45" stop-color="#cdeafa" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#7fc6e8" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="cockpitGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d4163"/>
+      <stop offset="1" stop-color="#0a1a2e"/>
+    </linearGradient>
+    <linearGradient id="featherGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#eef8ff"/>
+      <stop offset="1" stop-color="#b8daee"/>
+    </linearGradient>
+    <linearGradient id="pelicanBodyGrad" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.62" stop-color="#f4faff"/>
+      <stop offset="1" stop-color="#c4e0ef"/>
+    </linearGradient>
+    <linearGradient id="beakGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd978"/>
+      <stop offset="1" stop-color="#ef9b3d"/>
+    </linearGradient>
+    <linearGradient id="pouchGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd27d"/>
+      <stop offset="1" stop-color="#e97f3e"/>
+    </linearGradient>
+    <linearGradient id="woodGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d59a5e"/>
+      <stop offset="1" stop-color="#965a31"/>
+    </linearGradient>
+    <linearGradient id="bearGrad" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.64" stop-color="#f7fcff"/>
+      <stop offset="1" stop-color="#c9dfed"/>
+    </linearGradient>
+    <linearGradient id="robeGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b3858"/>
+      <stop offset="0.55" stop-color="#1a233a"/>
+      <stop offset="1" stop-color="#0e1425"/>
+    </linearGradient>
+    <linearGradient id="bubbleGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fffdf7"/>
+      <stop offset="0.55" stop-color="#fff6e3"/>
+      <stop offset="1" stop-color="#ffebc8"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e3557"/>
+      <stop offset="1" stop-color="#0d1c33"/>
+    </linearGradient>
+
+  </defs>
+
+  <!-- ==================== 背景天空 ==================== -->
+  <g id="background-sky">
+    <rect x="0" y="0" width="1800" height="2600" fill="url(#skyGrad)"/>
+    <g id="sun-rays" opacity="0.10" fill="#fff4c8">
+      <polygon points="300,380 0,80 0,240"/>
+      <polygon points="300,380 0,520 0,760"/>
+      <polygon points="300,380 160,0 380,0"/>
+      <polygon points="300,380 560,0 760,0"/>
+      <polygon points="300,380 1040,300 1100,450"/>
+    </g>
+    <g id="stars-top">
+      <path d="M 0 -12 L 3 -3 L 12 0 L 3 3 L 0 12 L -3 3 L -12 0 L -3 -3 Z" transform="translate(1480 150) scale(1.1)" fill="#ffe7a8"/>
+      <path d="M 0 -12 L 3 -3 L 12 0 L 3 3 L 0 12 L -3 3 L -12 0 L -3 -3 Z" transform="translate(1680 300) scale(0.8)" fill="#fff2cc"/>
+      <path d="M 0 -12 L 3 -3 L 12 0 L 3 3 L 0 12 L -3 3 L -12 0 L -3 -3 Z" transform="translate(1160 92) scale(0.7)" fill="#ffe7a8"/>
+      <path d="M 0 -12 L 3 -3 L 12 0 L 3 3 L 0 12 L -3 3 L -12 0 L -3 -3 Z" transform="translate(80 120) scale(0.65)" fill="#fff2cc"/>
+      <circle cx="640" cy="88" r="4" fill="#fff0c2" opacity="0.9"/>
+      <circle cx="930" cy="160" r="3" fill="#fff0c2" opacity="0.8"/>
+      <circle cx="1330" cy="70" r="4" fill="#fff0c2" opacity="0.9"/>
+      <circle cx="1600" cy="86" r="3" fill="#fff0c2" opacity="0.75"/>
+      <circle cx="1740" cy="168" r="4" fill="#fff0c2" opacity="0.8"/>
+      <circle cx="520" cy="190" r="3" fill="#fff0c2" opacity="0.7"/>
+      <circle cx="1080" cy="220" r="3" fill="#fff0c2" opacity="0.7"/>
+      <circle cx="760" cy="250" r="2.5" fill="#fff0c2" opacity="0.55"/>
+    </g>
+    <g id="sun">
+      <circle cx="300" cy="390" r="290" fill="url(#sunGlow)"/>
+      <circle cx="300" cy="390" r="160" fill="url(#sunGrad)" stroke="#fff3c4" stroke-width="6"/>
+      <circle cx="300" cy="390" r="136" fill="none" stroke="#fff4c8" stroke-width="4" opacity="0.55"/>
+      <circle cx="300" cy="390" r="112" fill="none" stroke="#fff4c8" stroke-width="3" opacity="0.35"/>
+    </g>
+  </g>
+
+  <!-- ==================== 云层与远景 ==================== -->
+  <g id="background-clouds">
+    <g fill="url(#cloudGrad)" opacity="0.94">
+      <path d="M -30 640 C -30 590 20 565 64 580 C 86 522 168 508 212 548 C 260 502 350 520 370 572 C 424 558 478 588 478 634 C 478 660 452 676 416 676 L 34 676 C 0 676 -30 664 -30 640 Z"/>
+      <path d="M 1400 596 C 1400 552 1444 532 1482 544 C 1502 494 1572 482 1612 518 C 1654 478 1734 494 1752 542 C 1802 530 1850 558 1850 600 C 1850 624 1826 638 1794 638 L 1458 638 C 1424 638 1400 622 1400 596 Z" opacity="0.84"/>
+    </g>
+    <g fill="#ffeeda" opacity="0.42">
+      <path d="M 1290 742 C 1290 710 1322 692 1352 702 C 1368 664 1424 652 1456 682 C 1492 650 1556 664 1570 704 C 1612 690 1656 714 1656 744 C 1656 764 1636 776 1610 776 L 1336 776 C 1310 776 1290 762 1290 742 Z"/>
+      <path d="M 48 852 C 48 822 80 806 108 814 C 124 780 178 770 206 798 C 240 768 300 782 314 818 C 352 806 392 828 392 856 C 392 874 374 886 350 886 L 92 886 C 66 886 48 872 48 852 Z" opacity="0.9"/>
+    </g>
+    <g id="cloud-sea">
+      <path d="M 0 1330 C 150 1270 300 1290 430 1330 C 600 1380 760 1320 950 1300 C 1150 1280 1330 1310 1480 1360 C 1620 1405 1730 1370 1800 1340 L 1800 1760 L 0 1760 Z" fill="#ffd9ae" opacity="0.46"/>
+      <path d="M 0 1430 C 190 1370 360 1400 520 1440 C 720 1490 900 1420 1120 1400 C 1340 1380 1540 1430 1800 1390 L 1800 1780 L 0 1780 Z" fill="#ffe8c9" opacity="0.68"/>
+      <path d="M 0 1550 C 240 1500 430 1530 640 1560 C 900 1600 1160 1520 1400 1510 C 1580 1502 1710 1530 1800 1510 L 1800 1800 L 0 1800 Z" fill="#fff4e2" opacity="0.82"/>
+      <g fill="none" stroke="#e3a57d" stroke-width="5" stroke-linecap="round" opacity="0.55">
+        <path d="M 90 1360 C 170 1330 250 1338 315 1364 C 356 1380 392 1376 426 1362"/>
+        <path d="M 1370 1400 C 1460 1374 1550 1386 1620 1418 C 1660 1436 1700 1434 1742 1420"/>
+        <path d="M 690 1520 C 760 1496 840 1500 904 1526"/>
+      </g>
+    </g>
+
+    <g id="wind-lines" fill="none" stroke="#fff4dc" stroke-linecap="round" opacity="0.55">
+      <path d="M 620 420 C 700 390 790 394 850 430" stroke-width="6"/>
+      <path d="M 700 300 C 760 282 820 286 866 310" stroke-width="4"/>
+      <path d="M 1320 420 C 1410 392 1500 402 1560 440" stroke-width="5"/>
+      <path d="M 1280 840 C 1340 812 1410 812 1460 834" stroke-width="5"/>
+      <path d="M 40 760 C 100 730 180 738 230 774" stroke-width="6"/>
+      <path d="M 1390 250 C 1450 232 1510 238 1556 266" stroke-width="4"/>
+    </g>
+  </g>
+
+  <!-- ==================== 大型飞机 ==================== -->
+  <g id="airplane">
+    <g id="airplane-tail">
+      <path d="M 190 1190 L 92 1158 C 78 1152 82 1134 102 1134 L 282 1144 L 360 1170 Z" fill="#2a8595" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+      <path d="M 132 1150 L 268 1156" stroke="#ffd166" stroke-width="5" stroke-linecap="round"/>
+      <path d="M 285 1150 C 270 1045 292 938 360 876 C 392 848 438 860 462 906 C 492 965 520 1050 548 1110 L 450 1146 Z" fill="url(#coralGrad)" stroke="#14233c" stroke-width="9" stroke-linejoin="round"/>
+      <path d="M 330 892 C 360 866 396 872 422 906 C 448 942 472 1012 492 1072" fill="none" stroke="#ffd166" stroke-width="8" stroke-linecap="round" opacity="0.95"/>
+      <path d="M 362 1014 C 362 988 392 980 406 998 C 416 968 460 972 460 1004 C 484 996 504 1020 486 1036 L 380 1038 C 362 1034 356 1024 362 1014 Z" fill="#fff0c4"/>
+      <path d="M 388 1072 C 414 1062 444 1064 468 1078" fill="none" stroke="#fff0c4" stroke-width="6" stroke-linecap="round"/>
+      <path d="M 366 1096 C 392 1088 420 1090 442 1100" fill="none" stroke="#fff0c4" stroke-width="5" stroke-linecap="round" opacity="0.8"/>
+      <circle cx="355" cy="900" r="9" fill="#ffe6a8" stroke="#14233c" stroke-width="4"/>
+    </g>
+
+    <g id="airplane-fuselage">
+      <path d="M 190 1200 C 230 1140 320 1118 440 1108 C 720 1085 1000 1060 1260 1018 C 1460 986 1645 985 1738 1040 C 1790 1072 1805 1132 1768 1186 C 1720 1250 1590 1280 1410 1298 L 560 1418 C 420 1438 260 1410 195 1340 C 172 1302 170 1240 190 1200 Z" fill="url(#planeBodyGrad)" stroke="#14233c" stroke-width="9" stroke-linejoin="round"/>
+      <g id="airplane-livery">
+        <path d="M 193 1296 C 430 1360 1000 1272 1432 1188 C 1580 1158 1700 1150 1778 1160 L 1768 1186 C 1720 1250 1590 1280 1410 1298 L 560 1418 C 420 1438 260 1410 195 1340 C 184 1322 184 1306 193 1296 Z" fill="url(#tealGrad)" stroke="#14233c" stroke-width="5" stroke-linejoin="round"/>
+        <path d="M 198 1270 C 430 1330 1000 1248 1430 1166 C 1560 1138 1650 1130 1724 1132 L 1746 1152 C 1660 1148 1570 1158 1432 1188 C 1000 1272 430 1360 193 1296 Z" fill="url(#goldGrad)" stroke="#14233c" stroke-width="4" stroke-linejoin="round"/>
+        <path d="M 200 1252 C 440 1312 1000 1232 1432 1150 C 1560 1124 1640 1120 1712 1122 L 1724 1132 C 1650 1130 1560 1138 1430 1166 C 1000 1248 430 1330 198 1270 Z" fill="#e85d4a" stroke="#14233c" stroke-width="4" stroke-linejoin="round"/>
+        <path d="M 216 1326 C 500 1372 1000 1290 1410 1212" fill="none" stroke="#fff4d6" stroke-width="5" opacity="0.7" stroke-linecap="round"/>
+        <path d="M 232 1168 C 560 1108 1100 1058 1500 1008" fill="none" stroke="#ffffff" stroke-width="12" opacity="0.42" stroke-linecap="round"/>
+        <path d="M 260 1360 C 560 1390 1000 1330 1400 1284" fill="none" stroke="#0b3a47" stroke-width="18" opacity="0.25" stroke-linecap="round"/>
+        <g fill="#fff1cd" opacity="0.9">
+          <circle cx="360" cy="1322" r="5"/><circle cx="560" cy="1352" r="5"/><circle cx="760" cy="1332" r="5"/>
+          <circle cx="960" cy="1308" r="5"/><circle cx="1180" cy="1276" r="5"/><circle cx="1400" cy="1248" r="5"/>
+          <circle cx="1560" cy="1228" r="5"/>
+        </g>
+      </g>
+
+      <g id="airplane-door">
+        <rect x="400" y="1138" width="58" height="90" rx="16" fill="#2d8695" fill-opacity="0.35" stroke="#14233c" stroke-width="5"/>
+        <rect x="416" y="1152" width="26" height="30" rx="9" fill="url(#windowGrad)" stroke="#ffe9bd" stroke-width="3"/>
+        <circle cx="413" cy="1208" r="4" fill="#14233c"/>
+      </g>
+
+      <g id="airplane-windows">
+        <rect x="482" y="1137" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="542" y="1131" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="602" y="1125" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="662" y="1119" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="722" y="1113" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="782" y="1107" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="842" y="1101" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="902" y="1095" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="962" y="1089" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="1022" y="1083" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="1082" y="1077" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="1142" y="1071" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="1202" y="1065" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="1262" y="1059" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <rect x="1322" y="1053" width="36" height="42" rx="13" fill="url(#windowGrad)" stroke="#ffeac2" stroke-width="3"/>
+        <g fill="#dff4ff" opacity="0.6">
+          <path d="M 488 1150 L 500 1142 L 502 1148 L 492 1156 Z"/>
+          <path d="M 608 1138 L 620 1130 L 622 1136 L 612 1144 Z"/>
+          <path d="M 728 1126 L 740 1118 L 742 1124 L 732 1132 Z"/>
+          <path d="M 848 1114 L 860 1106 L 862 1112 L 852 1120 Z"/>
+          <path d="M 968 1102 L 980 1094 L 982 1100 L 972 1108 Z"/>
+          <path d="M 1088 1090 L 1100 1082 L 1102 1088 L 1092 1096 Z"/>
+          <path d="M 1208 1078 L 1220 1070 L 1222 1076 L 1212 1084 Z"/>
+          <path d="M 1328 1066 L 1340 1058 L 1342 1064 L 1332 1072 Z"/>
+        </g>
+      </g>
+
+      <text x="1578" y="1230" font-family="'Arial Black','Microsoft YaHei',sans-serif" font-size="30" font-weight="800" fill="#14344a" letter-spacing="2" transform="rotate(-6 1578 1230)">B-721</text>
+    </g>
+
+    <g id="airplane-engines">
+      <g id="engine-far">
+        <path d="M 420 1288 L 500 1330 L 494 1378 L 406 1338 Z" fill="#ead4b0" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 350 1380 C 350 1360 395 1352 485 1354 L 575 1364 C 615 1370 635 1392 632 1420 C 630 1446 600 1460 550 1464 L 365 1470 C 345 1452 342 1410 350 1380 Z" fill="url(#engineGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 410 1354 L 442 1354 L 450 1467 L 416 1468 Z" fill="#e85d4a" opacity="0.92"/>
+        <path d="M 360 1440 C 430 1450 520 1448 602 1424 L 590 1454 C 520 1470 430 1474 365 1470 Z" fill="#1f6b7a" opacity="0.9"/>
+        <ellipse cx="606" cy="1416" rx="23" ry="48" fill="#0e2239" stroke="#f6e7c8" stroke-width="8"/>
+        <ellipse cx="610" cy="1416" rx="13" ry="35" fill="#1b3d5b"/>
+        <ellipse cx="614" cy="1416" rx="5" ry="16" fill="#f2b84b"/>
+      </g>
+      <g id="engine-near">
+        <path d="M 1118 1236 L 1212 1278 L 1210 1332 L 1092 1282 Z" fill="#ead4b0" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 980 1320 C 980 1292 1040 1280 1170 1282 L 1300 1296 C 1362 1304 1395 1338 1390 1378 C 1385 1420 1340 1442 1270 1448 L 1000 1458 C 972 1430 964 1370 980 1320 Z" fill="url(#engineGrad)" stroke="#14233c" stroke-width="9" stroke-linejoin="round"/>
+        <path d="M 1082 1285 L 1124 1284 L 1132 1452 L 1090 1455 Z" fill="#e85d4a" opacity="0.94"/>
+        <path d="M 996 1408 C 1100 1420 1252 1412 1376 1380 L 1362 1420 C 1240 1450 1100 1458 998 1452 Z" fill="#1f6b7a" opacity="0.92"/>
+        <path d="M 1004 1330 C 1090 1312 1190 1312 1274 1326" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" opacity="0.55"/>
+        <ellipse cx="1362" cy="1376" rx="36" ry="76" fill="#0e2239" stroke="#f6e7c8" stroke-width="11"/>
+        <ellipse cx="1365" cy="1376" rx="23" ry="58" fill="#183a58"/>
+        <g stroke="#8fbdd6" stroke-width="4" stroke-linecap="round" opacity="0.85">
+          <line x1="1368" y1="1376" x2="1344" y2="1332"/>
+          <line x1="1368" y1="1376" x2="1340" y2="1354"/>
+          <line x1="1368" y1="1376" x2="1340" y2="1398"/>
+          <line x1="1368" y1="1376" x2="1344" y2="1420"/>
+          <line x1="1368" y1="1376" x2="1378" y2="1318"/>
+          <line x1="1368" y1="1376" x2="1378" y2="1434"/>
+        </g>
+        <ellipse cx="1374" cy="1376" rx="9" ry="25" fill="#f2b84b" stroke="#14233c" stroke-width="4"/>
+        <g fill="#8a6d4f">
+          <circle cx="1040" cy="1312" r="4"/><circle cx="1140" cy="1306" r="4"/><circle cx="1230" cy="1312" r="4"/>
+        </g>
+      </g>
+    </g>
+
+    <g id="airplane-wing">
+      <path d="M 1430 1140 C 1320 1118 1190 1120 1090 1150 C 1040 1165 1015 1185 995 1204 L 420 1204 C 300 1204 230 1218 160 1258 C 190 1310 290 1338 430 1336 L 960 1288 L 1270 1248 C 1350 1235 1405 1198 1435 1150 Z" fill="url(#wingGrad)"/>
+      <path d="M 160 1258 C 196 1236 260 1218 336 1206 L 366 1222 C 304 1260 290 1298 308 1326 C 244 1324 190 1298 160 1258 Z" fill="#e85d4a" opacity="0.92"/>
+      <path d="M 366 1206 L 392 1204 L 404 1326 L 380 1330 Z" fill="#ffd166" opacity="0.95"/>
+      <path d="M 560 1306 L 980 1258 L 1280 1220 L 1416 1154" fill="none" stroke="#0e4454" stroke-width="10" opacity="0.5" stroke-linecap="round"/>
+      <path d="M 1010 1190 L 962 1274" fill="none" stroke="#0e4454" stroke-width="6" opacity="0.55" stroke-linecap="round"/>
+      <path d="M 1160 1156 L 1124 1252" fill="none" stroke="#0e4454" stroke-width="6" opacity="0.55" stroke-linecap="round"/>
+      <path d="M 1300 1142 L 1274 1236" fill="none" stroke="#0e4454" stroke-width="6" opacity="0.55" stroke-linecap="round"/>
+      <path d="M 1430 1140 C 1320 1118 1190 1120 1090 1150 C 1040 1165 1015 1185 995 1204 L 420 1204 C 300 1204 230 1218 160 1258" fill="none" stroke="#ffe3a1" stroke-width="12" stroke-linecap="round"/>
+      <path d="M 1430 1140 C 1320 1118 1190 1120 1090 1150 C 1040 1165 1015 1185 995 1204 L 420 1204 C 300 1204 230 1218 160 1258" fill="none" stroke="#fff9e8" stroke-width="5" stroke-linecap="round" opacity="0.9"/>
+      <g fill="#fff0c9" opacity="0.85">
+        <circle cx="1210" cy="1140" r="5"/><circle cx="1110" cy="1172" r="5"/><circle cx="1030" cy="1196" r="5"/>
+        <circle cx="880" cy="1220" r="5"/><circle cx="730" cy="1222" r="5"/><circle cx="580" cy="1224" r="5"/>
+        <circle cx="430" cy="1228" r="5"/><circle cx="310" cy="1240" r="5"/>
+      </g>
+      <g id="wing-roundel">
+        <circle cx="1320" cy="1206" r="40" fill="#ffd166" stroke="#14233c" stroke-width="7"/>
+        <circle cx="1320" cy="1206" r="29" fill="#e85d4a"/>
+        <path d="M 1320 1182 L 1327 1199 L 1345 1200 L 1331 1212 L 1335 1230 L 1320 1220 L 1305 1230 L 1309 1212 L 1295 1200 L 1313 1199 Z" fill="#fff6dd"/>
+      </g>
+      <path d="M 1430 1140 C 1320 1118 1190 1120 1090 1150 C 1040 1165 1015 1185 995 1204 L 420 1204 C 300 1204 230 1218 160 1258 C 190 1310 290 1338 430 1336 L 960 1288 L 1270 1248 C 1350 1235 1405 1198 1435 1150 Z" fill="none" stroke="#14233c" stroke-width="9" stroke-linejoin="round"/>
+      <path d="M 160 1258 C 138 1220 128 1180 140 1148 C 148 1130 172 1132 182 1152 C 198 1184 204 1220 208 1248 Z" fill="url(#coralGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+      <path d="M 160 1236 C 150 1205 148 1176 156 1156" fill="none" stroke="#ffe6a8" stroke-width="5" stroke-linecap="round" opacity="0.9"/>
+    </g>
+  </g>
+
+  <!-- ==================== 驾驶舱与孙悟空 ==================== -->
+  <g id="cockpit-wukong">
+    <path d="M 1385 1128 C 1360 1020 1400 912 1495 880 C 1598 846 1732 876 1758 984 C 1772 1042 1756 1118 1710 1150 C 1638 1180 1470 1176 1385 1128 Z" fill="url(#cockpitGrad)" stroke="#14233c" stroke-width="10" stroke-linejoin="round"/>
+      <path d="M 1402 1125 C 1420 1085 1490 1055 1570 1048 C 1650 1044 1705 1062 1738 1104 L 1708 1146 C 1638 1172 1470 1170 1394 1125 Z" fill="#0a1a2e" opacity="0.5"/>
+      <g id="wukong-staff">
+        <line x1="1464" y1="1132" x2="1682" y2="908" stroke="#14233c" stroke-width="22" stroke-linecap="round"/>
+        <line x1="1464" y1="1132" x2="1682" y2="908" stroke="#e9a93a" stroke-width="13" stroke-linecap="round"/>
+        <line x1="1464" y1="1132" x2="1682" y2="908" stroke="#ffe6a0" stroke-width="4" stroke-linecap="round" opacity="0.8"/>
+        <line x1="1482" y1="1113" x2="1496" y2="1098" stroke="#c63f3f" stroke-width="15"/>
+        <line x1="1654" y1="940" x2="1666" y2="926" stroke="#c63f3f" stroke-width="15"/>
+      </g>
+
+      <g id="wukong-body">
+        <path d="M 1506 1150 C 1502 1086 1524 1042 1560 1030 L 1602 1030 C 1642 1044 1662 1086 1662 1150 Z" fill="#d94b3f" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 1532 1045 C 1544 1070 1548 1104 1542 1148" fill="none" stroke="#ffd166" stroke-width="8" stroke-linecap="round"/>
+        <path d="M 1624 1048 C 1614 1074 1612 1106 1618 1148" fill="none" stroke="#ffd166" stroke-width="8" stroke-linecap="round"/>
+        <path d="M 1516 1120 C 1550 1144 1614 1144 1650 1118" fill="none" stroke="#ffd166" stroke-width="6" opacity="0.9"/>
+        <circle cx="1582" cy="1084" r="26" fill="#f2b84b" stroke="#14233c" stroke-width="6"/>
+        <circle cx="1582" cy="1084" r="15" fill="#1f7a8c" stroke="#14233c" stroke-width="4"/>
+        <path d="M 1574 1084 C 1578 1076 1588 1078 1590 1086" fill="none" stroke="#ffe6a8" stroke-width="3" stroke-linecap="round"/>
+
+        <ellipse cx="1508" cy="1050" rx="28" ry="22" fill="#f2b84b" stroke="#14233c" stroke-width="6" transform="rotate(-18 1508 1050)"/>
+        <ellipse cx="1644" cy="1056" rx="28" ry="22" fill="#f2b84b" stroke="#14233c" stroke-width="6" transform="rotate(18 1644 1056)"/>
+        <path d="M 1488 1046 C 1496 1038 1514 1036 1528 1044" fill="none" stroke="#fff0c0" stroke-width="4" stroke-linecap="round"/>
+        <path d="M 1624 1050 C 1640 1044 1656 1048 1664 1058" fill="none" stroke="#fff0c0" stroke-width="4" stroke-linecap="round"/>
+
+        <ellipse cx="1578" cy="1028" rx="30" ry="17" fill="#8c4d2d" stroke="#14233c" stroke-width="5"/>
+
+        <g id="wukong-head">
+          <circle cx="1577" cy="974" r="56" fill="#8b4a2b" stroke="#14233c" stroke-width="7"/>
+          <path d="M 1532 948 C 1520 930 1536 914 1550 928 C 1564 914 1584 912 1598 926 C 1612 912 1634 924 1622 948 Z" fill="#8b4a2b" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+          <circle cx="1521" cy="980" r="19" fill="#8b4a2b" stroke="#14233c" stroke-width="6"/>
+          <circle cx="1523" cy="982" r="10" fill="#e9a97b"/>
+          <circle cx="1634" cy="980" r="19" fill="#8b4a2b" stroke="#14233c" stroke-width="6"/>
+          <circle cx="1632" cy="982" r="10" fill="#e9a97b"/>
+          <path d="M 1528 966 C 1530 932 1560 926 1578 944 C 1598 926 1630 934 1632 970 C 1636 1006 1610 1030 1578 1030 C 1548 1030 1525 1006 1528 966 Z" fill="#f6c99b" stroke="#14233c" stroke-width="5"/>
+          <path d="M 1540 966 C 1552 952 1570 960 1576 979 C 1564 971 1552 968 1540 966 Z" fill="#e0605f" opacity="0.8"/>
+          <path d="M 1618 966 C 1606 952 1588 960 1582 979 C 1594 971 1606 968 1618 966 Z" fill="#e0605f" opacity="0.8"/>
+          <ellipse cx="1562" cy="978" rx="12" ry="10" fill="#ffffff" stroke="#14233c" stroke-width="3"/>
+          <ellipse cx="1605" cy="978" rx="12" ry="10" fill="#ffffff" stroke="#14233c" stroke-width="3"/>
+          <circle cx="1567" cy="978" r="6" fill="#14233c"/>
+          <circle cx="1610" cy="978" r="6" fill="#14233c"/>
+          <circle cx="1569" cy="976" r="2" fill="#ffffff"/>
+          <circle cx="1612" cy="976" r="2" fill="#ffffff"/>
+          <path d="M 1544 962 C 1552 952 1568 950 1578 958" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+          <path d="M 1624 962 C 1616 952 1600 950 1590 958" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+          <ellipse cx="1587" cy="1002" rx="29" ry="20" fill="#ffe2bd" stroke="#14233c" stroke-width="4"/>
+          <path d="M 1578 992 C 1583 988 1591 988 1596 992" fill="none" stroke="#14233c" stroke-width="4" stroke-linecap="round"/>
+          <path d="M 1568 1012 C 1580 1024 1600 1022 1610 1008" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+          <path d="M 1580 1018 C 1586 1026 1598 1026 1604 1018" fill="none" stroke="#c25a45" stroke-width="4" stroke-linecap="round"/>
+          <path d="M 1522 956 C 1542 944 1560 942 1578 950 C 1598 942 1616 944 1634 956" fill="none" stroke="#14233c" stroke-width="18" stroke-linecap="round"/>
+          <path d="M 1522 956 C 1542 944 1560 942 1578 950 C 1598 942 1616 944 1634 956" fill="none" stroke="url(#goldGrad)" stroke-width="12" stroke-linecap="round"/>
+          <path d="M 1578 946 C 1562 932 1580 914 1594 926 C 1604 936 1590 948 1582 938" fill="none" stroke="#14233c" stroke-width="12" stroke-linecap="round"/>
+          <path d="M 1578 946 C 1562 932 1580 914 1594 926 C 1604 936 1590 948 1582 938" fill="none" stroke="#ffd166" stroke-width="7" stroke-linecap="round"/>
+          <path d="M 1548 1010 C 1552 1022 1562 1026 1570 1022" fill="none" stroke="#c98c62" stroke-width="3" stroke-linecap="round"/>
+          <path d="M 1610 1010 C 1606 1022 1596 1026 1588 1022" fill="none" stroke="#c98c62" stroke-width="3" stroke-linecap="round"/>
+        </g>
+
+        <g id="wukong-arms">
+          <path d="M 1512 1044 C 1496 1060 1492 1080 1500 1098 L 1526 1088 C 1522 1070 1526 1056 1536 1044 Z" fill="#d94b3f" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+          <circle cx="1502" cy="1080" r="15" fill="#f6c99b" stroke="#14233c" stroke-width="5"/>
+          <path d="M 1638 1050 C 1662 1062 1672 1084 1666 1100 L 1642 1092 C 1646 1080 1638 1068 1626 1062 Z" fill="#d94b3f" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+          <circle cx="1646" cy="1090" r="16" fill="#f6c99b" stroke="#14233c" stroke-width="5"/>
+          <path d="M 1638 1088 C 1644 1086 1652 1088 1656 1094" fill="none" stroke="#14233c" stroke-width="3" stroke-linecap="round"/>
+        </g>
+
+        <g id="cockpit-yoke">
+          <line x1="1642" y1="1154" x2="1642" y2="1092" stroke="#14233c" stroke-width="18" stroke-linecap="round"/>
+          <line x1="1642" y1="1154" x2="1642" y2="1092" stroke="#d7e3ef" stroke-width="8" stroke-linecap="round"/>
+          <path d="M 1610 1080 C 1610 1064 1674 1064 1674 1080" fill="none" stroke="#14233c" stroke-width="20" stroke-linecap="round"/>
+          <path d="M 1610 1080 C 1610 1064 1674 1064 1674 1080" fill="none" stroke="#f2b84b" stroke-width="10" stroke-linecap="round"/>
+          <circle cx="1642" cy="1072" r="9" fill="#1f7a8c" stroke="#14233c" stroke-width="4"/>
+          <path d="M 1502 1098 C 1508 1092 1516 1092 1522 1098" fill="none" stroke="#8a5a36" stroke-width="10" stroke-linecap="round"/>
+          <circle cx="1500" cy="1084" r="8" fill="#e85d4a" stroke="#14233c" stroke-width="4"/>
+        </g>
+
+        <g id="cockpit-panel">
+          <path d="M 1488 1138 C 1488 1124 1500 1118 1520 1120 L 1678 1124 C 1694 1128 1696 1142 1682 1148 L 1498 1148 C 1490 1148 1488 1144 1488 1138 Z" fill="#0b1a2c" stroke="#f2b84b" stroke-width="4"/>
+          <circle cx="1524" cy="1135" r="9" fill="#2a94a3" stroke="#fff0c4" stroke-width="2"/>
+          <circle cx="1556" cy="1137" r="9" fill="#f2b84b" stroke="#fff0c4" stroke-width="2"/>
+          <circle cx="1588" cy="1139" r="9" fill="#e85d4a" stroke="#fff0c4" stroke-width="2"/>
+          <rect x="1608" y="1133" width="42" height="11" rx="5" fill="#2a94a3" stroke="#fff0c4" stroke-width="2"/>
+        </g>
+      </g>
+
+      <g id="canopy-glass">
+        <path d="M 1385 1128 C 1360 1020 1400 912 1495 880 C 1598 846 1732 876 1758 984 C 1772 1042 1756 1118 1710 1150 C 1638 1180 1470 1176 1385 1128 Z" fill="url(#glassGrad)"/>
+        <path d="M 1424 1006 C 1446 938 1506 902 1576 892" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" opacity="0.55"/>
+        <path d="M 1694 930 C 1722 956 1736 990 1740 1024" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round" opacity="0.38"/>
+        <path d="M 1432 1074 C 1452 1110 1488 1134 1530 1148" fill="none" stroke="#cdeafa" stroke-width="8" stroke-linecap="round" opacity="0.35"/>
+      </g>
+
+      <path d="M 1476 902 C 1462 980 1462 1060 1484 1136" fill="none" stroke="#14233c" stroke-width="20" stroke-linecap="round"/>
+      <path d="M 1476 902 C 1462 980 1462 1060 1484 1136" fill="none" stroke="#f8e7c2" stroke-width="11" stroke-linecap="round"/>
+      <path d="M 1385 1128 C 1360 1020 1400 912 1495 880 C 1598 846 1732 876 1758 984 C 1772 1042 1756 1118 1710 1150 C 1638 1180 1470 1176 1385 1128 Z" fill="none" stroke="#f8e7c2" stroke-width="11" stroke-linejoin="round"/>
+      <path d="M 1385 1128 C 1360 1020 1400 912 1495 880 C 1598 846 1732 876 1758 984 C 1772 1042 1756 1118 1710 1150 C 1638 1180 1470 1176 1385 1128 Z" fill="none" stroke="#14233c" stroke-width="3" stroke-linejoin="round" opacity="0.85"/>
+      <g fill="#f2b84b" stroke="#14233c" stroke-width="2">
+        <circle cx="1416" cy="1030" r="5"/><circle cx="1432" cy="962" r="5"/><circle cx="1492" cy="904" r="5"/>
+        <circle cx="1628" cy="866" r="5"/><circle cx="1712" cy="918" r="5"/><circle cx="1744" cy="1010" r="5"/>
+        <circle cx="1736" cy="1096" r="5"/><circle cx="1425" cy="1120" r="5"/>
+      </g>
+  </g>
+
+  <!-- ==================== 角色集群：鹈鹕、自行车、北极熊、秦始皇 ==================== -->
+  <g id="character-cluster">
+
+    <!-- 鹈鹕双翅 -->
+    <g id="pelican-wings">
+      <g id="pelican-wing-left">
+        <path d="M 765 880 C 690 850 610 795 550 725 C 505 670 475 610 438 566 C 414 538 368 544 362 576 C 357 604 373 632 390 654 C 352 632 311 636 305 668 C 300 699 334 724 366 735 C 330 730 298 748 303 778 C 309 808 350 812 386 797 C 424 782 446 756 454 730 C 502 776 562 824 632 852 C 680 870 724 880 765 884 Z" fill="url(#featherGrad)" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 752 879 C 690 852 630 820 578 776 C 540 744 500 696 466 648 L 454 730 C 502 776 562 824 632 852 C 680 870 724 880 760 884 Z" fill="#a8cfe6" opacity="0.55"/>
+        <g fill="none" stroke="#6f9fba" stroke-width="5" stroke-linecap="round">
+          <path d="M 745 874 C 660 838 580 770 520 690 C 482 638 460 598 438 576"/>
+          <path d="M 704 866 C 622 828 546 760 492 684 C 462 642 442 616 424 600"/>
+          <path d="M 636 846 C 566 804 510 744 472 684 C 450 650 432 628 414 614"/>
+          <path d="M 389 655 C 360 680 338 710 366 735"/>
+          <path d="M 366 736 C 342 760 330 786 356 798"/>
+          <path d="M 454 731 C 476 762 500 786 530 804"/>
+        </g>
+        <g fill="none" stroke="#6f9fba" stroke-width="4" stroke-linecap="round">
+          <path d="M 380 604 C 372 620 372 638 380 650"/>
+          <path d="M 330 688 C 326 704 332 720 344 728"/>
+          <path d="M 328 766 C 330 782 340 794 354 798"/>
+          <path d="M 600 816 C 618 808 640 816 650 834"/>
+          <path d="M 660 844 C 676 838 694 846 702 860"/>
+        </g>
+        <path d="M 730 856 C 660 824 592 768 540 700" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" opacity="0.85"/>
+        <path d="M 680 838 C 616 802 560 748 516 686" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
+        <path d="M 392 612 C 386 622 384 634 386 644" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" opacity="0.9"/>
+        <path d="M 346 696 C 342 706 344 716 350 722" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" opacity="0.9"/>
+      </g>
+
+      <g id="pelican-wing-right">
+        <path d="M 875 880 C 950 850 1035 795 1095 728 C 1142 674 1175 615 1212 572 C 1236 546 1282 554 1288 586 C 1293 614 1277 642 1260 664 C 1298 644 1339 650 1344 682 C 1348 713 1314 737 1282 748 C 1318 743 1350 762 1344 792 C 1338 822 1298 825 1262 810 C 1224 794 1202 768 1194 742 C 1146 790 1086 838 1016 864 C 968 882 920 890 875 892 Z" fill="url(#featherGrad)" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 888 879 C 950 852 1010 820 1062 776 C 1100 744 1140 696 1174 648 L 1194 742 C 1146 790 1086 838 1016 864 C 968 882 920 890 878 890 Z" fill="#a8cfe6" opacity="0.55"/>
+        <g fill="none" stroke="#6f9fba" stroke-width="5" stroke-linecap="round">
+          <path d="M 890 872 C 972 838 1052 770 1112 690 C 1150 638 1172 598 1194 578"/>
+          <path d="M 932 866 C 1012 828 1088 760 1142 684 C 1172 642 1190 616 1208 600"/>
+          <path d="M 1000 846 C 1070 804 1126 744 1164 684 C 1186 650 1204 628 1220 614"/>
+          <path d="M 1260 665 C 1288 690 1310 718 1282 746"/>
+          <path d="M 1282 748 C 1308 770 1320 794 1294 806"/>
+          <path d="M 1194 743 C 1172 772 1148 794 1118 812"/>
+        </g>
+        <g fill="none" stroke="#6f9fba" stroke-width="4" stroke-linecap="round">
+          <path d="M 1268 600 C 1276 614 1276 632 1268 646"/>
+          <path d="M 1310 686 C 1316 702 1312 718 1300 728"/>
+          <path d="M 1312 766 C 1310 782 1300 794 1286 800"/>
+          <path d="M 1040 816 C 1022 808 1000 816 990 834"/>
+          <path d="M 980 844 C 964 838 946 846 938 860"/>
+        </g>
+        <path d="M 910 856 C 980 824 1048 768 1100 700" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" opacity="0.85"/>
+        <path d="M 960 838 C 1024 802 1080 748 1124 686" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
+        <path d="M 1258 612 C 1264 622 1266 634 1264 644" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" opacity="0.9"/>
+        <path d="M 1296 696 C 1300 706 1298 716 1292 724" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" opacity="0.9"/>
+      </g>
+    </g>
+
+    <!-- 双翅托举的云纹雪板 -->
+    <g id="cradle-slab">
+      <path d="M 468 614 C 560 604 720 606 850 608 C 980 610 1120 606 1232 614 C 1250 618 1258 634 1250 650 C 1244 662 1224 668 1196 668 L 506 668 C 478 668 458 660 452 644 C 446 628 452 618 468 614 Z" fill="url(#woodGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+      <path d="M 462 612 C 580 602 740 604 850 606 C 1000 608 1130 602 1238 612 C 1246 620 1242 632 1228 636 C 1100 644 620 644 478 636 C 460 632 454 620 462 612 Z" fill="#f8fdff" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+      <path d="M 490 624 C 600 614 700 618 790 618 C 890 618 1010 612 1120 616" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
+      <path d="M 478 646 C 640 656 1060 656 1226 646" fill="none" stroke="#f2b84b" stroke-width="5" stroke-linecap="round"/>
+      <g fill="none" stroke="#ffe2a6" stroke-width="4" stroke-linecap="round" opacity="0.9">
+        <path d="M 542 660 C 554 650 570 650 578 660 C 566 668 552 668 542 660 Z"/>
+        <path d="M 1154 660 C 1166 650 1182 650 1190 660 C 1178 668 1164 668 1154 660 Z"/>
+      </g>
+      <g fill="#f2b84b" stroke="#14233c" stroke-width="3">
+        <circle cx="500" cy="660" r="6"/><circle cx="568" cy="664" r="6"/><circle cx="1138" cy="664" r="6"/><circle cx="1204" cy="660" r="6"/>
+      </g>
+      <g id="wing-grip-left" fill="#fffdf7" stroke="#14233c" stroke-width="5" stroke-linejoin="round">
+        <path d="M 466 666 C 460 638 476 612 502 616 C 510 628 510 648 502 666 Z"/>
+        <path d="M 500 666 C 498 632 514 608 538 614 C 546 628 544 650 536 668 Z"/>
+        <path d="M 534 667 C 534 638 550 616 572 622 C 578 636 576 654 568 668 Z"/>
+      </g>
+      <g id="wing-grip-right" fill="#fffdf7" stroke="#14233c" stroke-width="5" stroke-linejoin="round">
+        <path d="M 1234 666 C 1240 638 1224 612 1198 616 C 1190 628 1190 648 1198 666 Z"/>
+        <path d="M 1200 666 C 1202 632 1186 608 1162 614 C 1154 628 1156 650 1164 668 Z"/>
+        <path d="M 1166 667 C 1166 638 1150 616 1128 622 C 1122 636 1124 654 1132 668 Z"/>
+      </g>
+    </g>
+
+    <!-- 北极熊 -->
+    <g id="polar-bear">
+      <g id="bear-tail">
+        <circle cx="660" cy="470" r="27" fill="url(#bearGrad)" stroke="#14233c" stroke-width="7"/>
+      </g>
+      <g id="bear-far-legs" fill="#cfe2ef" stroke="#14233c" stroke-width="7" stroke-linejoin="round">
+        <path d="M 744 500 L 804 500 L 806 588 C 806 604 744 610 730 596 C 724 588 734 576 748 572 Z"/>
+        <path d="M 964 490 L 1018 490 L 1024 582 C 1024 598 968 604 954 590 C 948 582 958 570 972 566 Z"/>
+        <path d="M 742 598 C 742 604 752 608 762 608 M 784 600 C 788 604 794 606 800 605" fill="none" stroke="#7ea7c2" stroke-width="4" stroke-linecap="round"/>
+      </g>
+      <g id="bear-body">
+        <path d="M 674 520 C 660 470 690 424 748 408 C 824 386 930 388 1010 412 C 1060 426 1100 456 1124 496 C 1138 522 1130 552 1104 566 C 1068 584 1004 578 944 566 C 852 550 766 554 710 566 C 686 566 676 548 674 520 Z" fill="url(#bearGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 700 538 C 820 570 982 574 1100 538 C 1040 588 790 588 700 538 Z" fill="#c9dfed" opacity="0.85"/>
+        <g fill="none" stroke="#a9c6d9" stroke-width="4" stroke-linecap="round" opacity="0.85">
+          <path d="M 740 452 C 770 438 802 432 836 432"/>
+          <path d="M 760 476 C 790 464 818 460 846 460"/>
+          <path d="M 1050 478 C 1070 490 1086 506 1094 524"/>
+          <path d="M 990 426 C 1012 434 1032 444 1048 456"/>
+        </g>
+      </g>
+      <g id="bear-near-legs">
+        <path d="M 654 500 C 642 536 636 572 634 596 C 632 612 700 616 728 604 C 738 596 728 582 710 580 C 720 550 730 520 734 492 Z" fill="url(#bearGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 1036 478 C 1034 514 1034 558 1030 592 C 1028 612 1100 614 1122 600 C 1130 592 1120 580 1102 580 C 1100 550 1104 514 1114 478 Z" fill="url(#bearGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <g fill="none" stroke="#2a4058" stroke-width="4.5" stroke-linecap="round">
+          <path d="M 650 598 C 650 606 660 610 672 610"/>
+          <path d="M 692 602 C 698 606 706 608 714 606"/>
+          <path d="M 1046 596 C 1048 604 1058 610 1070 610"/>
+          <path d="M 1088 602 C 1094 606 1104 606 1112 602"/>
+        </g>
+        <path d="M 644 566 C 652 548 660 536 668 526" fill="none" stroke="#a9c6d9" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 1088 540 C 1094 522 1098 508 1102 496" fill="none" stroke="#a9c6d9" stroke-width="5" stroke-linecap="round"/>
+      </g>
+      <g id="bear-head">
+        <path d="M 1082 442 C 1122 424 1176 430 1206 452 L 1206 528 C 1168 552 1112 542 1088 510 Z" fill="url(#bearGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <ellipse cx="1198" cy="466" rx="74" ry="64" fill="url(#bearGrad)" stroke="#14233c" stroke-width="8"/>
+        <circle cx="1146" cy="414" r="24" fill="#ffffff" stroke="#14233c" stroke-width="7"/>
+        <circle cx="1148" cy="417" r="11" fill="#b9d6e8"/>
+        <path d="M 1244 458 C 1282 458 1312 472 1330 490 C 1348 510 1336 536 1308 542 C 1276 548 1234 534 1216 512 Z" fill="#fff9ef" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <ellipse cx="1330" cy="500" rx="18" ry="13" fill="#16243a" stroke="#14233c" stroke-width="4" transform="rotate(12 1330 500)"/>
+        <ellipse cx="1334" cy="496" rx="6" ry="3" fill="#8fb4cb" transform="rotate(12 1334 496)"/>
+        <path d="M 1306 532 C 1274 546 1242 534 1222 514" fill="none" stroke="#14233c" stroke-width="6" stroke-linecap="round"/>
+        <path d="M 1300 536 C 1308 542 1318 542 1324 538" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="1222" cy="450" r="9" fill="#14233c"/>
+        <circle cx="1225" cy="447" r="3" fill="#ffffff"/>
+        <path d="M 1204 434 C 1218 426 1238 430 1250 442" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+        <ellipse cx="1208" cy="492" rx="19" ry="11" fill="#ffb3a0" opacity="0.35"/>
+        <path d="M 1158 410 C 1164 400 1172 398 1180 404" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 1182 404 C 1188 394 1198 394 1204 402" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 1186 520 C 1198 536 1218 546 1238 548" fill="none" stroke="#a9c6d9" stroke-width="5" stroke-linecap="round"/>
+      </g>
+      <g id="bear-harness">
+        <path d="M 1100 518 C 1128 540 1168 552 1208 556" fill="none" stroke="#14233c" stroke-width="28" stroke-linecap="round"/>
+        <path d="M 1100 518 C 1128 540 1168 552 1208 556" fill="none" stroke="#d94b3f" stroke-width="18" stroke-linecap="round"/>
+        <g fill="#f2b84b" stroke="#14233c" stroke-width="3">
+          <circle cx="1122" cy="530" r="8"/><circle cx="1158" cy="544" r="8"/><circle cx="1194" cy="552" r="8"/>
+        </g>
+      </g>
+    </g>
+
+    <!-- 鞍垫与秦始皇 -->
+    <g id="qin-shihuang">
+      <g id="saddle-cloth">
+        <path d="M 770 430 C 784 386 924 378 990 416 L 1000 474 C 906 486 816 478 754 458 Z" fill="#b63640" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 786 430 C 800 398 914 390 972 422 L 978 458 C 902 468 826 462 776 448 Z" fill="none" stroke="#f2b84b" stroke-width="5"/>
+        <g fill="#f2b84b" stroke="#14233c" stroke-width="2">
+          <circle cx="804" cy="462" r="6"/><circle cx="846" cy="470" r="6"/><circle cx="892" cy="474" r="6"/><circle cx="940" cy="472" r="6"/>
+        </g>
+        <g fill="none" stroke="#f2b84b" stroke-width="3" stroke-linecap="round">
+          <path d="M 850 440 C 860 430 878 430 884 440 C 890 450 878 456 870 450"/>
+          <path d="M 902 440 C 912 430 930 430 936 440 C 942 450 930 456 922 450"/>
+        </g>
+      </g>
+
+      <g id="qin-leg">
+        <path d="M 846 392 C 866 376 898 380 920 402 C 940 424 958 462 954 494 C 952 514 924 520 912 504 C 900 486 894 464 878 450 C 862 436 840 420 846 392 Z" fill="#1d2740" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 888 458 C 906 470 920 488 924 504" fill="none" stroke="#f2b84b" stroke-width="4" stroke-linecap="round"/>
+        <path d="M 914 492 C 930 484 954 488 962 502 C 969 516 955 530 936 532 L 906 528 C 896 518 900 500 914 492 Z" fill="#141b2b" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 902 522 C 920 532 944 532 962 520" fill="none" stroke="#f2b84b" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 910 494 C 924 488 944 490 954 500" fill="none" stroke="#e85d4a" stroke-width="5" stroke-linecap="round"/>
+      </g>
+
+      <g id="qin-torso">
+        <path d="M 840 404 C 830 358 844 306 876 284 C 902 266 936 272 956 294 C 974 320 980 370 972 414 C 930 434 878 428 840 404 Z" fill="url(#robeGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 846 410 C 886 430 930 432 970 414" fill="none" stroke="#f2b84b" stroke-width="7" stroke-linecap="round"/>
+        <path d="M 848 400 C 886 418 932 420 972 402" fill="none" stroke="#e85d4a" stroke-width="9" stroke-linecap="round" opacity="0.9"/>
+        <circle cx="930" cy="404" r="11" fill="url(#goldGrad)" stroke="#14233c" stroke-width="4"/>
+        <path d="M 872 290 C 890 316 920 320 948 298" fill="none" stroke="#14233c" stroke-width="18" stroke-linecap="round"/>
+        <path d="M 872 290 C 890 316 920 320 948 298" fill="none" stroke="#d94b3f" stroke-width="11" stroke-linecap="round"/>
+        <path d="M 878 292 C 894 312 920 316 942 300" fill="none" stroke="#ffe7b0" stroke-width="3" stroke-linecap="round"/>
+        <g fill="none" stroke="#f2b84b" stroke-width="4.5" stroke-linecap="round">
+          <path d="M 882 350 C 886 332 910 326 922 342 C 932 356 916 372 902 362 C 892 354 898 340 910 342"/>
+          <path d="M 924 372 C 932 360 948 360 954 372 C 964 366 976 374 972 386"/>
+          <path d="M 866 376 C 872 366 884 364 892 372"/>
+          <path d="M 872 334 C 862 338 856 348 858 358"/>
+        </g>
+        <g fill="#ffe7b0">
+          <circle cx="856" cy="378" r="3.5"/><circle cx="944" cy="388" r="3.5"/><circle cx="914" cy="308" r="3"/>
+        </g>
+        <circle cx="916" cy="316" r="17" fill="#14233c" stroke="#f2b84b" stroke-width="4"/>
+        <path d="M 908 316 C 912 308 922 308 924 316 C 922 324 912 326 908 318" fill="none" stroke="#f2b84b" stroke-width="3" stroke-linecap="round"/>
+        <g id="jade-pendant">
+          <path d="M 866 414 L 866 432" stroke="#f2b84b" stroke-width="4" stroke-linecap="round"/>
+          <circle cx="866" cy="440" r="9" fill="#5cc8b0" stroke="#14233c" stroke-width="3"/>
+          <path d="M 862 450 L 858 470 M 866 450 L 866 472 M 870 450 L 874 470" stroke="#e85d4a" stroke-width="3" stroke-linecap="round"/>
+        </g>
+        <g id="qin-belt-screws">
+          <g transform="translate(968 428) rotate(-18)">
+            <rect x="-5" y="0" width="10" height="30" rx="4" fill="#d7e2ed" stroke="#14233c" stroke-width="4"/>
+            <path d="M -8 6 L 8 10 M -8 14 L 8 18 M -8 22 L 8 26" stroke="#6f8ba4" stroke-width="3"/>
+            <circle cx="0" cy="-4" r="12" fill="url(#goldGrad)" stroke="#14233c" stroke-width="4"/>
+            <path d="M 0 -10 L 0 2 M -6 -4 L 6 -4" stroke="#8a5a24" stroke-width="3"/>
+          </g>
+          <g transform="translate(990 422) rotate(20)">
+            <rect x="-4" y="0" width="8" height="24" rx="3" fill="#d7e2ed" stroke="#14233c" stroke-width="4"/>
+            <circle cx="0" cy="-4" r="10" fill="url(#goldGrad)" stroke="#14233c" stroke-width="4"/>
+          </g>
+        </g>
+      </g>
+
+      <g id="qin-left-arm">
+        <path d="M 856 300 C 884 314 916 330 942 340 L 940 362 C 908 360 872 348 844 330 Z" fill="#1c263e" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 936 338 L 934 363" stroke="#f2b84b" stroke-width="7" stroke-linecap="round"/>
+        <path d="M 856 300 C 870 286 892 286 908 296" fill="none" stroke="#f2b84b" stroke-width="5" stroke-linecap="round"/>
+      </g>
+
+      <g id="qin-head">
+        <path d="M 870 262 C 870 286 890 300 910 300 C 930 294 946 276 948 254 L 928 244 L 884 250 Z" fill="#e2ad7e" stroke="#14233c" stroke-width="6"/>
+        <path d="M 862 205 C 850 220 850 245 862 262 L 880 266 C 870 246 870 224 878 208 Z" fill="#1a2030" stroke="#14233c" stroke-width="5"/>
+        <path d="M 866 212 C 870 188 900 180 924 192 C 940 202 944 226 938 244 C 932 266 910 278 888 270 C 866 262 858 240 866 212 Z" fill="#f0c193" stroke="#14233c" stroke-width="6"/>
+        <ellipse cx="868" cy="232" rx="9" ry="13" fill="#e2ad7e" stroke="#14233c" stroke-width="4"/>
+        <path d="M 876 258 C 884 282 896 304 910 322 C 924 300 932 278 932 256 C 916 266 894 266 876 258 Z" fill="#1a2030" stroke="#14233c" stroke-width="5" stroke-linejoin="round"/>
+        <g fill="none" stroke="#5a6880" stroke-width="3" stroke-linecap="round">
+          <path d="M 887 268 C 894 284 902 298 910 308"/>
+          <path d="M 903 270 C 908 282 912 292 914 300"/>
+        </g>
+        <path d="M 902 220 C 914 214 930 214 938 220" fill="none" stroke="#14233c" stroke-width="7" stroke-linecap="round"/>
+        <ellipse cx="917" cy="227" rx="11" ry="8" fill="#ffffff" stroke="#14233c" stroke-width="3"/>
+        <circle cx="922" cy="227" r="5" fill="#14233c"/>
+        <circle cx="923" cy="225" r="1.8" fill="#ffffff"/>
+        <path d="M 906 214 C 916 206 930 208 940 216" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 934 224 C 944 228 950 236 948 246 C 944 250 936 248 930 244" fill="#e8b184" stroke="#14233c" stroke-width="5" stroke-linejoin="round"/>
+        <path d="M 928 252 C 916 250 902 248 890 252" fill="none" stroke="#1a2030" stroke-width="8" stroke-linecap="round"/>
+        <path d="M 934 248 C 944 246 954 252 956 260" fill="none" stroke="#1a2030" stroke-width="7" stroke-linecap="round"/>
+        <path d="M 906 262 C 916 266 926 264 932 258" fill="none" stroke="#c45d50" stroke-width="4" stroke-linecap="round"/>
+
+        <g id="qin-crown">
+          <path d="M 864 196 C 866 168 898 156 928 168 C 936 172 940 184 940 198 C 914 186 886 186 864 196 Z" fill="#151b2b" stroke="#14233c" stroke-width="5" stroke-linejoin="round"/>
+          <path d="M 864 192 C 886 180 914 180 940 190" fill="none" stroke="#f2b84b" stroke-width="7" stroke-linecap="round"/>
+          <polygon points="828,150 982,136 1002,160 846,176" fill="#161d2c" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+          <polygon points="842,155 976,144 988,157 854,169" fill="none" stroke="#f2b84b" stroke-width="4" stroke-linejoin="round"/>
+          <path d="M 900 148 C 892 136 912 128 922 138 C 930 146 918 154 912 146" fill="none" stroke="#f2b84b" stroke-width="5" stroke-linecap="round"/>
+          <g id="crown-beads-front">
+            <path d="M 988 158 L 992 236 M 994 156 L 999 242 M 1000 155 L 1005 232 M 978 148 L 982 224" fill="none" stroke="#c9953b" stroke-width="2.5"/>
+            <g stroke="#14233c" stroke-width="2">
+              <circle cx="988" cy="172" r="5" fill="#5cc8b0"/><circle cx="989" cy="188" r="5" fill="#e85d4a"/><circle cx="990" cy="204" r="5" fill="#f2b84b"/><circle cx="991" cy="220" r="5" fill="#fff4da"/><circle cx="992" cy="236" r="6" fill="#5cc8b0"/>
+              <circle cx="994" cy="170" r="5" fill="#fff4da"/><circle cx="995" cy="186" r="5" fill="#5cc8b0"/><circle cx="997" cy="202" r="5" fill="#e85d4a"/><circle cx="998" cy="218" r="5" fill="#f2b84b"/><circle cx="999" cy="236" r="6" fill="#e85d4a"/>
+              <circle cx="1000" cy="172" r="5" fill="#f2b84b"/><circle cx="1001" cy="188" r="5" fill="#fff4da"/><circle cx="1002" cy="204" r="5" fill="#5cc8b0"/><circle cx="1003" cy="220" r="5" fill="#e85d4a"/><circle cx="1004" cy="234" r="6" fill="#f2b84b"/>
+              <circle cx="978" cy="164" r="5" fill="#e85d4a"/><circle cx="979" cy="180" r="5" fill="#f2b84b"/><circle cx="980" cy="196" r="5" fill="#fff4da"/><circle cx="981" cy="212" r="5" fill="#5cc8b0"/><circle cx="982" cy="228" r="6" fill="#e85d4a"/>
+            </g>
+          </g>
+          <g id="crown-beads-back">
+            <path d="M 834 154 L 830 214 M 846 155 L 844 222 M 858 156 L 856 218" fill="none" stroke="#c9953b" stroke-width="2.5"/>
+            <g stroke="#14233c" stroke-width="2">
+              <circle cx="834" cy="168" r="5" fill="#fff4da"/><circle cx="833" cy="184" r="5" fill="#e85d4a"/><circle cx="832" cy="200" r="5" fill="#5cc8b0"/><circle cx="830" cy="214" r="6" fill="#f2b84b"/>
+              <circle cx="846" cy="168" r="5" fill="#e85d4a"/><circle cx="845" cy="184" r="5" fill="#f2b84b"/><circle cx="844" cy="200" r="5" fill="#fff4da"/><circle cx="844" cy="216" r="6" fill="#5cc8b0"/>
+              <circle cx="858" cy="168" r="5" fill="#f2b84b"/><circle cx="857" cy="184" r="5" fill="#5cc8b0"/><circle cx="856" cy="200" r="5" fill="#e85d4a"/><circle cx="856" cy="216" r="6" fill="#fff4da"/>
+            </g>
+          </g>
+        </g>
+      </g>
+
+      <g id="qin-right-arm">
+        <path d="M 944 296 C 970 294 998 306 1016 330 L 1040 348 L 1022 372 L 988 352 C 966 344 944 334 932 320 Z" fill="#1c263e" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 1016 340 L 1042 357" stroke="#f2b84b" stroke-width="8" stroke-linecap="round"/>
+        <path d="M 954 300 C 974 302 994 314 1006 330" fill="none" stroke="#f2b84b" stroke-width="4" stroke-linecap="round" opacity="0.8"/>
+      </g>
+
+      <g id="held-screw">
+        <line x1="958" y1="350" x2="958" y2="394" stroke="#14233c" stroke-width="16" stroke-linecap="round"/>
+        <line x1="958" y1="350" x2="958" y2="394" stroke="#d7e2ed" stroke-width="9" stroke-linecap="round"/>
+        <path d="M 948 360 L 968 365 M 948 370 L 968 375 M 948 380 L 968 385" stroke="#6f8ba4" stroke-width="3.5" stroke-linecap="round"/>
+        <circle cx="958" cy="344" r="17" fill="url(#goldGrad)" stroke="#14233c" stroke-width="6"/>
+        <path d="M 958 333 L 958 355 M 947 344 L 969 344" stroke="#8a5a24" stroke-width="4" stroke-linecap="round"/>
+        <g id="qin-left-hand">
+          <ellipse cx="952" cy="352" rx="17" ry="14" fill="#f2c69b" stroke="#14233c" stroke-width="5"/>
+          <path d="M 944 346 C 950 344 958 346 962 352 M 942 354 C 948 354 954 356 958 360" fill="none" stroke="#14233c" stroke-width="3.5" stroke-linecap="round"/>
+        </g>
+      </g>
+
+      <g id="screw-plate">
+        <circle cx="1112" cy="398" r="48" fill="url(#goldGrad)" stroke="#14233c" stroke-width="8"/>
+        <g fill="#d38c26" stroke="#14233c" stroke-width="3">
+          <circle cx="1112" cy="349" r="6"/><circle cx="1146" cy="362" r="6"/><circle cx="1161" cy="396" r="6"/><circle cx="1147" cy="431" r="6"/>
+          <circle cx="1113" cy="447" r="6"/><circle cx="1078" cy="434" r="6"/><circle cx="1063" cy="399" r="6"/><circle cx="1077" cy="363" r="6"/>
+        </g>
+        <circle cx="1112" cy="398" r="34" fill="#1f5b6b" stroke="#14233c" stroke-width="6"/>
+        <circle cx="1112" cy="398" r="25" fill="none" stroke="#7fc6d2" stroke-width="4" stroke-dasharray="6 8"/>
+        <g fill="#0d2239" stroke="#f2b84b" stroke-width="3">
+          <circle cx="1088" cy="420" r="6"/><circle cx="1136" cy="416" r="6"/><circle cx="1092" cy="376" r="6"/>
+        </g>
+        <circle cx="1112" cy="398" r="20" fill="#fff0c4" stroke="#14233c" stroke-width="7"/>
+        <path d="M 1112 383 L 1112 413 M 1097 398 L 1127 398" stroke="#8a5a24" stroke-width="6" stroke-linecap="round"/>
+        <g fill="none" stroke="#fff1bf" stroke-width="6" stroke-linecap="round">
+          <path d="M 1078 382 C 1084 368 1098 360 1114 360"/>
+          <path d="M 1144 420 C 1138 434 1124 442 1108 442"/>
+          <path d="M 1074 410 C 1076 420 1082 428 1090 434"/>
+          <path d="M 1150 388 C 1148 378 1142 370 1134 364"/>
+        </g>
+      </g>
+
+      <g id="power-drill">
+        <path d="M 1016 326 L 1080 354 C 1096 362 1100 378 1090 390 C 1080 402 1060 400 1046 394 L 1002 370 Z" fill="#e85d4a" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 1008 342 L 1018 346 L 1010 374 L 1000 368 Z" fill="#ffd166" opacity="0.95"/>
+        <path d="M 1044 344 L 1052 348 M 1058 351 L 1066 355" stroke="#ffe3a8" stroke-width="4" stroke-linecap="round"/>
+        <path d="M 1018 352 L 1050 364 L 1038 404 C 1032 414 1014 408 1012 396 Z" fill="#16324d" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 1024 370 C 1032 372 1040 376 1046 382" fill="none" stroke="#f2b84b" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 1082 362 L 1100 372 L 1094 383 L 1076 373 Z" fill="#b7c4d4" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <line x1="1092" y1="379" x2="1108" y2="393" stroke="#14233c" stroke-width="14" stroke-linecap="round"/>
+        <line x1="1092" y1="379" x2="1108" y2="393" stroke="#dbe6f2" stroke-width="7" stroke-linecap="round"/>
+        <g id="qin-right-hand">
+          <ellipse cx="1032" cy="372" rx="18" ry="15" fill="#f2c69b" stroke="#14233c" stroke-width="5" transform="rotate(24 1032 372)"/>
+          <path d="M 1022 366 C 1028 362 1038 364 1044 370 M 1020 374 C 1028 372 1036 374 1042 380" fill="none" stroke="#14233c" stroke-width="3.5" stroke-linecap="round"/>
+        </g>
+      </g>
+
+      <g id="drill-sparks">
+        <g fill="#fff2b0" stroke="#14233c" stroke-width="3">
+          <path d="M 1138 358 L 1143 370 L 1155 373 L 1143 377 L 1138 390 L 1133 377 L 1121 373 L 1133 370 Z"/>
+          <path d="M 1074 376 L 1077 384 L 1085 387 L 1077 390 L 1074 398 L 1071 390 L 1063 387 L 1071 384 Z"/>
+          <path d="M 1144 414 L 1148 422 L 1156 425 L 1148 428 L 1144 436 L 1140 428 L 1132 425 L 1140 422 Z"/>
+        </g>
+        <g fill="#f2b84b" stroke="#14233c" stroke-width="2.5">
+          <circle cx="1058" cy="342" r="6"/><circle cx="1152" cy="384" r="5"/><circle cx="1092" cy="452" r="5"/>
+        </g>
+        <g fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round">
+          <path d="M 1060 336 L 1050 326"/><path d="M 1154 350 L 1164 342"/><path d="M 1164 420 L 1176 428"/>
+        </g>
+      </g>
+    </g>
+
+    <!-- 自行车 -->
+    <g id="bicycle">
+      <g id="bike-shadow" fill="#0b2536" opacity="0.35">
+        <ellipse cx="630" cy="1205" rx="92" ry="10"/>
+        <ellipse cx="945" cy="1205" rx="92" ry="10"/>
+      </g>
+      <g id="rear-wheel">
+        <circle cx="945" cy="1118" r="86" fill="none" stroke="#14233c" stroke-width="22"/>
+        <circle cx="945" cy="1118" r="86" fill="none" stroke="#1c3049" stroke-width="14"/>
+        <circle cx="945" cy="1118" r="73" fill="none" stroke="#f2d193" stroke-width="7"/>
+        <g stroke="#dbe6ef" stroke-width="3" stroke-linecap="round" opacity="0.95">
+          <line x1="945" y1="1045" x2="945" y2="1191"/><line x1="872" y1="1118" x2="1018" y2="1118"/>
+          <line x1="893" y1="1066" x2="997" y2="1170"/><line x1="997" y1="1066" x2="893" y2="1170"/>
+          <line x1="908" y1="1052" x2="982" y2="1184"/><line x1="982" y1="1052" x2="908" y2="1184"/>
+          <line x1="878" y1="1090" x2="1012" y2="1146"/><line x1="1012" y1="1090" x2="878" y2="1146"/>
+        </g>
+        <circle cx="945" cy="1118" r="15" fill="#f2b84b" stroke="#14233c" stroke-width="5"/>
+        <circle cx="945" cy="1118" r="5" fill="#14233c"/>
+        <circle cx="984" cy="1088" r="7" fill="#e85d4a" stroke="#14233c" stroke-width="3"/>
+      </g>
+      <g id="front-wheel">
+        <circle cx="630" cy="1118" r="86" fill="none" stroke="#14233c" stroke-width="22"/>
+        <circle cx="630" cy="1118" r="86" fill="none" stroke="#1c3049" stroke-width="14"/>
+        <circle cx="630" cy="1118" r="73" fill="none" stroke="#f2d193" stroke-width="7"/>
+        <g stroke="#dbe6ef" stroke-width="3" stroke-linecap="round" opacity="0.95">
+          <line x1="630" y1="1045" x2="630" y2="1191"/><line x1="557" y1="1118" x2="703" y2="1118"/>
+          <line x1="578" y1="1066" x2="682" y2="1170"/><line x1="682" y1="1066" x2="578" y2="1170"/>
+          <line x1="593" y1="1052" x2="667" y2="1184"/><line x1="667" y1="1052" x2="593" y2="1184"/>
+          <line x1="563" y1="1090" x2="697" y2="1146"/><line x1="697" y1="1090" x2="563" y2="1146"/>
+        </g>
+        <circle cx="630" cy="1118" r="15" fill="#f2b84b" stroke="#14233c" stroke-width="5"/>
+        <circle cx="630" cy="1118" r="5" fill="#14233c"/>
+        <circle cx="668" cy="1088" r="7" fill="#e85d4a" stroke="#14233c" stroke-width="3"/>
+      </g>
+
+      <g id="bike-frame" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <g stroke="#14233c" stroke-width="22">
+          <line x1="945" y1="1118" x2="800" y2="1135"/>
+          <line x1="945" y1="1118" x2="820" y2="980"/>
+          <line x1="800" y1="1135" x2="820" y2="980"/>
+          <line x1="820" y1="980" x2="655" y2="955"/>
+          <line x1="655" y1="955" x2="642" y2="1015"/>
+          <line x1="642" y1="1015" x2="630" y2="1118"/>
+          <line x1="642" y1="1015" x2="800" y2="1135"/>
+          <line x1="655" y1="955" x2="622" y2="934"/>
+        </g>
+        <g stroke="#e85d4a" stroke-width="14">
+          <line x1="945" y1="1118" x2="800" y2="1135"/>
+          <line x1="945" y1="1118" x2="820" y2="980"/>
+          <line x1="800" y1="1135" x2="820" y2="980"/>
+          <line x1="820" y1="980" x2="655" y2="955"/>
+          <line x1="655" y1="955" x2="642" y2="1015"/>
+          <line x1="642" y1="1015" x2="630" y2="1118"/>
+          <line x1="642" y1="1015" x2="800" y2="1135"/>
+          <line x1="655" y1="955" x2="622" y2="934"/>
+        </g>
+        <g stroke="#ffb08f" stroke-width="4" opacity="0.85">
+          <line x1="930" y1="1112" x2="812" y2="1127"/>
+          <line x1="818" y1="972" x2="666" y2="949"/>
+          <line x1="810" y1="1128" x2="824" y2="994"/>
+        </g>
+        <line x1="622" y1="934" x2="596" y2="932" stroke="#14233c" stroke-width="24"/>
+        <line x1="622" y1="934" x2="596" y2="932" stroke="#f2d193" stroke-width="12"/>
+        <path d="M 592 934 C 598 918 650 914 676 934" stroke="#14233c" stroke-width="24"/>
+        <path d="M 592 934 C 598 918 650 914 676 934" stroke="#f2d193" stroke-width="12"/>
+        <path d="M 586 934 L 600 934 M 670 934 L 686 938" stroke="#14233c" stroke-width="22"/>
+        <path d="M 586 934 L 600 934 M 670 934 L 686 938" stroke="#e85d4a" stroke-width="12"/>
+        <circle cx="668" cy="922" r="13" fill="url(#goldGrad)" stroke="#14233c" stroke-width="5"/>
+        <path d="M 668 915 L 668 929" stroke="#8a5a24" stroke-width="3" stroke-linecap="round"/>
+      </g>
+
+      <g id="bike-drivetrain">
+        <path d="M 945 1104 L 800 1109 M 945 1132 L 800 1161" fill="none" stroke="#14233c" stroke-width="5" stroke-dasharray="7 6"/>
+        <circle cx="945" cy="1118" r="14" fill="#152638" stroke="#f2b84b" stroke-width="5"/>
+        <circle cx="800" cy="1135" r="29" fill="#152638" stroke="#f2b84b" stroke-width="8"/>
+        <circle cx="800" cy="1135" r="15" fill="none" stroke="#7fc6d2" stroke-width="4" stroke-dasharray="5 6"/>
+        <circle cx="800" cy="1135" r="9" fill="#f2b84b" stroke="#14233c" stroke-width="4"/>
+        <line x1="800" y1="1135" x2="770" y2="1184" stroke="#14233c" stroke-width="14" stroke-linecap="round"/>
+        <line x1="800" y1="1135" x2="770" y2="1184" stroke="#dbe6ef" stroke-width="7" stroke-linecap="round"/>
+        <line x1="800" y1="1135" x2="832" y2="1086" stroke="#14233c" stroke-width="14" stroke-linecap="round"/>
+        <line x1="800" y1="1135" x2="832" y2="1086" stroke="#dbe6ef" stroke-width="7" stroke-linecap="round"/>
+        <rect x="752" y="1178" width="38" height="14" rx="6" fill="#14233c" stroke="#f2b84b" stroke-width="3" transform="rotate(-22 771 1185)"/>
+        <rect x="814" y="1078" width="38" height="14" rx="6" fill="#14233c" stroke="#f2b84b" stroke-width="3" transform="rotate(-22 833 1085)"/>
+      </g>
+
+      <g id="bike-saddle">
+        <line x1="820" y1="982" x2="820" y2="1002" stroke="#14233c" stroke-width="16" stroke-linecap="round"/>
+        <line x1="820" y1="982" x2="820" y2="1002" stroke="#dbe6ef" stroke-width="8" stroke-linecap="round"/>
+        <path d="M 782 982 C 786 966 850 962 870 974 C 880 982 870 992 850 992 L 796 994 C 784 994 778 990 782 982 Z" fill="#7a4a2f" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 792 979 C 816 972 844 972 862 978" fill="none" stroke="#c98c5e" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="852" cy="986" r="3.5" fill="#f2b84b"/>
+      </g>
+
+      <g id="bike-lamp">
+        <circle cx="600" cy="988" r="17" fill="url(#goldGrad)" stroke="#14233c" stroke-width="6"/>
+        <circle cx="600" cy="988" r="8" fill="#fff4c8"/>
+        <path d="M 600 971 L 600 964" stroke="#14233c" stroke-width="6" stroke-linecap="round"/>
+      </g>
+    </g>
+
+    <!-- 鹈鹕 -->
+    <g id="pelican">
+      <g id="pelican-scarf-back">
+        <path d="M 840 908 C 900 898 960 878 1010 856 C 1022 878 1010 900 986 914 C 946 936 892 940 850 940 Z" fill="#1f8a8e" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 852 920 C 900 916 950 900 990 880" fill="none" stroke="#7fd3cf" stroke-width="5" stroke-linecap="round" opacity="0.9"/>
+        <path d="M 1006 860 L 1038 846 L 1024 876 L 1038 900 L 1002 900 Z" fill="#1f8a8e" stroke="#14233c" stroke-width="5" stroke-linejoin="round"/>
+      </g>
+
+      <g id="pelican-tail">
+        <path d="M 890 1016 C 938 996 986 1006 1016 1038 C 984 1030 954 1042 936 1060 Z" fill="url(#featherGrad)" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 902 1044 C 942 1028 982 1036 1008 1058 C 976 1054 950 1064 932 1078 Z" fill="url(#featherGrad)" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 926 1016 C 958 1010 984 1018 1000 1034" fill="none" stroke="#7fa9c2" stroke-width="4" stroke-linecap="round"/>
+      </g>
+
+      <g id="pelican-far-leg">
+        <path d="M 852 1046 C 872 1044 896 1052 908 1068 L 852 1088 C 840 1074 838 1058 852 1046 Z" fill="#f39a3b" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 900 1068 L 840 1084" fill="none" stroke="#14233c" stroke-width="14" stroke-linecap="round"/>
+        <path d="M 900 1068 L 840 1084" fill="none" stroke="#f39a3b" stroke-width="8" stroke-linecap="round"/>
+        <path d="M 820 1078 C 832 1062 862 1066 872 1080 L 886 1088 L 854 1094 L 840 1104 L 822 1092 Z" fill="#f39a3b" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+      </g>
+
+      <g id="pelican-body">
+        <path d="M 720 895 C 690 930 690 1000 730 1045 C 775 1095 880 1095 932 1050 C 975 1012 970 930 922 886 C 875 843 770 850 720 895 Z" fill="url(#pelicanBodyGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 742 1008 C 790 1078 886 1082 942 1030 C 900 1082 792 1098 736 1048 Z" fill="#b7d7ea" opacity="0.7"/>
+        <g fill="none" stroke="#8fb4cb" stroke-width="4" stroke-linecap="round">
+          <path d="M 748 934 C 768 950 790 956 812 954"/>
+          <path d="M 736 966 C 760 982 786 988 810 984"/>
+          <path d="M 884 944 C 904 960 928 964 948 958"/>
+          <path d="M 892 980 C 914 996 936 998 954 990"/>
+        </g>
+        <g fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" opacity="0.8">
+          <path d="M 748 910 C 790 876 856 864 902 886"/>
+        </g>
+        <path d="M 742 1044 C 782 1078 866 1088 924 1056" fill="none" stroke="#8fb4cb" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
+      </g>
+
+      <g id="pelican-near-leg">
+        <path d="M 800 1052 C 780 1052 750 1070 738 1100 L 774 1112 C 790 1092 814 1078 832 1072 Z" fill="#f39a3b" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 748 1102 L 768 1186" fill="none" stroke="#14233c" stroke-width="15" stroke-linecap="round"/>
+        <path d="M 748 1102 L 768 1186" fill="none" stroke="#f39a3b" stroke-width="9" stroke-linecap="round"/>
+        <path d="M 746 1172 C 760 1158 790 1166 798 1182 L 812 1194 L 780 1198 L 764 1208 L 748 1190 Z" fill="#f39a3b" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 762 1184 L 780 1188 M 770 1192 L 790 1196" fill="none" stroke="#14233c" stroke-width="3.5" stroke-linecap="round"/>
+      </g>
+
+      <g id="pelican-neck">
+        <path d="M 706 930 C 660 910 620 890 606 850 C 610 820 650 806 682 826 C 712 846 744 872 772 886 Z" fill="url(#pelicanBodyGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 686 880 C 666 866 650 852 638 836" fill="none" stroke="#b7d7ea" stroke-width="5" stroke-linecap="round"/>
+      </g>
+
+      <g id="pelican-scarf-wrap">
+        <path d="M 704 892 C 730 910 770 914 806 900 L 814 922 C 774 940 730 932 698 914 Z" fill="#1f8a8e" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 714 902 C 742 916 772 918 800 908" fill="none" stroke="#7fd3cf" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="798" cy="912" r="10" fill="#f2b84b" stroke="#14233c" stroke-width="4"/>
+      </g>
+
+      <g id="pelican-head">
+        <path d="M 650 792 C 660 770 678 756 690 754 C 682 770 678 786 680 800 Z" fill="url(#featherGrad)" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 668 814 C 684 796 702 784 716 782 C 706 798 700 814 700 832 Z" fill="url(#featherGrad)" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 676 842 C 694 832 712 826 728 826 C 716 840 708 856 704 872 Z" fill="url(#featherGrad)" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <circle cx="618" cy="820" r="54" fill="url(#pelicanBodyGrad)" stroke="#14233c" stroke-width="8"/>
+        <path d="M 632 774 C 646 764 664 764 678 776" fill="none" stroke="#8fb4cb" stroke-width="5" stroke-linecap="round"/>
+
+        <!-- 张开的嘴与口腔 -->
+        <path d="M 588 806 L 404 798 L 408 840 L 592 858 Z" fill="#7a1f2f" stroke="#14233c" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M 506 826 C 528 814 560 818 578 838 C 550 850 518 846 506 826 Z" fill="#e0605f" stroke="#14233c" stroke-width="4"/>
+
+        <!-- 上喙 -->
+        <path d="M 586 781 C 520 766 448 768 400 786 C 384 792 380 806 394 811 L 590 822 Z" fill="url(#beakGrad)" stroke="#14233c" stroke-width="7" stroke-linejoin="round"/>
+        <path d="M 574 794 C 516 782 454 782 404 798" fill="none" stroke="#b56b20" stroke-width="4" stroke-linecap="round"/>
+        <path d="M 424 778 C 438 774 454 772 470 772" fill="none" stroke="#fff4c8" stroke-width="5" stroke-linecap="round" opacity="0.8"/>
+        <path d="M 394 798 C 402 790 412 786 422 784" fill="none" stroke="#14233c" stroke-width="4" stroke-linecap="round"/>
+
+        <!-- 下喙与喉囊 -->
+        <path d="M 584 840 L 408 826 C 396 826 392 838 402 846 L 456 874 C 480 920 542 950 592 924 C 628 906 644 878 632 850 Z" fill="url(#pouchGrad)" stroke="#14233c" stroke-width="8" stroke-linejoin="round"/>
+        <path d="M 450 866 C 478 902 532 926 578 912 C 604 904 620 882 620 862" fill="none" stroke="#ffefb0" stroke-width="5" stroke-linecap="round" opacity="0.8"/>
+        <path d="M 474 884 C 504 908 544 920 578 908" fill="none" stroke="#c86a2c" stroke-width="4" stroke-linecap="round" opacity="0.8"/>
+        <path d="M 556 850 C 578 852 598 848 616 840" fill="none" stroke="#b56b20" stroke-width="4" stroke-linecap="round"/>
+
+        <!-- 眼睛与眉毛 -->
+        <circle cx="603" cy="800" r="14" fill="#ffffff" stroke="#14233c" stroke-width="5"/>
+        <circle cx="598" cy="801" r="7" fill="#14233c"/>
+        <circle cx="596" cy="798" r="2.5" fill="#ffffff"/>
+        <path d="M 584 784 C 596 774 614 776 624 788" fill="none" stroke="#14233c" stroke-width="6" stroke-linecap="round"/>
+        <path d="M 584 780 L 576 770" fill="none" stroke="#14233c" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 640 806 C 650 810 656 818 656 828" fill="none" stroke="#8fb4cb" stroke-width="4" stroke-linecap="round"/>
+      </g>
+
+      <g id="shout-lines" fill="none" stroke-linecap="round">
+        <g stroke="#14233c" stroke-width="14">
+          <path d="M 354 756 C 332 732 312 712 288 696"/>
+          <path d="M 340 776 C 310 762 280 754 252 750"/>
+          <path d="M 348 884 C 316 900 288 922 268 946"/>
+        </g>
+        <g stroke="#ffe6a8" stroke-width="8">
+          <path d="M 354 756 C 332 732 312 712 288 696"/>
+          <path d="M 340 776 C 310 762 280 754 252 750"/>
+          <path d="M 348 884 C 316 900 288 922 268 946"/>
+        </g>
+        <g stroke="#ffffff" stroke-width="4">
+          <path d="M 338 748 C 324 734 310 722 296 714"/>
+          <path d="M 314 766 C 294 758 274 754 254 752"/>
+        </g>
+      </g>
+      <g id="shout-sparkles" fill="#ffe6a8" stroke="#14233c" stroke-width="3">
+        <path d="M 262 712 L 266 722 L 276 726 L 266 730 L 262 740 L 258 730 L 248 726 L 258 722 Z"/>
+        <path d="M 304 806 L 307 814 L 315 817 L 307 820 L 304 828 L 301 820 L 293 817 L 301 814 Z"/>
+        <path d="M 250 920 L 254 928 L 262 932 L 254 936 L 250 944 L 246 936 L 238 932 L 246 928 Z"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- ==================== 鹈鹕喊出的题目气泡 ==================== -->
+  <g id="speech-bubble">
+    <path d="M 140 1630 C 100 1560 70 1460 60 1350 C 50 1200 70 1040 150 940 C 205 870 300 825 380 830 C 408 832 420 855 400 875 C 365 905 300 920 255 990 C 200 1070 165 1190 175 1320 C 182 1440 220 1560 275 1630 L 1660 1630 C 1700 1630 1730 1660 1730 1700 L 1730 2450 C 1730 2490 1700 2520 1660 2520 L 140 2520 C 100 2520 70 2490 70 2450 L 70 1700 C 70 1660 100 1630 140 1630 Z" fill="#0a1730" opacity="0.28" transform="translate(12 16)"/>
+    <path d="M 140 1630 C 100 1560 70 1460 60 1350 C 50 1200 70 1040 150 940 C 205 870 300 825 380 830 C 408 832 420 855 400 875 C 365 905 300 920 255 990 C 200 1070 165 1190 175 1320 C 182 1440 220 1560 275 1630 L 1660 1630 C 1700 1630 1730 1660 1730 1700 L 1730 2450 C 1730 2490 1700 2520 1660 2520 L 140 2520 C 100 2520 70 2490 70 2450 L 70 1700 C 70 1660 100 1630 140 1630 Z" fill="url(#bubbleGrad)" stroke="#14233c" stroke-width="10" stroke-linejoin="round"/>
+    <rect x="100" y="1663" width="1600" height="824" rx="46" fill="none" stroke="#e3a84a" stroke-width="4" opacity="0.9"/>
+    <g id="bubble-corner-ornaments" fill="none" stroke="#e3a84a" stroke-width="4" stroke-linecap="round">
+      <path d="M 180 1714 C 180 1700 194 1692 208 1698 C 216 1682 240 1682 248 1698 C 264 1692 280 1704 276 1720"/>
+      <path d="M 1572 2460 C 1572 2474 1586 2482 1600 2476 C 1608 2492 1632 2492 1640 2476 C 1656 2482 1672 2470 1668 2454"/>
+      <path d="M 1568 1700 C 1578 1686 1600 1684 1614 1696 C 1628 1684 1650 1688 1658 1704" opacity="0.8"/>
+    </g>
+
+    <g id="bubble-header">
+      <rect x="160" y="1686" width="346" height="54" rx="27" fill="#e85d4a" stroke="#14233c" stroke-width="5"/>
+      <path d="M 188 1714 L 202 1704 L 202 1724 Z" fill="#fff6df"/>
+      <path d="M 206 1708 C 214 1704 220 1708 226 1706 M 208 1716 C 216 1716 222 1716 228 1712" fill="none" stroke="#fff6df" stroke-width="4" stroke-linecap="round"/>
+      <text x="242" y="1723" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC',sans-serif" font-size="30" font-weight="700" fill="#fff8e8" letter-spacing="2">鹈鹕大声喊出</text>
+    </g>
+
+    <g id="question-text" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC','SimHei',sans-serif" font-size="36" font-weight="700" fill="#18243b">
+      <text x="160" y="1800">在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，</text>
+      <text x="160" y="1854">不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者</text>
+      <text x="160" y="1908">需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同</text>
+      <text x="160" y="1962">形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形</text>
+      <text x="160" y="2016">桃子味匹配五角星苹果味糖果都满足要求）</text>
+    </g>
+
+    <g id="candy-table">
+      <rect x="160" y="2084" width="860" height="260" rx="22" fill="#fffdf7"/>
+      <path d="M 182 2084 L 998 2084 C 1010 2084 1020 2094 1020 2106 L 1020 2158 L 160 2158 L 160 2106 C 160 2094 170 2084 182 2084 Z" fill="#ffe2a8"/>
+      <rect x="160" y="2158" width="860" height="93" fill="#fffdf7"/>
+      <path d="M 160 2251 L 1020 2251 L 1020 2322 C 1020 2334 1010 2344 998 2344 L 182 2344 C 170 2344 160 2334 160 2322 Z" fill="#fff2dd"/>
+      <g stroke="#14233c" stroke-width="4">
+        <line x1="160" y1="2158" x2="1020" y2="2158"/>
+        <line x1="160" y1="2251" x2="1020" y2="2251"/>
+        <line x1="400" y1="2084" x2="400" y2="2344"/>
+        <line x1="606" y1="2084" x2="606" y2="2344"/>
+        <line x1="812" y1="2084" x2="812" y2="2344"/>
+      </g>
+      <rect x="160" y="2084" width="860" height="260" rx="22" fill="none" stroke="#14233c" stroke-width="6"/>
+
+      <g id="table-column-icons">
+        <g transform="translate(431 2122)">
+          <circle cx="0" cy="0" r="14" fill="#e85d4a" stroke="#14233c" stroke-width="3"/>
+          <path d="M 0 -12 C 2 -20 9 -22 14 -20 C 12 -13 7 -10 0 -12 Z" fill="#4caf6a" stroke="#14233c" stroke-width="3"/>
+          <path d="M 3 -8 C 7 -10 9 -14 9 -16" fill="none" stroke="#c9f0cf" stroke-width="3" stroke-linecap="round"/>
+        </g>
+        <g transform="translate(638 2122)">
+          <circle cx="0" cy="0" r="14" fill="#ffb07a" stroke="#14233c" stroke-width="3"/>
+          <path d="M 0 -12 C 1 -22 10 -24 15 -21 C 12 -13 7 -10 0 -12 Z" fill="#4caf6a" stroke="#14233c" stroke-width="3"/>
+          <path d="M 0 0 C 2 4 6 4 8 0" fill="none" stroke="#c65d3b" stroke-width="3" stroke-linecap="round"/>
+        </g>
+        <g transform="translate(844 2122)">
+          <circle cx="0" cy="0" r="14" fill="#47a96b" stroke="#14233c" stroke-width="3"/>
+          <path d="M -7 -12 C -3 -4 -3 4 -7 12 M 0 -14 C 3 -5 3 5 0 14 M 7 -12 C 4 -4 4 4 7 12" fill="none" stroke="#1c6b3f" stroke-width="3" stroke-linecap="round"/>
+        </g>
+      </g>
+
+      <g id="table-text" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC',sans-serif" text-anchor="middle" fill="#18243b">
+        <text x="280" y="2132" font-size="28" font-weight="700" fill="#5b3d1b">形状 / 口味</text>
+        <text x="503" y="2132" font-size="32" font-weight="700">苹果味</text>
+        <text x="710" y="2132" font-size="32" font-weight="700">桃子味</text>
+        <text x="916" y="2132" font-size="32" font-weight="700">西瓜味</text>
+
+        <g transform="translate(190 2205)">
+          <circle cx="0" cy="0" r="14" fill="#ffd166" stroke="#14233c" stroke-width="3"/>
+          <circle cx="0" cy="0" r="7" fill="#fff6dd" stroke="#14233c" stroke-width="2"/>
+        </g>
+        <text x="218" y="2217" text-anchor="start" font-size="34" font-weight="700">圆形</text>
+        <text x="503" y="2218" font-size="38" font-weight="800">7</text>
+        <text x="710" y="2218" font-size="38" font-weight="800">9</text>
+        <text x="916" y="2218" font-size="38" font-weight="800">8</text>
+
+        <g transform="translate(190 2297)">
+          <path d="M 0 -18 L 5 -6 L 18 -6 L 8 2 L 12 15 L 0 7 L -12 15 L -8 2 L -18 -6 L -5 -6 Z" fill="#ffd166" stroke="#14233c" stroke-width="3" stroke-linejoin="round"/>
+        </g>
+        <text x="218" y="2309" text-anchor="start" font-size="34" font-weight="700">五角星形</text>
+        <text x="503" y="2310" font-size="38" font-weight="800">7</text>
+        <text x="710" y="2310" font-size="38" font-weight="800">6</text>
+        <text x="916" y="2310" font-size="38" font-weight="800">4</text>
+      </g>
+    </g>
+
+    <g id="result-card">
+      <rect x="1074" y="2092" width="580" height="260" rx="38" fill="#081427" opacity="0.35"/>
+      <rect x="1070" y="2084" width="580" height="260" rx="38" fill="url(#cardGrad)" stroke="#14233c" stroke-width="8"/>
+      <rect x="1084" y="2098" width="552" height="232" rx="28" fill="none" stroke="#f2b84b" stroke-width="5"/>
+      <g fill="#f2b84b" opacity="0.9">
+        <path d="M 1132 2138 L 1136 2148 L 1146 2152 L 1136 2156 L 1132 2166 L 1128 2156 L 1118 2152 L 1128 2148 Z"/>
+        <path d="M 1590 2136 L 1594 2146 L 1604 2150 L 1594 2154 L 1590 2164 L 1586 2154 L 1576 2150 L 1586 2146 Z"/>
+        <circle cx="1118" cy="2288" r="6"/><circle cx="1606" cy="2250" r="5"/>
+      </g>
+      <text x="1360" y="2160" text-anchor="middle" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC',sans-serif" font-size="36" font-weight="700" fill="#fff1cf" letter-spacing="8">最少取出</text>
+      <text x="1340" y="2314" text-anchor="middle" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC','Arial Black',sans-serif" font-size="150" font-weight="900" fill="#081427" stroke="#081427" stroke-width="12" stroke-linejoin="round">21</text>
+      <text x="1340" y="2312" text-anchor="middle" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC','Arial Black',sans-serif" font-size="150" font-weight="900" fill="#ffd166" stroke="#081427" stroke-width="8" stroke-linejoin="round">21</text>
+      <text x="1340" y="2308" text-anchor="middle" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC','Arial Black',sans-serif" font-size="150" font-weight="900" fill="#ffe8a8">21</text>
+      <text x="1456" y="2300" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC',sans-serif" font-size="46" font-weight="700" fill="#fff1cf">个</text>
+    </g>
+
+    <g id="bubble-footer">
+      <line x1="250" y1="2428" x2="770" y2="2428" stroke="#d99a45" stroke-width="3" stroke-linecap="round"/>
+      <line x1="1030" y1="2428" x2="1550" y2="2428" stroke="#d99a45" stroke-width="3" stroke-linecap="round"/>
+      <path d="M 900 2414 L 914 2428 L 900 2442 L 886 2428 Z" fill="#e85d4a" stroke="#14233c" stroke-width="4"/>
+      <circle cx="808" cy="2428" r="6" fill="#ffd166" stroke="#14233c" stroke-width="3"/>
+      <circle cx="992" cy="2428" r="6" fill="#ffd166" stroke="#14233c" stroke-width="3"/>
+      <text x="900" y="2474" text-anchor="middle" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC','Source Han Sans SC',sans-serif" font-size="26" font-weight="700" fill="#9b6a2c" letter-spacing="10">云端奇遇</text>
+    </g>
+  </g>
+</svg>
