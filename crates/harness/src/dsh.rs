@@ -92,6 +92,15 @@ pub struct SandboxPreflightReport {
     pub isolation_enforced: bool,
 }
 
+fn acp_tool_kind(update: &Value) -> &str {
+    // DSH ACP labels its tools "other". Only known read-only names can be
+    // recovered from title; never export arbitrary titles or assume safe replay.
+    match (update["kind"].as_str(), update["title"].as_str()) {
+        (Some("other"), Some(name @ ("read" | "read_image" | "grep" | "glob"))) => name,
+        (kind, _) => kind.unwrap_or("other"),
+    }
+}
+
 fn report_headless_tool(
     native: &mut crate::runtime::NativeCalls,
     emit: EventCallback<'_>,
@@ -694,12 +703,7 @@ impl DshHarness {
         let mut report = |step, update: &Value| {
             let id = &update["toolCallId"];
             if update["sessionUpdate"] == "tool_call" {
-                native.start(
-                    on_event,
-                    step,
-                    id,
-                    update["kind"].as_str().unwrap_or("other"),
-                );
+                native.start(on_event, step, id, acp_tool_kind(update));
             }
             if matches!(
                 update["status"].as_str(),
@@ -1628,6 +1632,19 @@ pub fn unwrap_json_response(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_recognizes_only_known_read_only_titles_for_generic_calls() {
+        for (kind, title, expected) in [
+            ("other", "read_image", "read_image"),
+            ("other", "read /private/path", "other"),
+            ("other", "write", "other"),
+            ("edit", "read", "edit"),
+        ] {
+            let update = serde_json::json!({"kind":kind, "title":title});
+            assert_eq!(acp_tool_kind(&update), expected);
+        }
+    }
 
     #[test]
     fn headless_correlates_receipts_by_call_id_and_leaves_interrupted_writes_open() {
