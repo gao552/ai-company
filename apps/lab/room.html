@@ -570,10 +570,11 @@ function drawTraining(records,jobs){
      l.edges.filter(e=>e.goal===g.id).map(e=>info('关联目标 '+e.target+'　'+e.relation)).join('')+'</div>').join('')+
    '<small>原始资料 '+(l.bytes/1048576).toFixed(2)+' MiB · 学员自主研究并整理岗位手册</small>'+info('公司培训目录　training/'+t.id)+'</details>':'';
   const button=(action,title)=>'<button data-hire="'+t.id+'" data-a="'+action+'">'+title+'</button>';
+  const resumeTitle=book?'继续办理上岗':l?.finished?'仅重整手册':t.state==='paused'?'继续培训':'重试';
   const controls=t.state==='training'?button('pause','暂停培训'):resumable?
-   '<div class="actions">'+(!l||l.finished||l.used<l.limit?button('fulfill',t.state==='paused'?'继续培训':'重试'):'')+
-   (l&&!t.employment?button('extend',l.finished?'追加预算并复习':'追加轮次并继续'):'')+
-   (l?.finished&&!t.employment&&l.used<l.limit?button('revisit','继续研究'):'')+'</div>':'';
+   '<div class="actions">'+(book||!l||l.finished||l.used<l.limit?button('fulfill',resumeTitle):'')+
+   (l&&!book&&!t.employment?button('extend',l.finished?'追加预算并复习':'追加轮次并继续'):'')+
+   (l?.finished&&!book&&!t.employment&&l.used<l.limit?button('revisit','继续研究'):'')+'</div>':'';
   const method=book?.approach;
   const approach=method?'<div class="task"><b>个人工作方法</b>'+
    info('自身能力　'+method.capabilities+'\n方法与条件　'+method.method+'\n观察与调整　'+method.feedback+'\n局限与需求　'+method.limits)+
