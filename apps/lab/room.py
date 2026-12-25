@@ -639,7 +639,8 @@ class Lab(CompanyLifecycle):
             job["reasoning_tokens"] = total if calls else None
         job_ids = {j["id"] for j in state["jobs"]}
         state["tools"] = [t for t in self.tools if t["job"] in job_ids]
-        state["training"] = [dict(record) for record in self.onboarding.records.values()]
+        state["training"] = [{k: v for k, v in record.items() if k != "handbook_draft"}
+                             for record in self.onboarding.records.values()]
         state["team"] = self.team()
         state["operations"] = self.operations() if operations is None else operations
         state["shared_workspace"] = str(self.project_dir / "repo") if self.project_dir else None

@@ -1,5 +1,6 @@
 """Local PostgreSQL + actual Rust scheduler, offline course and model fixtures."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.lab import monitor, room
-from lab_setup import CASE, choose, fixture_doc, prepare_company, research
+from lab_setup import CASE, choose, fixture_doc, lesson, prepare_company, research
 import training
 
 
@@ -73,6 +74,18 @@ class TrainingUsageTest(unittest.TestCase):
         study.assert_called_once()
         board.lab.appoint.assert_called_once()
         board.lab.api.assert_called_once()
+
+    def test_handbook_only_recheck_never_reopens_study_when_evidence_is_missing(self):
+        board, record, run = self._training(10)
+        with patch.object(training, "Learning") as cls, patch.object(training, "model_turn") as model:
+            learning = cls.return_value
+            learning.state = {"finished": True}
+            learning.readings.side_effect = training.TrainingError("学习资料缺失或内容变更")
+            run()
+        learning.run.assert_not_called()
+        model.assert_not_called()
+        board.lab.appoint.assert_not_called()
+        self.assertIn("学习资料缺失", record["stage"])
 
     def test_training_recovery_stops_on_limit_owner_request_or_permanent_error(self):
         for limit, reason, interrupt, attempts, status in (
@@ -252,7 +265,7 @@ class TrainingTest(unittest.TestCase):
         item = dict(name="任务边界", good="清晰", bad="模糊", check="逐项核对", source=2)
         second = dict(item, name="交付时间", source=4)
         book = dict(purpose="岗位定位", concepts="核心概念", standards=[item, second])
-        for rows, reason in (([item], "请返回 2 项"), ([item, item], "name 与已有标准重复"),
+        for rows, reason in (([item], "请返回 1 项"), ([item, item], "name 与已有标准重复"),
                              ([item, dict(second, source=2)], "只引用了资料 2，请从 [4]")):
             ask = Mock(side_effect=[dict(book, standards=rows), book])
             result = training.build_handbook({}, docs, ask, {}.update)
@@ -270,9 +283,82 @@ class TrainingTest(unittest.TestCase):
         result = training.build_handbook({}, docs, ask, {}.update)
         self.assertEqual(result["standards"], [CASE, item, other])
         self.assertEqual(ask.call_count, 1)
-        for rows, error in (([echo, item], "请返回 2 项"), ([echo, item, dict(other, source=2)], "只引用了资料 2")):
+        for rows, error in (([echo, item], "请返回 1 项"), ([echo, item, dict(other, source=2)], "只引用了资料 2")):
             with self.assertRaisesRegex(training.TrainingError, error):
                 training.build_handbook({}, docs, Mock(return_value=dict(book, standards=rows)), {}.update)
+
+    def test_handbook_combines_partial_replies_and_keeps_the_original_case(self):
+        docs = dict(sources=[dict(id=2, case=CASE), dict(id=4)])
+        item = dict(name="证据范围", good="清楚", bad="缺失", check="对照原文", source=2)
+        other = dict(item, name="验证步骤", source=4)
+        echo = dict(CASE, name="  " + CASE["name"] + " ", source=4, good="不应入册")
+        ask = Mock(side_effect=[
+            dict(purpose="岗位定位", standards=[item, echo, dict(other, source=99)]),
+            dict(concepts="核心概念", standards=[other])])
+        book = training.build_handbook({}, docs, ask, {}.update)
+        self.assertEqual(book, dict(purpose="岗位定位", concepts="核心概念", standards=[CASE, item, other]))
+        prompt, material = ask.call_args.args
+        self.assertEqual(material["accepted"], dict(purpose="岗位定位", standards=[CASE, item]))
+        self.assertIn("请返回 1 项", prompt)
+        self.assertNotIn("不应入册", json.dumps(material, ensure_ascii=False))
+
+    def test_handbook_continues_after_reopen_with_no_study_budget(self):
+        lab = room.Lab()
+        calls = []
+        item = dict(name="验收依据", good="明确范围", bad="遗漏范围", check="查阅依据", source=2)
+        other = dict(item, name="交接安排", source=1)
+
+        def teach(exe, env, stop, instruction, material):
+            if material["role"]["title"] != "验收部负责人" or "readings" not in material:
+                return lesson(exe, env, stop, instruction, material)
+            calls.append(material)
+            answer = (dict(purpose="岗位定位", concepts="核心概念", standards=[item, CASE])
+                      if len(calls) <= 2 else dict(standards=[other]))
+            return dict(answer=answer, input_tokens=1, output_tokens=1)
+
+        def wait_for(state):
+            until = time.monotonic() + 40
+            while time.monotonic() < until:
+                with room.LOCK:
+                    record = lab.onboarding.records.get(key, {})
+                    if record.get("state") == state:
+                        return lab.command("/state", {})
+                    if record.get("state") == "failed":
+                        self.fail(record["stage"])
+                time.sleep(.2)
+            self.fail(str([(r["state"], r["stage"]) for r in lab.onboarding.records.values()]))
+
+        with tempfile.TemporaryDirectory() as base, patch.dict(os.environ, {
+                "AI_COMPANY_PROJECTS_ROOT": base, "LAB_LEARNING_TURNS": "3"}), \
+                patch.object(room, "GATEWAY", "http://127.0.0.1:1/"), patch.object(room, "load_hhh_key", return_value=""), \
+                patch.object(training, "model_turn", teach), patch.object(research, "download", fixture_doc):
+            try:
+                lab.command("/company", dict(company_id="handbook", departments=["验收部"], harness="off"))
+                key = lab.staffing[1]["id"]
+                with room.LOCK:
+                    lab.command("/recruit", {})
+                paused = wait_for("paused")
+                self.assertNotIn("handbook_draft", json.dumps(paused))
+                self.assertNotIn("验收依据", (lab.folder / "activity.json").read_text(encoding="utf8"))
+                self.assertTrue(lab.query(f"SELECT to_json(handbook IS NULL AND completed_at IS NULL "
+                                          f"AND employment_id IS NULL) FROM role_training WHERE request_id='{key}'"))
+                graph = lab.onboarding.root / key / "graph.json"
+                snapshot = graph.read_bytes()
+                lab.close()
+                lab.command("/open-company", dict(company_id="handbook", harness="off"))
+                with room.LOCK:
+                    lab.command("/hire", dict(id=key, action="fulfill"))
+                done = wait_for("active")
+                self.assertTrue(done["ready"])
+                self.assertEqual(graph.read_bytes(), snapshot)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[-1]["accepted"]["standards"], [CASE, item])
+                current = lab.onboarding.records[key]
+                self.assertNotIn("handbook_draft", current)
+                self.assertEqual(current["handbook"]["standards"], [CASE, item, other])
+                self.assertEqual((current["learning"]["used"], current["learning"]["limit"]), (3, 3))
+            finally:
+                lab.close()
 
     def test_wait_training_retry_and_review(self):
         lab = room.Lab()

@@ -225,72 +225,121 @@ def field(obj, key, limit=400):
     return value.strip()
 
 
-def build_handbook(role, docs, ask, update):
-    update(stage="整理岗位手册")
+def merge_handbook(book, reply, ids, first):
+    """Keep only validated fields. A new reply can supply just the missing parts."""
+    if not isinstance(reply, dict):
+        return "请只返回一个完整的 JSON 对象，不要附加说明或工具调用标记"
+    errors = []
+    for key, limit in (("purpose", 600), ("concepts", 900)):
+        if key not in book and key in reply:
+            try:
+                book[key] = field(reply, key, limit)
+            except TrainingError as exc:
+                errors.append(str(exc))
+    rows = reply.get("standards", [])
+    if not isinstance(rows, list):
+        return "standards 必须是数组"
+    kept = {item["name"]: item for item in book["standards"]}
+    previous = set(kept)
+    for index, item in enumerate(rows, 1):
+        try:
+            entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
+        except TrainingError as exc:
+            errors.append(f"补充标准第 {index} 项，{exc}")
+            continue
+        name, source = entry["name"], item.get("source")
+        if name == first:
+            # A repeated case cannot overwrite the original or add a citation.
+            continue
+        if type(source) is not int or source not in ids:
+            errors.append(f"补充标准第 {index} 项的 source 必须是单个有效资料编号")
+            continue
+        if entry["good"] == entry["bad"]:
+            errors.append(f"补充标准第 {index} 项的好坏案例不能相同")
+            continue
+        if name in kept:
+            if name in previous and kept[name] == dict(entry, source=source):
+                continue
+            # Permit a corrected citation when the draft still lacks a second source.
+            if name not in previous or len({s["source"] for s in kept.values()}) != 1 or kept[name]["source"] == source:
+                errors.append(f"补充标准第 {index} 项的 name 与已有标准重复，请换一个不同的判断维度")
+                continue
+        kept[name] = dict(entry, source=source)
+    if len(kept) > 5:
+        return "已有和补充的不同标准合计超过五项，请只补缺项"
+    # Reserve one slot if another source is still needed.
+    limit = 4 if len({s["source"] for s in kept.values()}) == 1 else 5
+    book["standards"] = list(kept.values())[:limit]
+    return errors[0] if errors else ""
+
+
+def handbook_request(book, ids):
+    """Build a correction request using the actual unfilled slots and citations."""
+    standards = book["standards"]
+    cited = {s["source"] for s in standards}
+    missing = max(3 - len(standards), 2 - len(cited), 0)
+    example = {k: label for k, label in (("purpose", "岗位定位"), ("concepts", "核心概念与联系")) if k not in book}
+    notes = []
+    if missing:
+        choices = sorted(ids - cited) + sorted(cited)
+        example["standards"] = [
+            dict(name=f"新维度{i+1}", good="好例与原因", bad="差例与原因", check="检查方法",
+                 source=choices[i % len(choices)]) for i in range(missing)]
+        notes.append(f"已保留 {len(standards)} 项标准，请返回 {missing} 项补充标准。")
+        if len(cited) == 1:
+            notes.append(f"目前只引用了资料 {standards[0]['source']}，请从 {sorted(ids-cited)} 中再选一份资料归纳标准。")
+    if "purpose" in example or "concepts" in example:
+        notes.append("请补齐" + "、".join(k for k in ("purpose", "concepts") if k in example) + "。")
+    return example, "".join(notes)
+
+
+def build_handbook(role, docs, ask, update, draft=None):
     ids = Learning.handbook_sources(docs)
-    standards = []
-    task = "归纳三个可验证的质量标准。"
+    book = dict(standards=[])
+    first = None
     for doc in docs["sources"]:
         if "case" in doc:
             standard = {key: doc["case"][key] for key in ("name", "good", "bad", "check")}
-            standards.append(dict(standard, source=doc["id"]))
-            task = (f"资料 {doc['id']} 的 case 已作为手册首条标准。只补充另外两个不同维度的质量标准，"
-                    "不要重复首条，补充项至少引用一份其他资料。")
+            first = standard["name"]
+            book["standards"].append(dict(standard, source=doc["id"]))
             break
-    example = [dict(name=f"维度{i+1}", good="好例与原因", bad="差例与原因", check="检查方法", source=source)
-               for i, source in enumerate((sorted(ids) * 2)[:3-len(standards)])]
-    instruction = """作为 AI 员工，依据 readings.goals 和 readings.sources 中的案例归纳岗位知识。""" + task + """
+    if draft:
+        merge_handbook(book, draft, ids, first)
+    instruction = """作为 AI 员工，依据 readings.goals 和 readings.sources 中的案例归纳岗位知识。第一份带 case 的资料已作为手册首条标准，不重复返回。已有内容保留，只补齐缺项。
 围绕本岗位实际成果，说明什么细节使它有效、同一场景下哪些差异会导致失败、自己怎样检查并改进。区分实际观察与推演，说明适用条件。工具操作和格式检查不能代替专业判断。
-readings.approach 如有将原样保留，个人探索不构成固定流程或工具授权。每项结论的 sources 对应 readings.sources 中的资料编号，memo 是个人摘记。保留未决问题和实践局限。标注对应的资料编号 source，整本手册覆盖至少两份。不要虚构引用。
-按以下示例返回完整 JSON，编号按实际依据选择。"""
-    instruction += json.dumps(dict(purpose="岗位定位", concepts="核心概念与联系", standards=example), ensure_ascii=False)
-    instruction += f"\n每个标准的 source 必须是以下资料编号中的单个整数，不能写成数组、字符串或网址：{sorted(ids)}。"
-    material = {"role": role, "readings": docs}
-    prompt = instruction
+readings.approach 如有将原样保留，个人探索不构成固定流程或工具授权。memo 是个人摘记。保留未决问题和实践局限。每条标准的 source 是 readings.sources 中的单个整数编号。整本手册须有三至五个不同标准，覆盖至少两份资料。不要虚构引用。"""
+    example, needs = handbook_request(book, ids)
+    feedback = ""
+    error = ""
+    invalid_replies = 0
     for attempt in range(2):
-        result = ask(prompt, material)
-        try:
-            book = validate_handbook(result, standards.copy(), ids)
+        if not example:
             break
-        except TrainingError as exc:
-            if attempt:
-                raise TrainingError(f"岗位手册连续两次回复格式无效，{exc}。已保留学习记录，可重试整理手册") from None
-            prompt = f"上次手册格式无效，{exc}。请修正后重新返回 JSON，standards 仅列补充项。\n" + instruction
-    # Carry the learner's own account through without letting the summary turn rewrite evidence.
+        update(stage="补齐岗位手册" if draft or attempt else "整理岗位手册")
+        material = {"role": role, "readings": docs}
+        if draft or attempt:
+            material["accepted"] = dict(book)
+        prompt = (feedback + instruction + needs + "只返回示例所示的缺项，编号按实际依据选择。\n"
+                  + json.dumps(example, ensure_ascii=False))
+        result = ask(prompt, material)
+        error = merge_handbook(book, result, ids, first)
+        if error:
+            invalid_replies += 1
+        example, needs = handbook_request(book, ids)
+        if example:
+            feedback = f"上次手册格式无效，{error}。\n" if error else "上次手册尚有缺项。\n"
+            update(stage="已保留手册有效内容，" + needs, handbook_draft=dict(book))
+    if example:
+        reason = "岗位手册连续两次回复格式无效。" if invalid_replies == 2 else "岗位手册待补充。"
+        if error:
+            reason += error + "。"
+        raise Paused(f"{reason}{needs}已保存有效部分，可仅重整手册")
     if "approach" in docs:
         approach = docs["approach"]
         book["approach"] = dict(approach, basis="有练习记录，效果以反馈为准" if approach["practices"]
                                 else "未引用练习，方法待验证")
     update(stage="岗位手册已整理", handbook=book)
     return book
-
-
-def validate_handbook(result, standards, ids):
-    if not isinstance(result, dict) or not isinstance(result.get("standards"), list):
-        raise TrainingError("请只返回含 standards 数组的完整 JSON 对象，不要附加说明或工具调用标记")
-    supplements = result["standards"]
-    # Some replies echo the prefilled case before adding new standards. Keep
-    # the employee's original case and never count the echo as another source.
-    if (standards and supplements and isinstance(supplements[0], dict)
-            and supplements[0].get("name") == standards[0]["name"]):
-        supplements = supplements[1:]
-    count = len(supplements)
-    if not 3 <= len(standards) + count <= 5:
-        raise TrainingError(f"系统已有 {len(standards)} 项标准，本次收到 {count} 项。请返回 {3-len(standards)} 项补充标准")
-    for index, item in enumerate(supplements, 1):
-        entry = {k: field(item, k) for k in ("name", "good", "bad", "check")}
-        source = item.get("source")
-        if type(source) is not int or source not in ids:
-            raise TrainingError(f"补充标准第 {index} 项的 source 必须是单个有效资料编号")
-        if entry["good"] == entry["bad"]:
-            raise TrainingError(f"补充标准第 {index} 项的好坏案例不能相同")
-        if any(item["name"] == entry["name"] for item in standards):
-            raise TrainingError(f"补充标准第 {index} 项的 name 与已有标准重复，请换一个不同的判断维度")
-        standards.append(dict(entry, source=source))
-    cited = {x["source"] for x in standards}
-    if len(cited) < 2:
-        raise TrainingError(f"整本手册只引用了资料 {standards[0]['source']}，请从 {sorted(ids-cited)} 中再选一份资料归纳标准")
-    return dict(purpose=field(result, "purpose", 600), concepts=field(result, "concepts", 900), standards=standards)
 
 
 class Onboarding:
@@ -392,6 +441,8 @@ class Onboarding:
             record.update(usage_summary=previous_usage, usage_summary_turns=old.get("usage_summary_turns", 0))
         if previous:
             record.update(learning=dict(previous, limit=previous["limit"]+extra), sources=old.get("sources", []))
+            if not row and previous.get("finished") and not revisit and old.get("handbook_draft"):
+                record["handbook_draft"] = old["handbook_draft"]
         if row:
             record.update({k: old[k] for k in ("handbook", "sources") if k in old})
         self._save(record)
@@ -421,6 +472,16 @@ class Onboarding:
 
         def update(**fields):
             with self.lock:
+                if "handbook" in fields:
+                    running()
+                    encoded = json.dumps(fields["handbook"], ensure_ascii=False).encode().hex()
+                    saved = self.lab.query(f"""
+                        UPDATE role_training SET handbook=convert_from(decode('{encoded}','hex'),'UTF8')::jsonb,
+                        completed_at=now() WHERE request_id='{key}' AND completed_at IS NULL
+                        RETURNING to_json(true)""")
+                    if not saved:
+                        raise TrainingError("培训状态已变化，请刷新后继续办理上岗")
+                    record.pop("handbook_draft", None)
                 record.update(fields)
                 running()
                 if "stage" in fields:
@@ -475,16 +536,9 @@ class Onboarding:
                         learning.checkpoint("继续研究")
                     # Re-enter the same graph so every study request reserves a
                     # turn and checks its budget before opening a fresh window.
-                    docs = retry_model(study, learning)
-                    book = build_handbook(role, docs, lambda i, m: retry_model(ask, i, m), update)
-                with self.lock:
-                    running()
-                    # psql receives only normalized UUIDs and hex, never model-supplied SQL.
-                    encoded = json.dumps(book, ensure_ascii=False).encode().hex()
-                    self.lab.query(f"""
-                        UPDATE role_training SET handbook=convert_from(decode('{encoded}','hex'),'UTF8')::jsonb,
-                        completed_at=now() WHERE request_id='{key}' AND completed_at IS NULL
-                        RETURNING to_json(true)""")
+                    docs = learning.readings() if learning.state["finished"] else retry_model(study, learning)
+                    build_handbook(role, docs, lambda i, m: retry_model(ask, i, m), update,
+                                   draft=record.get("handbook_draft"))
             with self.lock:
                 running()
                 record.update(stage="正在办理上岗")
