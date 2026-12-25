@@ -1141,6 +1141,191 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
 }
 
 #[tokio::test]
+async fn cross_department_review_confirms_the_accepted_source_before_returning_work() {
+    use ai_company_application::runtime::Work;
+    use ai_company_domain::{identity::TaskId, task::Action};
+    async fn check(db: &Database) {
+        let (org, root, lead) = setup(db).await;
+        org.set_department_leader(root.department_id, 1, Some(lead))
+            .await
+            .unwrap();
+        let (author, provider) = org
+            .hire(
+                profile("计算员"),
+                Assignment {
+                    manager_id: Some(lead),
+                    ..root
+                },
+            )
+            .await
+            .unwrap();
+        let provider = provider.snapshot().id;
+        let dept = org
+            .create_department(root.department_id, "制作部", "")
+            .await
+            .unwrap();
+        let seat = Assignment {
+            department_id: dept.id,
+            manager_id: Some(lead),
+            ..root
+        };
+        let (reviewer, manager) = org.hire(profile("制作负责人"), seat).await.unwrap();
+        let manager = manager.snapshot().id;
+        org.set_department_leader(dept.id, 1, Some(manager))
+            .await
+            .unwrap();
+        let (artist, maker) = org
+            .hire(
+                profile("制作员"),
+                Assignment {
+                    manager_id: Some(manager),
+                    ..seat
+                },
+            )
+            .await
+            .unwrap();
+        let maker = maker.snapshot().id;
+        let human = owner(db).await;
+        let pid = db
+            .create_project(
+                human,
+                NewProject {
+                    id: Uuid::new_v4(),
+                    name: "联合交付".into(),
+                    lead: lead.into_uuid(),
+                    members: vec![provider.into_uuid()],
+                },
+            )
+            .await
+            .unwrap();
+        let [main, source, target, child] = std::array::from_fn(|_| Uuid::new_v4());
+        for (id, parent, employee, output) in [
+            (main, None, lead, "final"),
+            (source, Some(main), provider, "answer"),
+            (target, Some(main), manager, "poster"),
+            (child, Some(target), maker, "poster"),
+        ] {
+            if id == target {
+                sqlx::query(
+                    "INSERT INTO project_members(project_id,employee,status,commission)
+                    VALUES($1,$2,'active',$3)",
+                )
+                .bind(pid)
+                .bind(manager.into_uuid())
+                .bind(main)
+                .execute(db.pool())
+                .await
+                .unwrap();
+                db.change_project(
+                    Human(human),
+                    pid,
+                    Change::Assign {
+                        employee: maker.into_uuid(),
+                        reports_to: Some(manager.into_uuid()),
+                        support_minutes: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let outputs = if id == source {
+                vec![output, "budget"]
+            } else {
+                vec![output]
+            };
+            let brief = json!({"source":{"id":pid,"version":1},"inputs":[{"key":"a","text":"原文"}],"outputs":outputs,"checks":[]});
+            sqlx::query("INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,assignee,state,version,brief,autonomous,project_id)
+                VALUES($1,$2,CASE WHEN $2 IS NULL THEN $3::uuid END,'交付','准确',$4,'working',1,$5,true,$6)")
+                .bind(id).bind(parent).bind(human.into_uuid()).bind(employee.into_uuid()).bind(brief).bind(pid)
+                .execute(db.pool()).await.unwrap();
+        }
+        // The other accepted field is reserved for integration, not the artist or this review.
+        sqlx::query(
+            "INSERT INTO task_bindings(target,input_name,source,output_name,kind,required_at)
+            VALUES($1,'number',$2,'answer','integer','execute'),
+                  ($1,'cost',$2,'budget','integer','integrate')",
+        )
+        .bind(target)
+        .bind(source)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let original = TaskService::new(db, Employee(provider))
+            .submit(
+                TaskId::from_uuid(source),
+                1,
+                "核算".into(),
+                [("answer".into(), json!(21)), ("budget".into(), json!(450))].into(),
+            )
+            .await
+            .unwrap();
+        TaskService::new(db, Employee(lead))
+            .change(original.id, original.version, Action::Approve(None))
+            .await
+            .unwrap();
+        let child = TaskId::from_uuid(child);
+        db.enqueue(maker, Work::Execute(child)).await.unwrap();
+        let execution = db.next_job(artist.id).await.unwrap().unwrap();
+        let inputs = json!([{"input":"number", "source":source, "submission":original.version,
+            "output":"answer", "department":"总部", "employee":provider.into_uuid(), "value":21}]);
+        assert_eq!(execution.coordination.unwrap()["accepted_inputs"], inputs);
+        TaskService::new(db, Employee(maker))
+            .submit(
+                child,
+                1,
+                "完成".into(),
+                [("poster".into(), json!("21"))].into(),
+            )
+            .await
+            .unwrap();
+        db.enqueue(manager, Work::Review(child)).await.unwrap();
+        let review = db.next_job(reviewer.id).await.unwrap().unwrap();
+        assert_eq!(
+            review.coordination.as_ref().unwrap()["accepted_inputs"],
+            inputs
+        );
+        let ask = |version| {
+            json!({"action":"request_input_review","source":source,
+            "submission":version,"output":"answer","question":"是否考虑形状？","progress":"内部草稿"}).to_string()
+        };
+        let stale = ask(original.version + 1);
+        db.checkpoint(&review, &step(Outcome::Coordinate, &stale))
+            .await
+            .unwrap();
+        let review = db.next_job(reviewer.id).await.unwrap().unwrap();
+        assert!(review.progress.contains("复核未发出"));
+        let (out, raw) = action::decision(&review, &ask(original.version)).unwrap();
+        db.checkpoint(&review, &step(out, &raw)).await.unwrap();
+        db.advance_plans().await.unwrap();
+        assert!(db.next_job(reviewer.id).await.unwrap().is_none());
+        let help = db.next_job(author.id).await.unwrap().unwrap();
+        assert!(help.prompt.contains("是否考虑形状") && help.prompt.contains("21"));
+        assert!(!help.prompt.contains("内部草稿"));
+        let (out, raw) = action::decision(
+            &help,
+            r#"{"action":"done","progress":"按形状选择，仍是21"}"#,
+        )
+        .unwrap();
+        db.checkpoint(&help, &step(out, &raw)).await.unwrap();
+        db.advance_plans().await.unwrap();
+        let resumed = db.next_job(reviewer.id).await.unwrap().unwrap();
+        assert_eq!(resumed.id, review.id);
+        let data = resumed.coordination.unwrap();
+        assert_eq!(
+            data["support"][0]["employee"],
+            provider.into_uuid().to_string()
+        );
+        assert_eq!(data["support"][0]["response"], "按形状选择，仍是21");
+        assert!(data["support"][0]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with(&action::input_review_subject(&inputs[0])));
+        assert_eq!(data["accepted_inputs"], inputs);
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn owner_repairs_pending_dependencies_without_accepting_upstream() {
     async fn check(db: &Database) {
         let (org, root, lead) = setup(db).await;

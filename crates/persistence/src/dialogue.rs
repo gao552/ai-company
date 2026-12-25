@@ -22,6 +22,32 @@ async fn resume(tx: &mut Tx<'_>, id: Uuid, note: &str) -> StoreResult<()> {
     Ok(())
 }
 
+async fn send_support(
+    tx: &mut Tx<'_>,
+    job: &Job,
+    recipients: &[Uuid],
+    topic: &str,
+    materials: &[Uuid],
+    minutes: u32,
+    progress: &str,
+) -> StoreResult<()> {
+    if !crate::support::request(tx, job, recipients, topic, materials, minutes).await? {
+        return resume(
+            tx,
+            job.id,
+            &format!("{progress}\n请求未发出，请检查在职人员和附件共享权限。"),
+        )
+        .await;
+    }
+    sqlx::query("UPDATE runtime_jobs SET progress=$2 WHERE id=$1")
+        .bind(job.id)
+        .bind(progress)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    Ok(())
+}
+
 struct Booking {
     origin: Uuid,
     scope: Option<Uuid>,
@@ -329,31 +355,42 @@ pub(super) async fn coordinate(
             };
             resume(tx, job.id, &format!("{progress}\\n{note}")).await
         }
+        Some(Coordination::RequestInputReview {
+            source,
+            submission,
+            output,
+            question,
+            progress,
+        }) => {
+            // Re-resolve the current binding at the checkpoint. Neither a recipient
+            // nor a replacement value can be supplied by the requester.
+            let inputs = crate::input_reminders::accepted_inputs(&mut **tx, job).await?;
+            let task = source.to_string();
+            let source_entry = inputs
+                .iter()
+                .find(|item| {
+                    item["source"] == task
+                        && item["submission"] == submission
+                        && item["output"] == output
+                })
+                .and_then(|item| Some((item["employee"].as_str()?.parse::<Uuid>().ok()?, item)));
+            let Some((reviewer, item)) = source_entry else {
+                return resume(tx, job.id, &format!("{progress}\n复核未发出，来源版本、授权或原交付人已变化。请核对最新输入并向负责人报告，不能自行改值。")).await;
+            };
+            let subject = ai_company_application::action::input_review_subject(item);
+            let topic = format!(
+                "{subject}已验收的值或摘要为 {}。请说明原结论、依据和是否建议修订。\n{question}",
+                item["value"]
+            );
+            send_support(tx, job, &[reviewer], &topic, &[], 30, &progress).await
+        }
         Some(Coordination::RequestSupport {
             recipients,
             topic,
             materials,
             minutes,
             progress,
-        }) => {
-            let sent =
-                crate::support::request(tx, job, &recipients, &topic, &materials, minutes).await?;
-            if !sent {
-                return resume(
-                    tx,
-                    job.id,
-                    &format!("{progress}\n请求未发出，请检查在职人员和附件共享权限。"),
-                )
-                .await;
-            }
-            sqlx::query("UPDATE runtime_jobs SET progress=$2 WHERE id=$1")
-                .bind(job.id)
-                .bind(progress)
-                .execute(&mut **tx)
-                .await
-                .map_err(db_error)?;
-            Ok(())
-        }
+        }) => send_support(tx, job, &recipients, &topic, &materials, minutes, &progress).await,
         Some(Coordination::CheckSupport) => {
             sqlx::query(
                 "UPDATE employee_plans SET support_tools=true WHERE job_id=$1

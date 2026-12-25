@@ -221,6 +221,7 @@ const RECALL_TEAM: &str = "recall_team";
 const REMEMBER_COLLEAGUE: &str = "remember_colleague";
 const REQUEST_INPUT: &str = "request_input";
 const REQUEST_INPUT_REVIEW: &str = "request_input_review";
+
 const FORWARD_INPUTS: &str = "forward_inputs";
 const SHOW_PROGRESS: &str = "show_progress";
 const REQUEST_INSPECTION: &str = "request_inspection";
@@ -243,6 +244,14 @@ pub const STANDALONE_ACTIONS: &[&str] = &[
     LIST_INSPECTIONS,
     INSPECTION_FEEDBACK,
 ];
+
+/// Identify the same field and accepted revision in a support receipt.
+pub fn input_review_subject(item: &Value) -> String {
+    format!(
+        "复核任务 {} 的提交版本 {}，字段 {}。",
+        item["source"], item["submission"], item["output"]
+    )
+}
 
 // Local file selectors are valid only before capture. They are never stored
 // as a substitute for the actual, immutable contents of the snapshot.

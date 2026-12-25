@@ -1069,6 +1069,17 @@ impl Database {
             job.progress.clear();
             return Ok(Some(job));
         }
+        if matches!(job.purpose.as_str(), "execute" | "review" | "integrate")
+            && job
+                .coordination
+                .as_ref()
+                .is_some_and(|c| c["project"].is_object())
+        {
+            let accepted = crate::input_reminders::accepted_inputs(self.pool(), &job).await?;
+            if let Some(data) = job.coordination.as_mut().filter(|_| !accepted.is_empty()) {
+                data["accepted_inputs"] = accepted.into();
+            }
+        }
         let mut prompt = job.prompt;
         // Several reviews may be queued together. Only the reviewer actually
         // picking up the last one can see all previously accepted submissions.

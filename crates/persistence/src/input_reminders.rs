@@ -137,6 +137,59 @@ pub(super) async fn acknowledge(tx: &mut Tx<'_>, plan: Uuid, job: Option<&Job>) 
     Ok(())
 }
 
+/// Resolve both when an employee sees the input and when they ask for a review.
+/// The reviewer owns the parent package, not necessarily the submitted child's inputs.
+pub(super) async fn accepted_inputs<'a>(
+    db: impl sqlx::Executor<'a, Database = Postgres>,
+    job: &Job,
+) -> StoreResult<Vec<Value>> {
+    if !matches!(job.purpose.as_str(), "execute" | "review" | "integrate") {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "WITH scope AS (
+            SELECT w.task_id,j.task_id AS child,t.project_id,t.project_department_id AS dept
+            FROM input_reminder_scope w JOIN runtime_jobs j ON j.id=w.id
+            JOIN tasks t ON t.id=w.task_id AND t.project_id IS NOT NULL
+            WHERE w.id=$1 AND w.employment_id=$2 AND w.purpose=$4
+              AND ((w.state='ready' AND w.steps=$3) OR (w.state='waiting' AND w.steps=$3+1))
+         ), authorized AS (
+            SELECT i.input_name,i.source,i.output_name,i.value
+            FROM scope w JOIN resolved_inputs i ON i.target IN (w.task_id,w.child)
+            JOIN tasks src ON src.id=i.source
+            WHERE i.value IS NOT NULL AND (
+                (i.target=w.task_id AND (i.required_at<>'integrate' OR $4='integrate'
+                    OR ($4='execute' AND i.kind<>'integer')))
+                OR ($4='review' AND i.target=w.child AND src.parent_id=w.task_id))
+            UNION ALL
+            SELECT field.key,c.id,field.key,field.value
+            FROM scope w JOIN tasks c ON c.parent_id=w.task_id
+            JOIN latest_submission l ON l.task_id=c.id
+            CROSS JOIN LATERAL jsonb_each(l.outputs) field
+            WHERE $4='integrate' AND c.state='completed'
+         )
+         SELECT jsonb_build_object('input',i.input_name,'source',src.id,'submission',s.version,
+            'output',i.output_name,'department',d.name,'employee',m.employee,
+            'value',CASE WHEN jsonb_typeof(i.value)='string' AND length(i.value#>>'{}')>1000
+                         THEN to_jsonb(left(i.value#>>'{}',1000)||'…') ELSE i.value END)
+         FROM authorized i JOIN tasks src ON src.id=i.source AND src.state='completed'
+         JOIN scope w ON w.project_id=src.project_id AND w.dept<>src.project_department_id
+         JOIN latest_submission s ON s.task_id=src.id
+         JOIN departments d ON d.id=src.project_department_id
+         LEFT JOIN active_project_members m ON m.project_id=src.project_id AND m.employee=src.assignee
+           AND m.department_id=d.id AND m.support_until IS NULL
+         WHERE jsonb_typeof(i.value) IN ('number','string')
+         ORDER BY src.id,i.output_name,i.input_name",
+    )
+    .bind(job.id)
+    .bind(job.employment.into_uuid())
+    .bind(job.steps)
+    .bind(&job.purpose)
+    .fetch_all(db)
+    .await
+    .map_err(db_error)
+}
+
 pub(crate) async fn context(db: &Database, job: &Job) -> StoreResult<Option<Value>> {
     if job.coordination.is_none()
         || !matches!(
