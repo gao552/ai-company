@@ -125,6 +125,14 @@ fn parse_tagged(text: &str) -> Option<Value> {
             Some("knowledge") => &["action", "request", "memo"],
             Some("finish_knowledge" | "finish_study") => &["action", "takeaway"],
             Some("request_help" | "request_input") => &["action", "request", "progress"],
+            Some("request_input_review") => &[
+                "action",
+                "source",
+                "submission",
+                "output",
+                "question",
+                "progress",
+            ],
             Some("request_access") => &["action", "kind", "request", "progress"],
             Some("forward_inputs") => &["action", "task_id", "inputs", "progress"],
             Some("show_progress") => &["action", "outputs", "progress"],
@@ -350,6 +358,23 @@ mod tests {
         ] {
             assert!(decode(&bad).is_none());
         }
+    }
+    #[test]
+    fn input_review_preserves_the_submission_and_cannot_choose_a_recipient() {
+        let raw = envelope(
+            "tool",
+            &[
+                ("action", "request_input_review"),
+                ("source", "task-id"),
+                ("submission", "3"),
+                ("output", "answer"),
+                ("question", "请核对前提"),
+                ("progress", "等待复核"),
+            ],
+        )
+        .replace("submission\" string=\"true", "submission\" string=\"false");
+        assert_eq!(decode(&raw).unwrap()["submission"], 3);
+        assert!(decode(&raw.replace("name=\"source\"", "name=\"recipient\"")).is_none());
     }
     #[test]
     fn reject_mixed_or_ambiguous_envelopes() {
