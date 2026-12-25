@@ -82,7 +82,7 @@ async fn hold_tool_recovery(tx: &mut Transaction<'_, Postgres>, ids: &[Uuid]) ->
             OR (j.state=a.job_state AND a.step=j.steps AND (j.state IN ('failed','ready')
                OR (j.state='waiting' AND a.action='wait' AND j.purpose IN ('execute','integrate')))))
          AND EXISTS (SELECT FROM work_tool_calls c WHERE c.attempt_id=a.id
-            AND c.tool NOT IN ('list','read','result','read_image','inspect_images','read_context',
+            AND c.tool NOT IN ('list','read','result','read_image','inspect_images','read_context','coordination',
               'read_evidence','read_file','list_files','view_image','search_files','read_shared_file',
               'imageView','webSearch','grep','glob','search','fetch','think','denied')
             AND c.outcome NOT IN ('denied','unavailable','invalid_input')

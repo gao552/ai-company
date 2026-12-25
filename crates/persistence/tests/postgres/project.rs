@@ -1609,11 +1609,64 @@ async fn owner_can_recover_only_the_failed_seat_and_limit_only_automatic_dispatc
         read.tool_started(Uuid::new_v4(), "read", chrono::Utc::now())
             .await
             .unwrap();
+        read.tool_started(Uuid::new_v4(), "coordination", chrono::Utc::now())
+            .await
+            .unwrap();
+        let denied = Uuid::new_v4();
+        read.tool_started(denied, "write", chrono::Utc::now())
+            .await
+            .unwrap();
+        read.tool_finished(denied, "denied", None, chrono::Utc::now())
+            .await
+            .unwrap();
         db.interrupt_unfinished_work().await.unwrap();
         let job = db.automatic_job(person.id).await.unwrap().unwrap();
         // An interrupted turn without any tool remains safe to resume.
         db.start_attempt(&job).await.unwrap();
         db.interrupt_unfinished_work().await.unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        // A committed continuation is safe only when the write has a receipt.
+        let committed = db.start_attempt(&job).await.unwrap();
+        let call = Uuid::new_v4();
+        committed
+            .tool_started(call, "pwsh", chrono::Utc::now())
+            .await
+            .unwrap();
+        committed
+            .tool_finished(call, "ok", Some(0), chrono::Utc::now())
+            .await
+            .unwrap();
+        committed
+            .checkpoint(&job, &step(Outcome::Continue, "已保存"))
+            .await
+            .unwrap();
+        db.interrupt_unfinished_work().await.unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        assert_eq!(job.progress, "已保存");
+        let uncertain = db.start_attempt(&job).await.unwrap();
+        uncertain
+            .tool_started(Uuid::new_v4(), "pwsh", chrono::Utc::now())
+            .await
+            .unwrap();
+        uncertain
+            .checkpoint(&job, &step(Outcome::Continue, "等待结果"))
+            .await
+            .unwrap();
+        assert!(db.automatic_job(person.id).await.unwrap().is_none());
+        let receipt = pending(&db.operations(human, pid, None).await.unwrap());
+        assert_eq!(receipt["tools"][0]["outcome"], "unknown");
+        db.operations(
+            human,
+            pid,
+            Some(ConfirmRecovery {
+                job: first,
+                step: job.steps + 1,
+                attempt: serde_json::from_value(receipt["attempt"].clone()).unwrap(),
+                note: "已检查命令结果".into(),
+            }),
+        )
+        .await
+        .unwrap();
         let job = db.automatic_job(person.id).await.unwrap().unwrap();
         db.checkpoint(&job, &step(Outcome::Done, "公开意见"))
             .await
