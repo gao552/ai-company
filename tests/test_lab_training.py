@@ -302,6 +302,19 @@ class TrainingTest(unittest.TestCase):
         self.assertIn("请返回 1 项", prompt)
         self.assertNotIn("不应入册", json.dumps(material, ensure_ascii=False))
 
+    def test_full_reply_can_supply_a_missing_citation_without_discarding_the_draft(self):
+        docs = dict(sources=[dict(id=2, case=CASE), dict(id=4)])
+        item = dict(name="原有标准", good="清楚", bad="缺失", check="对照原文", source=2)
+        draft = dict(purpose="岗位定位", concepts="核心概念", standards=[item])
+        rows = [dict(item, name=f"补充标准{i}") for i in range(4)]
+        other = dict(item, name="另一份依据", source=4)
+        ask = Mock(side_effect=[draft, dict(standards=rows + [other])])
+        book = training.build_handbook({}, docs, ask, {}.update)
+        self.assertEqual(book["standards"], [CASE, item, *rows[:2], other])
+        self.assertEqual(ask.call_count, 2)
+        with self.assertRaisesRegex(training.Paused, "只引用了资料 2"):
+            training.build_handbook({}, docs, Mock(side_effect=[draft, dict(standards=rows)]), {}.update)
+
     def test_handbook_continues_after_reopen_with_no_study_budget(self):
         lab = room.Lab()
         calls = []

@@ -265,11 +265,13 @@ def merge_handbook(book, reply, ids, first):
                 errors.append(f"补充标准第 {index} 项的 name 与已有标准重复，请换一个不同的判断维度")
                 continue
         kept[name] = dict(entry, source=source)
-    if len(kept) > 5:
-        return "已有和补充的不同标准合计超过五项，请只补缺项"
-    # Reserve one slot if another source is still needed.
-    limit = 4 if len({s["source"] for s in kept.values()}) == 1 else 5
-    book["standards"] = list(kept.values())[:limit]
+    # A full replacement reply may contain more rows than the draft needs.
+    # Keep the accepted rows first and reserve the last slot for a second source.
+    standards = list(kept.values())
+    if len(standards) > 4 and len({s["source"] for s in standards[:4]}) == 1:
+        source = standards[0]["source"]
+        standards = standards[:4] + [s for s in standards[4:] if s["source"] != source]
+    book["standards"] = standards[:5]
     return errors[0] if errors else ""
 
 
