@@ -92,6 +92,24 @@ pub struct SandboxPreflightReport {
     pub isolation_enforced: bool,
 }
 
+fn report_headless_tool(
+    native: &mut crate::runtime::NativeCalls,
+    emit: EventCallback<'_>,
+    step: u64,
+    event: &Value,
+) {
+    // DSH headless JSON uses callId on both events. ACP uses toolCallId.
+    let key = event
+        .get("callId")
+        .or_else(|| event.get("toolCallId"))
+        .unwrap_or(&event["id"]);
+    if event["type"] == "tool_result" {
+        native.finish(emit, key, event);
+    } else if let Some(name) = event["tool"].as_str() {
+        native.start(emit, step, key, name);
+    }
+}
+
 pub fn openai_base_url(endpoint: &str) -> String {
     let trimmed = endpoint.trim().trim_end_matches('/');
     trimmed
@@ -1053,18 +1071,8 @@ impl DshHarness {
                     }
                     _ => {}
                 },
-                Some("tool_call") => {
-                    if let Some(name) = ev["tool"].as_str() {
-                        native.start(
-                            on_event,
-                            current_step,
-                            ev.get("toolCallId").unwrap_or(&ev["id"]),
-                            name,
-                        );
-                    }
-                }
-                Some("tool_result") => {
-                    native.finish(on_event, ev.get("toolCallId").unwrap_or(&ev["id"]), &ev);
+                Some("tool_call" | "tool_result") => {
+                    report_headless_tool(&mut native, on_event, current_step, &ev);
                     if ev["status"].as_str() == Some("error") {
                         let code = ev["error"]["code"].as_str().unwrap_or_default();
                         let text = ev["result"].as_str().unwrap_or_default();
@@ -1620,6 +1628,32 @@ pub fn unwrap_json_response(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_correlates_receipts_by_call_id_and_leaves_interrupted_writes_open() {
+        use serde_json::json;
+        let events = std::sync::Mutex::new(Vec::new());
+        let emit = |event| events.lock().unwrap().push(event);
+        let mut native = crate::runtime::NativeCalls::default();
+        for event in [
+            json!({"type":"tool_call","callId":"a","tool":"pwsh","input":{}}),
+            json!({"type":"tool_call","callId":"b","tool":"pwsh","input":{}}),
+            json!({"type":"tool_result","callId":"b","status":"error","result":"private"}),
+            json!({"type":"tool_result","callId":"a","status":"completed","result":"private"}),
+            json!({"type":"tool_call","callId":"c","tool":"write","input":{}}),
+        ] {
+            report_headless_tool(&mut native, &emit, 3, &event);
+        }
+        let events = events.lock().unwrap();
+        assert!(matches!(&events[..], [
+            RuntimeEvent::ToolCall { id: a, .. },
+            RuntimeEvent::ToolCall { id: b, .. },
+            RuntimeEvent::ToolResult { id: failed, status: "failed", .. },
+            RuntimeEvent::ToolResult { id: ok, status: "ok", .. },
+            RuntimeEvent::ToolCall { step: 3, tool, .. },
+        ] if a == ok && b == failed && tool == "write"));
+        assert!(!format!("{events:?}").contains("private"));
+    }
 
     #[test]
     fn openai_base_url_strips_chat_completions_suffix() {
