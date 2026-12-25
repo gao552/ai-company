@@ -1349,6 +1349,7 @@ impl DshHarness {
         let script_body = concat!(
             "param([string]$OtherWs, [string]$OtherTmp, [string]$Mode)\r\n",
             "$ErrorActionPreference = 'Stop'\r\n",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n",
             "Write-Output ('CWD=' + (Get-Location).Path)\r\n",
             "Write-Output ('TEMP=' + $env:TEMP)\r\n",
             "if ($Mode -eq 'workspace-write') {\r\n",
@@ -1835,10 +1836,7 @@ mod tests {
             .join("..")
             .join("target")
             .join("tmp")
-            .join(format!(
-                "dsh-preflight-test-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
+            .join(format!("dsh-预检-{}", uuid::Uuid::new_v4().simple()));
         let h = DshHarness::new(DshConfig {
             exe,
             bin_js_url,
@@ -1857,7 +1855,7 @@ mod tests {
         let report = h
             .preflight_report()
             .await
-            .expect("Windows sandbox preflight on E: drive should pass without admin");
+            .expect("Windows sandbox preflight should support non-ASCII workspace paths");
         assert!(report.workspace_write_ok);
         assert!(report.temp_write_ok);
         assert!(report.cross_employee_write_denied);
