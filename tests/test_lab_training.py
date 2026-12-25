@@ -213,10 +213,17 @@ class TrainingTest(unittest.TestCase):
             except ValueError:
                 executions.append(text)
                 if len(executions) == 1:
+                    return {"action": "request_access", "kind": "environment",
+                            "request": "需要本机查看器", "progress": "资源申请前私有记录"}
+                if len(executions) == 2:
                     return {"action": "request_help", "request": "请在浏览器确认登录", "progress": "协助前私有记录"}
-                draft = "甲"*4000 + "待补说明" + "乙"*4000 if len(executions) == 2 else "示例结果"
+                draft = "甲"*4000 + "待补说明" + "乙"*4000 if len(executions) == 3 else "示例结果"
                 return {"progress": "完成", "outputs": {"answer": draft},
                         "verification": dict(method="抽查", outcome="passed", evidence="抽查内容完整")}
+            if "boundary_review" in x:
+                return {"verdict": "allow"}
+            if set(x) == {"candidates"}:
+                return {"entries": []}
             if "candidates" in x:
                 return {"hints": []}
             if "standards" in x:
@@ -308,6 +315,14 @@ class TrainingTest(unittest.TestCase):
             wait_for(lambda s:any(t["state"]=="failed" for t in s["training"]))
             with room.LOCK:
                 lab.command("/hire", approve)
+            pending = wait_for(lambda s: any(j["access_kind"] for j in s["jobs"]))
+            access = next(j for j in pending["jobs"] if j["access_kind"])
+            self.assertEqual(access["access_kind"], "environment")
+            self.assertNotIn("资源申请前私有记录", json.dumps(pending, ensure_ascii=False))
+            with room.LOCK:
+                after = lab.command("/iteration", dict(action="decide_access", job=access["id"],
+                                    step=access["steps"], approve=True, note="已配置查看器"))
+            self.assertNotIn("资源申请前私有记录", json.dumps(after, ensure_ascii=False))
             waiting = wait_for(lambda s: any(j["owner_request"] for j in s["jobs"]))
             job = next(j for j in waiting["jobs"] if j["owner_request"])
             self.assertEqual(job["state"], "waiting")
@@ -370,9 +385,10 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(reviewed["task_review"], "已核对方案")
             self.assertEqual(reviewed["self_review"], ["实测留到实施阶段"])
             self.assertEqual(len(reviews), 3)
-            self.assertIn("所有者已确认完成", executions[1])
-            self.assertIn("需补充方案说明", executions[2])
-            self.assertEqual(len(executions), 3)
+            self.assertIn("已配置查看器", executions[1])
+            self.assertIn("所有者已确认完成", executions[2])
+            self.assertIn("需补充方案说明", executions[3])
+            self.assertEqual(len(executions), 4)
             # Finishing the first project must leave the company and the new hire intact.
             state = wait_for(lambda s:any(t["id"]==lab.root and t["state"]=="submitted" for t in s["tasks"]))
             self.assertTrue({"meeting","plan","kickoff","review"} <= {phase for _,phase,_ in knowledge})

@@ -36,6 +36,36 @@ test('employee assistance, project pause and colleague waits stay visible', () =
   assert.equal(view({jobs:[],people:{other:{name:'同事甲'}},operations:{waits}}).person.label,'等待同事甲 · 验收');
 });
 
+test('access, tool failure and recovery have distinct labels', () => {
+  const waiting={...job,state:'waiting',owner_request:'申请'};
+  const failed={...job,state:'failed'};
+  const label=outcome=>view({jobs:[failed],attempts:[{...attempt,step:2,finished_at:finish,
+    tools:[{...tool,finished_at:finish,outcome}]}]}).person.label;
+  assert.equal(view({jobs:[{...waiting,access_kind:'material'}]}).person.label,'待授权资料');
+  assert.equal(view({jobs:[{...waiting,access_kind:'environment'}]}).person.label,'待确认环境资源');
+  assert.equal(label('denied'),'工具权限不足');
+  assert.equal(label('unavailable'),'执行环境不可用');
+  assert.equal(label('exit_error'),'运行失败');
+  assert.equal(view({jobs:[failed],operations:{jobs:[{...failed,recovery:{attempt:'a'}}]}}).person.label,'待核实工具结果');
+});
+
+test('editing an input keeps whole-task prerequisites separate and pins the displayed version', () => {
+  const nodes={},calls=[];
+  const $=id=>nodes[id]??={value:'',options:[],showModal(){}};
+  const task={id:'t',version:4,parent:'p',dependencies:['s'],bindings:[{input:'number',kind:'integer',source:'s'}]};
+  const source=html.slice(html.indexOf('let editingDependency;'),html.indexOf('function drawStages('));
+  runInNewContext(source+'\neditDependency(task)',{task,state:{tasks:[task,{id:'s',parent:'p'}]},$,
+    txt(){},show(){},option(){return ''},act(action,payload){calls.push(JSON.parse(JSON.stringify(payload)))}});
+  $('dependencyReason').value='调整输入';
+  $('dependencyMode').value='owner';$('dependencyInput').value='number';$('dependencyValue').value='21';
+  $('saveDependency').onclick();
+  $('dependencyMode').value='remove';$('dependencySource').value='s';
+  $('saveDependency').onclick();
+  const base={task_id:'t',expected:4,reason:'调整输入'};
+  assert.deepEqual(calls,[{...base,action:'replace_input',input:'number',replacement:{type:'owner',value:21}},
+    {...base,action:'dependency',prerequisite:'s',required:false}]);
+});
+
 test('tool records retain exit zero, failure and missing results, including after a retry', () => {
   const failed = {...attempt,outcome:'interrupted',finished_at:finish,
     tools:[{...tool,outcome:'unknown',finished_at:finish}]};

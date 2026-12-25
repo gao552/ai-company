@@ -199,6 +199,14 @@ fn company_home(home: &Path, workspace: &Path) -> Result<PathBuf> {
 }
 
 impl Client {
+    #[cfg(windows)]
+    pub(super) async fn close_probe(mut self) -> Result<()> {
+        // Its working directory stays locked until the child has actually exited.
+        self._child.kill().await?;
+        self._tree.defuse();
+        Ok(())
+    }
+
     pub async fn start(
         runtime: &CodexRuntime,
         cwd: &Path,
@@ -373,6 +381,13 @@ impl Client {
                 "Codex 请求了未经授权的操作"
             );
             // RPC errors can include prompts, paths or raw provider payloads.
+            if method == "thread/start"
+                && msg["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("native MXC is unavailable on this executor"))
+            {
+                anyhow::bail!("当前 Windows 执行环境无法使用原生 MXC 沙箱，已停止执行");
+            }
             ensure!(
                 msg.get("result").is_some(),
                 "Codex {method} 失败（{}），请检查版本、账号与权限配置",

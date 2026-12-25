@@ -71,20 +71,54 @@ async fn close_tools(
     Ok(())
 }
 
+// Only project jobs have an owner recovery channel. Hold a failed tool
+// turn even if a receipt arrived: its effects may precede the checkpoint.
+async fn hold_tool_recovery(tx: &mut Transaction<'_, Postgres>, ids: &[Uuid]) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE runtime_jobs j SET state='failed',recovery_attempt=a.id
+         FROM work_attempts a
+         WHERE a.id=ANY($1) AND a.job_id=j.id AND j.recovery_attempt IS NULL
+         AND ((a.outcome IN ('interrupted','checkpoint_error') AND j.state='ready' AND a.step=j.steps+1)
+            OR (j.state=a.job_state AND a.step=j.steps AND (j.state IN ('failed','ready')
+               OR (j.state='waiting' AND a.action='wait' AND j.purpose IN ('execute','integrate')))))
+         AND EXISTS (SELECT FROM work_tool_calls c WHERE c.attempt_id=a.id
+            AND c.tool NOT IN ('list','read','result','read_image','inspect_images','read_context',
+              'read_evidence','read_file','list_files','view_image','search_files','read_shared_file',
+              'imageView','webSearch','grep','glob','search','fetch','think','denied')
+            AND c.outcome NOT IN ('denied','unavailable','invalid_input')
+            AND (a.job_state IS NULL OR a.job_state='failed' OR c.outcome IN ('unknown','interrupted','timeout')))
+         AND EXISTS (SELECT FROM job_projects x WHERE x.id=j.id AND x.project_id IS NOT NULL)",
+    )
+    .bind(ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
 impl Database {
-    /// One automatic dispatcher per company. A process restart never replays tools.
+    /// One automatic dispatcher per company. Close receipts and block replay atomically.
     pub async fn interrupt_unfinished_work(&self) -> StoreResult<()> {
-        sqlx::query(
-            "WITH ended AS (
-            UPDATE work_attempts SET finished_at=clock_timestamp(),outcome='interrupted'
-            WHERE finished_at IS NULL RETURNING id)
-            UPDATE work_tool_calls SET finished_at=clock_timestamp(),outcome='interrupted'
-            WHERE attempt_id IN (SELECT id FROM ended) AND finished_at IS NULL",
+        let mut tx = self.pool().begin().await.map_err(db_error)?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE work_attempts SET finished_at=clock_timestamp(),outcome='interrupted'
+             WHERE finished_at IS NULL RETURNING id",
         )
-        .execute(self.pool())
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_error)?;
-        Ok(())
+        if !ids.is_empty() {
+            sqlx::query(
+                "UPDATE work_tool_calls SET finished_at=clock_timestamp(),outcome='interrupted'
+                WHERE attempt_id=ANY($1) AND finished_at IS NULL",
+            )
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            hold_tool_recovery(&mut tx, &ids).await?;
+        }
+        tx.commit().await.map_err(db_error)
     }
 
     pub async fn start_attempt(&self, job: &Job) -> StoreResult<Self> {
@@ -121,6 +155,9 @@ impl Database {
         .await
         .map_err(db_error)?;
         close_tools(&mut tx, id, "interrupted").await?;
+        if reason == "checkpoint_error" {
+            hold_tool_recovery(&mut tx, &[id]).await?;
+        }
         tx.commit().await.map_err(db_error)
     }
 
@@ -235,6 +272,7 @@ impl Database {
                 },
             )
             .await?;
+            hold_tool_recovery(tx, &[id]).await?;
         }
         Ok(())
     }

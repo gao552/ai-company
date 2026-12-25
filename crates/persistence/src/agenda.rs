@@ -155,6 +155,7 @@ impl AgendaStore for Database {
             "UPDATE runtime_jobs j SET state=CASE WHEN $3 THEN 'waiting' ELSE 'ready' END,
             steps=j.steps+1,queue_position=DEFAULT,updated_at=now()
             FROM scoped_runtime_jobs s WHERE j.id=$1 AND j.steps=$2 AND s.id=j.id
+              AND j.recovery_attempt IS NULL
               AND CASE WHEN $3 THEN j.state='ready' ELSE j.state IN ('waiting','failed') END",
         )
         .bind(job)
@@ -281,7 +282,8 @@ impl AgendaStore for Database {
         match action {
             PlanAction::Retry => {
                 let retried=sqlx::query("UPDATE runtime_jobs j SET state='ready',queue_position=DEFAULT,updated_at=now()
-                   FROM scoped_runtime_jobs s WHERE j.id=$1 AND s.id=j.id AND j.state='failed' AND j.purpose='agenda'")
+                   FROM scoped_runtime_jobs s WHERE j.id=$1 AND s.id=j.id AND j.state='failed' AND j.purpose='agenda'
+                     AND j.recovery_attempt IS NULL")
                     .bind(job).execute(&mut *tx).await.map_err(db_error)?;
                 if retried.rows_affected() != 1 {
                     return Err(Error::Conflict);

@@ -420,6 +420,62 @@ class GraphTests(unittest.TestCase):
         self.assertIn("换首词", session.state["last"]["notice"])
         self.assertEqual(session.state["history"][-1]["repeat_of"], 3)
 
+    def test_failed_downloads_suggest_untried_hits_and_pause_a_loop_without_losing_sources(self):
+        session = self.open(12)
+        hits = [dict(title=f"资料{i}", url=f"https://example.org/{i}") for i in range(1, 5)]
+        with patch.object(research, "search", return_value=hits), patch.object(research, "download", fixture_doc):
+            session.apply(dict(action="search", query="案例"))
+            session.apply(dict(action="fetch", search=1, rank=1))
+        ranks = iter([2, 3, 2, 3, 2])
+        ask = Mock(side_effect=lambda *_: dict(action="fetch", search=1, rank=next(ranks)))
+        with patch.object(research, "download", side_effect=research.ResearchError("HTTP 403")), \
+                self.assertRaisesRegex(learning.Paused, "重复取回失败"):
+            session.run(ask)
+        third = ask.call_args_list[2].args[1]
+        self.assertEqual(third["last"]["alternatives"], [dict(rank=4, title="资料4")])
+        self.assertEqual([r["failed_rank"] for r in third["recent"]], [2, 3])
+        resumed = self.open()
+        self.assertEqual(resumed.state["used"], 5)
+        self.assertEqual(len(resumed.sources), 1)
+        actions = iter([dict(action="fetch", search=1, rank=2),
+                        dict(action="finish", conclusion="已取得原文", sources=[1, 2], approach=APPROACH, case=CASE)])
+        with patch.object(research, "download", fixture_doc):
+            self.assertEqual(len(resumed.run(lambda *_: next(actions))["sources"]), 2)
+        self.assertEqual(resumed.state["used"], 7)
+
+    def test_search_landing_challenges_and_titles_cannot_be_originals(self):
+        study = self.open()
+        for url, html in (("https://www.bing.com/search?q=x", "<title>查询结果</title>网页"),
+                          ("https://ref.test/check", "<title>百度安全验证</title>请验证"),
+                          ("https://ref.test/empty", "<title>空白页面</title><script>code</script>")):
+            with self.subTest(url=url), patch.object(research, "download", return_value=research.Download(
+                    url, "text/html", html.encode())), self.assertRaises(research.ResearchError):
+                study.apply(dict(action="fetch", url="https://ref.test/start"))
+        self.assertFalse(study.sources)
+
+    def test_only_shown_originals_count_after_budget_resume(self):
+        study = self.open(3)
+        finish = dict(action="finish", conclusion="总结", sources=[1, 2], approach=APPROACH)
+        steps = iter([dict(action="fetch", url="https://example.org/1", link_offset=0),
+                      dict(action="fetch", url="https://example.org/2"), dict(finish, case=CASE)])
+        with patch.object(research, "download", fixture_doc), self.assertRaisesRegex(learning.TurnLimit, "还缺 1 份"):
+            study.run(lambda *_: next(steps))
+        resumed = self.open(5)
+        self.assertIn("资料 1 尚未展示", resumed.state["last"]["error"])
+        self.assertIn("还缺 1 份", resumed.context()["pending"][0])
+        self.assertFalse(resumed.state["finished"])
+        resumed.apply(dict(action="read", source=1, offset=10000))
+        with self.assertRaisesRegex(learning.InvalidAction, "尚未展示"):
+            resumed.apply(finish)
+        steps = iter([dict(action="read", source=1), finish])
+        self.assertEqual(len(resumed.run(lambda *_: next(steps))["sources"]), 2)
+        self.assertEqual(resumed.state["used"], 5)
+        resumed.sources[1].pop("case")
+        resumed.checkpoint("旧档误记为已完成")
+        with self.assertRaises(learning.TurnLimit):
+            self.open().run(lambda *_: self.fail("未追加预算"))
+        self.assertFalse(self.open().state["finished"])
+
     def test_alternating_reviews_warn_then_pause_and_allow_new_work(self):
         session = self.open(9)
         recall = dict(action="recall", goal=1)

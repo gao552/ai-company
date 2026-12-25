@@ -84,6 +84,7 @@ pub(super) async fn checkpoint(
     };
     let (previous, study_id, owner): (Option<Value>, Option<Uuid>, Uuid) = sqlx::query_as(
         "UPDATE runtime_jobs j SET state=$5,steps=j.steps+1,queue_position=DEFAULT,
+            recovery_note=CASE WHEN $5='failed' THEN j.recovery_note END,
             input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),
             team_lookup=CASE WHEN (j.team_lookup->>'step')::bigint=j.steps
                 THEN jsonb_set(j.team_lookup,'{step}',to_jsonb(j.steps+1)) END,

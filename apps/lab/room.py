@@ -34,8 +34,9 @@ JOB_PROGRESS = """CASE WHEN r.purpose='agenda' OR r.owner_request IS NOT NULL OR
  WHEN r.purpose='meeting' THEN r.progress
  WHEN r.purpose='plan' AND r.progress IS JSON OBJECT THEN (r.progress::jsonb-'follow_up')::text
  WHEN r.purpose IN ('execute','integrate') AND (r.state='done' OR EXISTS (
-     SELECT FROM audit_records a WHERE a.target_id=r.id AND a.action='assistance.answer'
-       AND a.before->>'step'=r.steps::text)) THEN ''
+     SELECT FROM audit_records a WHERE a.target_id=r.id AND
+       ((a.action='assistance.answer' AND a.before->>'step'=r.steps::text)
+        OR (a.action='access.request' AND a.after->>'step'=r.steps::text)))) THEN ''
  ELSE left(r.progress,4000) END"""
 PENDING_REQUESTS = """SELECT coalesce(json_agg(json_build_object('id',id,'actor',requester_employment_id,
  'title',role_title,'reason',reason,'version',version,'skills',skills_required,
@@ -47,7 +48,7 @@ PENDING_REQUESTS = """SELECT coalesce(json_agg(json_build_object('id',id,'actor'
 SNAPSHOT = f"""
 SELECT json_build_object(
  'jobs',(SELECT coalesce(json_agg(j ORDER BY j.queue_position),'[]') FROM
- (SELECT r.id,r.employment_id,r.task_id,r.task_version,r.purpose,r.meeting_id,r.dialogue_round,r.owner_request,
+ (SELECT r.id,r.employment_id,r.task_id,r.task_version,r.purpose,r.meeting_id,r.dialogue_round,r.owner_request,r.access_kind,
  {JOB_STATE} AS state,r.steps,r.updated_at,r.queue_position,
  r.input_tokens,r.output_tokens, {JOB_PROGRESS} AS progress,
  CASE WHEN r.purpose='execute' AND r.state='done' AND r.progress IS JSON OBJECT
@@ -65,7 +66,10 @@ SELECT json_build_object(
   FROM selected_jobs r JOIN work_attempts a ON a.job_id=r.id JOIN employments e ON e.id=r.employment_id) x),
  'tasks',(SELECT coalesce(json_agg(json_build_object('id',id,'parent',parent_id,'actor',coalesce(assignee,candidate),
  'title',objective,'version',version,'state',state,'delivery',delivery,
- 'criteria',criteria,'outputs',brief->'outputs','spec_refs',brief->'spec_refs','source',brief->'source')),'[]') FROM tasks WHERE id IN (SELECT * FROM selected)),
+ 'dependencies',ARRAY(SELECT prerequisite FROM task_dependencies WHERE task_id=t.id ORDER BY prerequisite),
+ 'bindings',ARRAY(SELECT json_build_object('input',input_name,'source',source,'output',output_name,'kind',kind,'phase',required_at)
+    FROM task_bindings WHERE target=t.id ORDER BY input_name),
+ 'criteria',criteria,'outputs',brief->'outputs','spec_refs',brief->'spec_refs','source',brief->'source')),'[]') FROM tasks t WHERE id IN (SELECT * FROM selected)),
  'events',(SELECT coalesce(json_agg(json_build_object('time',occurred_at,'action',action,'task',task_id,'version',version,
  'actor',actor_employment,'note',left(note,4000)) ORDER BY occurred_at),'[]') FROM task_events WHERE task_id IN (SELECT * FROM selected)),
  'requests',({PENDING_REQUESTS}),
@@ -403,11 +407,10 @@ class Lab(CompanyLifecycle):
         return Path(info["layout"]["root"]), info
 
     def _preflight(self, exe, env, backend):
-        if self.execution_policy:
-            if backend == "codex" and (not self.codex_exe or not company_codex_home(env)):
-                raise RuntimeError("请配置公司独立的 RUNTIME_CODEX_HOME、config.toml 和 Codex CLI")
-            if backend in self._verified_backends:
-                return
+        if self.execution_policy and backend == "codex" and (not self.codex_exe or not company_codex_home(env)):
+            raise RuntimeError("请配置公司独立的 RUNTIME_CODEX_HOME、config.toml 和 Codex CLI")
+        if backend in self._verified_backends:
+            return
         preflight = subprocess.run(
             [exe, "preflight-sandbox"], cwd=ROOT, env=dict(env, RUNTIME_HARNESS=backend),
             creationflags=HIDDEN, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45
@@ -417,20 +420,29 @@ class Lab(CompanyLifecycle):
             raise RuntimeError(f"{backend} 员工沙箱环境预检未通过：" + detail[-600:])
         if self.execution_policy:
             verify_isolation(self.execution_policy, backend, json.loads(preflight.stdout))
+        elif os.name == "nt" and self.project_id and backend == "codex":
+            report = json.loads(preflight.stdout)
+            if report.get("backend") != "codex" or report.get("workspace_preflight") != "passed":
+                raise RuntimeError("缺少 Windows Codex 工作区预检结果，请检查服务版本和 MXC 配置")
         name = "preflight.json" if backend == self.harness else f"preflight-{backend}.json"
         (self.folder / name).write_text(preflight.stdout, encoding="utf-8")
-        self._verified_backends.add(backend)
+        if self.execution_policy or self.project_id:
+            self._verified_backends.add(backend)
 
     def _launch_server(self, exe, env, rotate_token=False):
+        # A successful check belongs only to the current server and workspace.
+        self._verified_backends.clear()
         if self.execution_policy:
-            # Check each selected backend once per server/workspace before resuming.
-            # New assignments are checked before they reach the live routing file.
-            self._verified_backends.clear()
             self._preflight_env = training_env(env)
             for backend in dict.fromkeys([self.harness, *self.bindings.values()]):
                 self._preflight(exe, self._preflight_env, backend)
         elif self.harness == "codex" or (self.harness == "dsh" and self.project_id):
             self._preflight(exe, env, self.harness)
+            if os.name == "nt" and self.project_id and self.harness == "dsh":
+                self._preflight_env = training_env(env)
+                self._preflight_env["AI_COMPANY_PROJECT_SOURCE"] = env["AI_COMPANY_PROJECT_SOURCE"]
+                if "codex" in self.bindings.values():
+                    self._preflight(exe, self._preflight_env, "codex")
             env["RUNTIME_SANDBOX_PREFLIGHT"] = "false"
         if self.onboarding is None:
             self.onboarding = Onboarding(self, LOCK, exe, env)
@@ -868,10 +880,10 @@ class Lab(CompanyLifecycle):
         failed_training = [v["id"] for v in records.values() if v.get("state") == "failed"]
         alerts = []
         for j in ops.get("jobs", []):
-            kind = ("failed" if j["state"] == "failed" and not j.get("retry_at") else "stalled" if j["stalled"]
+            kind = ("recovery" if j.get("recovery") else "failed" if j["state"] == "failed" and not j.get("retry_at") else "stalled" if j["stalled"]
                     else "waiting" if j["state"] == "waiting" and not j["assistance"] else None)
             if kind:
-                alerts.append(dict(kind=kind, id=j["id"], task=j["task_id"], step=j["steps"],
+                alerts.append(dict(kind=kind, id=j["id"], task=j["task_id"], step=j["steps"], recovery=j.get("recovery"),
                                    purpose=j["purpose"], failures=j["failures"],
                                    name=self.people.get(j["employment_id"], {}).get("name", "")))
         waits = ops.get("waits", [])
@@ -893,8 +905,9 @@ class Lab(CompanyLifecycle):
             raise ValueError("请检查本地 DSH 安装与网关配置")
         if choice == "codex" and not self.codex_exe:
             raise ValueError("未找到 Codex CLI，请安装或配置 RUNTIME_CODEX_EXE")
-        if self.execution_policy:
-            self._preflight(self.server_exe, self._preflight_env, choice or self.harness)
+        backend = choice or self.harness
+        if self.execution_policy or (os.name == "nt" and self.project_id and backend == "codex"):
+            self._preflight(self.server_exe, self._preflight_env, backend)
         updated = dict(self.bindings)
         if remove:
             updated.pop(remove, None)
@@ -1024,7 +1037,8 @@ class Lab(CompanyLifecycle):
         elif path in ("/release", "/revision"):
             self.release(body, revision=path == "/revision")
         elif path == "/iteration":
-            if self.phase != "running" or body.get("action") not in ("restore", "report", "resolve"):
+            if self.phase != "running" or body.get("action") not in (
+                    "restore", "report", "resolve", "dependency", "replace_input", "decide_access"):
                 raise ValueError("无效的阶段操作")
             self.api(self.team_path() + "/iterations", body)
             if body["action"] == "restore":

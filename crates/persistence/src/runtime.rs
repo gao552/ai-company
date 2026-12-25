@@ -214,7 +214,7 @@ impl RuntimeStore for Database {
         crate::employee::require_owner(&mut tx, owner).await?;
         let items = sqlx::query_scalar(
             "SELECT coalesce(jsonb_agg(jsonb_build_object('id',j.id,'employee',j.employment_id,
-                'task_id',j.task_id,'step',j.steps,'request',j.owner_request) ORDER BY j.updated_at),'[]')
+                'task_id',j.task_id,'step',j.steps,'request',j.owner_request,'access_kind',j.access_kind) ORDER BY j.updated_at),'[]')
              FROM runtime_jobs j JOIN scoped_runtime_jobs s ON s.id=j.id WHERE j.owner_request IS NOT NULL")
             .fetch_one(&mut *tx).await.map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
@@ -239,7 +239,7 @@ impl RuntimeStore for Database {
             "UPDATE runtime_jobs j SET state='ready',owner_request=NULL,queue_position=DEFAULT,
                  updated_at=now(),progress=j.progress || chr(10) || $3
              FROM scoped_runtime_jobs s WHERE j.id=$1 AND j.id=s.id AND j.steps=$2
-                 AND j.state='waiting' AND j.owner_request IS NOT NULL RETURNING j.id",
+                 AND j.state='waiting' AND j.owner_request IS NOT NULL AND j.access_kind IS NULL RETURNING j.id",
         )
         .bind(job)
         .bind(step)
@@ -469,7 +469,7 @@ impl RuntimeStore for Database {
                         .ok_or(StoreError::StaleVersion)?;
                     if values != serde_json::json!({}) {
                         if let Some(serde_json::Value::String(text)) = data.get_mut("work_prompt") {
-                            text.push_str(&format!("\n\n已验收输入：{values}"));
+                            text.push_str(&format!("\n\n任务指定输入：{values}"));
                             data["resolved_inputs"] = values;
                         } else {
                             data["inputs"] = values;
@@ -537,7 +537,7 @@ impl RuntimeStore for Database {
             prompt=CASE WHEN j.purpose='plan' THEN jsonb_set(j.prompt::jsonb,'{direct_reports}',$3)::text ELSE j.prompt END,
             updated_at=now(),queue_position=DEFAULT FROM scoped_runtime_jobs s
             WHERE j.id=$1 AND j.employment_id=$2 AND s.id=j.id
-            AND j.state IN ('waiting','failed') AND j.owner_request IS NULL
+            AND j.state IN ('waiting','failed') AND j.owner_request IS NULL AND j.recovery_attempt IS NULL
                 AND NOT CASE WHEN j.purpose='plan' THEN j.prompt::jsonb ? 'waiting_invitation' ELSE false END
                 AND NOT EXISTS(SELECT FROM employee_plans a WHERE a.support_origin=j.id AND a.support_step=j.steps AND a.closed_at IS NULL)
                 AND NOT EXISTS(
@@ -609,7 +609,7 @@ impl RuntimeStore for Database {
     async fn resume_execution(&self, actor: EmploymentId, id: Uuid) -> StoreResult<()> {
         sqlx::query("UPDATE runtime_jobs j SET state='ready',updated_at=now(),queue_position=DEFAULT
             FROM scoped_runtime_jobs s WHERE j.id=s.id AND j.id=$1 AND j.employment_id=$2 AND j.purpose='execute'
-            AND j.state IN ('waiting','failed') AND j.owner_request IS NULL
+            AND j.state IN ('waiting','failed') AND j.owner_request IS NULL AND j.recovery_attempt IS NULL
                 AND NOT EXISTS(SELECT FROM employee_plans a WHERE a.support_origin=j.id AND a.support_step=j.steps AND a.closed_at IS NULL)
                 AND NOT EXISTS(
                 SELECT FROM project_dialogues d WHERE d.origin=j.id AND d.blocking AND d.closed_at IS NULL)
@@ -805,7 +805,8 @@ impl Database {
         sqlx::query(
             "UPDATE runtime_jobs j SET state=$4,progress=$5,steps=j.steps+1,queue_position=DEFAULT,team_lookup=NULL,knowledge_takeaway=NULL,
             input_tokens=j.input_tokens+$6,output_tokens=j.output_tokens+$7,updated_at=now(),tool_session=COALESCE($8,j.tool_session),
-            reviewed_conditions=$9,handoff_draft=NULL,handoff_waiting=false,handoff_versions=$10
+            reviewed_conditions=$9,handoff_draft=NULL,handoff_waiting=false,handoff_versions=$10,
+            recovery_note=CASE WHEN $4='failed' THEN j.recovery_note END
             FROM scoped_runtime_jobs s WHERE s.id=j.id
             AND NOT EXISTS(SELECT FROM knowledge_sessions k WHERE k.job_id=j.id)
             AND j.id=$1 AND j.employment_id=$2 AND j.steps=$3 AND j.state='ready' RETURNING j.id",
@@ -868,7 +869,7 @@ impl Database {
         self.select_job(agent, true).await
     }
     async fn select_job(&self, agent: AgentId, automatic: bool) -> StoreResult<Option<Job>> {
-        let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,saved.study_steps,
+        let row=sqlx::query("SELECT j.*,a.name,p.title,h.handbook,saved.study_steps,saved.recovery_note,
             live.contents AS handoff_contents,live.versions AS handoff_versions,saved.handoff_draft,
             CASE WHEN j.purpose='execute' THEN (
                 SELECT jsonb_object_agg(r.input_name,r.value)
@@ -1042,6 +1043,14 @@ impl Database {
             purpose: r.get("purpose"),
             steps: r.get("steps"),
         };
+        if let Some(note) = r.get::<Option<String>, _>("recovery_note") {
+            let receipt = format!("所有者已核实上一次工具操作，请勿重复已完成的操作。{note}");
+            if let Some(data) = &mut job.coordination {
+                data["recovery"] = serde_json::Value::String(receipt);
+            } else {
+                job.progress.push_str(&format!("\n{receipt}"));
+            }
+        }
         if let Some(data) = &mut job.coordination {
             let remaining = (self.study_limit - r.get::<i32, _>("study_steps")).max(0);
             if let Some(study) = data.get_mut("study") {
@@ -1078,7 +1087,7 @@ impl Database {
                 serde_json::from_str(&prompt).map_err(|_| StoreError::StaleVersion)?;
             if let Some(serde_json::Value::String(text)) = data.get_mut("work_prompt") {
                 text.push_str(&format!(
-                    "\n本任务自行整合，已验收的整合输入可直接使用：{accepted}"
+                    "\n本任务自行整合，指定的整合输入可直接使用：{accepted}"
                 ));
             }
             let map = data.as_object_mut().ok_or(StoreError::StaleVersion)?;

@@ -25,7 +25,7 @@ pub(super) const AUTO_RECOVERY: &str = "
     JOIN restartable_jobs r ON r.id=j.id
     JOIN job_projects x ON x.id=j.id
     LEFT JOIN project_usage u ON u.project_id=x.project_id
-    WHERE j.state='failed' AND j.failures BETWEEN 1 AND 3
+    WHERE j.state='failed' AND j.failures BETWEEN 1 AND 3 AND j.recovery_attempt IS NULL
       AND (x.project_id IS NULL OR u.enabled)
       AND EXISTS (SELECT FROM work_attempts a
           WHERE a.job_id=j.id AND a.step=j.steps AND a.started_at IS NOT NULL
@@ -40,7 +40,7 @@ impl Database {
             "UPDATE runtime_jobs j SET state='ready',queue_position=DEFAULT,updated_at=now()
              FROM ({AUTO_RECOVERY}) retry
              WHERE j.id=retry.id AND j.steps=retry.steps AND j.state='failed'
-               AND j.owner_request IS NULL AND retry.retry_at<=now()"
+               AND j.owner_request IS NULL AND j.recovery_attempt IS NULL AND retry.retry_at<=now()"
         ))
         .execute(self.pool())
         .await
@@ -61,7 +61,7 @@ impl Database {
             AND j.reviewed_conditions IS NOT NULL AND j.owner_request IS NULL AND NOT coalesce(a.paused,false)
             AND j.reviewed_conditions IS DISTINCT FROM task_review_conditions(t.id,$1)),
             EXISTS(SELECT FROM runtime_jobs WHERE state='failed' AND failures BETWEEN 1 AND 3
-                AND owner_request IS NULL AND updated_at<=now()-interval '2 seconds')")
+                AND owner_request IS NULL AND recovery_attempt IS NULL AND updated_at<=now()-interval '2 seconds')")
             .bind(epoch.as_deref()).fetch_one(self.pool()).await.map_err(db_error)?;
         if failed {
             self.recover_failed_jobs().await?;

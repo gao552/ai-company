@@ -2,6 +2,8 @@
 mod client;
 mod image;
 mod tools;
+#[cfg(windows)]
+mod windows;
 
 use crate::{
     artifact_store::validate_rel_path_str,
@@ -213,42 +215,17 @@ impl CodexRuntime {
             session.codex_scope = Some(scope);
         }
         let (shared, inputs) = self.workspace.materialize(session, req, &dir)?;
-        let mut client = Client::start(self, &dir, team.as_deref(), true).await?;
-        let cfg = client
-            .request("config/read", json!({"includeLayers":false}))
-            .await?;
-        // A personal CLI login can have other MCP services installed. Disable
-        // each one in this thread only. Never copy their credentials or config.
-        let mut config = json!({});
-        if let Some(servers) = cfg["config"]["mcp_servers"].as_object() {
-            for id in servers.keys() {
-                config["mcp_servers"][id] = json!({"enabled":false});
-            }
-        }
-        let mut params = json!({"cwd":dir,"approvalPolicy":"never","permissions":"ai_company",
-            "developerInstructions":req.system_prompt,"model":self.model,"config":config});
         let resume = session.external_session_id.as_deref();
-        let method = if let Some(id) = resume {
-            params["threadId"] = json!(id);
-            params["excludeTurns"] = json!(true);
-            "thread/resume"
-        } else {
-            params["ephemeral"] = json!(req.close_session_on_finish);
-            "thread/start"
-        };
-        let response = client.request(method, params).await?;
-        ensure!(
-            response["activePermissionProfile"]["id"] == "ai_company"
-                && response["approvalPolicy"] == "never"
-                && response["sandbox"]["networkAccess"] == false
-                && response["sandbox"]["type"] == "workspaceWrite",
-            "Codex 未启用员工工作区权限，已停止执行"
-        );
-        let id = thread_id(&response)?;
-        ensure!(
-            resume.is_none_or(|expected| expected == id),
-            "Codex 恢复了错误的工作会话"
-        );
+        let mut client = Client::start(self, &dir, team.as_deref(), true).await?;
+        let id = self
+            .workspace_thread(
+                &mut client,
+                &dir,
+                req.system_prompt,
+                resume,
+                req.close_session_on_finish,
+            )
+            .await?;
         let mut text = resume
             .and(req.followup_prompt)
             .unwrap_or(req.user_prompt)
@@ -284,6 +261,55 @@ impl CodexRuntime {
         }
         previews.finish(session, result.completed && !result.text.trim().is_empty());
         Ok(result)
+    }
+
+    async fn workspace_thread(
+        &self,
+        client: &mut Client,
+        dir: &Path,
+        instructions: &str,
+        resume: Option<&str>,
+        ephemeral: bool,
+    ) -> Result<String> {
+        let cfg = client
+            .request("config/read", json!({"includeLayers":false}))
+            .await?;
+        // A personal CLI login can have other MCP services installed. Disable
+        // each one in this thread only. Never copy their credentials or config.
+        let mut config = json!({});
+        if let Some(servers) = cfg["config"]["mcp_servers"].as_object() {
+            for id in servers.keys() {
+                config["mcp_servers"][id] = json!({"enabled":false});
+            }
+        }
+        let mut params = json!({"cwd":dir,"approvalPolicy":"never","permissions":"ai_company",
+            "developerInstructions":instructions,"model":self.model,"config":config});
+        let method = if let Some(id) = resume {
+            params["threadId"] = json!(id);
+            params["excludeTurns"] = json!(true);
+            "thread/resume"
+        } else {
+            params["ephemeral"] = json!(ephemeral);
+            "thread/start"
+        };
+        let response = client.request(method, params).await?;
+        Self::checked_workspace_id(&response, resume)
+    }
+
+    fn checked_workspace_id(response: &Value, resume: Option<&str>) -> Result<String> {
+        ensure!(
+            response["activePermissionProfile"]["id"] == "ai_company"
+                && response["approvalPolicy"] == "never"
+                && response["sandbox"]["networkAccess"] == false
+                && response["sandbox"]["type"] == "workspaceWrite",
+            "Codex 未启用员工工作区权限，已停止执行"
+        );
+        let id = thread_id(response)?;
+        ensure!(
+            resume.is_none_or(|expected| expected == id),
+            "Codex 恢复了错误的工作会话"
+        );
+        Ok(id)
     }
 
     fn turn_params(
@@ -358,7 +384,7 @@ impl AgentRuntime for CodexRuntime {
         if guarded {
             isolated::validate()?;
         }
-        timeout(Duration::from_secs(30), async {
+        let mut report = timeout(Duration::from_secs(30), async {
             let mut client = Client::start(self, &self.neutral_dir()?, None, false).await?;
             let auth = client
                 .request("account/read", json!({"refreshToken":false}))
@@ -377,15 +403,26 @@ impl AgentRuntime for CodexRuntime {
                 IsolatedThread::Employee(tools, "检查员工隔离会话。"),
             )
             .await?;
-            Ok::<_, anyhow::Error>(())
+            drop(client);
+            #[cfg(windows)]
+            if !guarded {
+                // The lab starts a different server when a project is opened.
+                // A standalone preflight (variable absent) always tests execution.
+                if env::var_os("AI_COMPANY_PROJECT_SOURCE").is_some_and(|id| id.is_empty()) {
+                    return Ok(
+                        json!({"backend":"codex", "workspace_preflight":"deferred_no_project"}),
+                    );
+                }
+                return self.preflight_workspace().await;
+            }
+            Ok::<_, anyhow::Error>(json!({"backend":"codex"}))
         })
         .await
         .context("Codex 预检超时")??;
-        let mut report = if guarded {
-            isolated::preflight(&self.workspace.workspace_root, "codex", "app-server").await?
-        } else {
-            json!({"backend":"codex"})
-        };
+        if guarded {
+            report =
+                isolated::preflight(&self.workspace.workspace_root, "codex", "app-server").await?;
+        }
         report["status"] = json!("ok");
         report["isolated_dynamic_tools"] = json!(true);
         Ok(report)
@@ -470,6 +507,29 @@ impl AgentRuntime for CodexRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_workspace_requires_the_employee_profile_for_start_and_resume() {
+        let response = json!({
+            "thread":{"id":"employee"}, "activePermissionProfile":{"id":"ai_company"},
+            "approvalPolicy":"never", "sandbox":{"type":"workspaceWrite","networkAccess":false}
+        });
+        let check = CodexRuntime::checked_workspace_id;
+        assert_eq!(check(&response, None).unwrap(), "employee");
+        assert!(check(&response, Some("employee")).is_ok());
+        assert!(check(&response, Some("other")).is_err());
+        for (path, invalid) in [
+            ("/activePermissionProfile/id", json!("other")),
+            ("/approvalPolicy", json!("on-request")),
+            ("/sandbox/type", json!("dangerFullAccess")),
+            ("/sandbox/networkAccess", json!(true)),
+            ("/sandbox/networkAccess", Value::Null),
+        ] {
+            let mut changed = response.clone();
+            *changed.pointer_mut(path).unwrap() = invalid;
+            assert!(check(&changed, None).is_err(), "{path}");
+        }
+    }
 
     #[test]
     fn study_uses_only_fixed_instructions_and_text_with_the_configured_effort() {

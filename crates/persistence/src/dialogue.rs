@@ -383,6 +383,25 @@ pub(super) async fn coordinate(
                 .map_err(db_error)?;
             Ok(())
         }
+        Some(Coordination::RequestAccess {
+            kind,
+            request,
+            progress,
+        }) => {
+            sqlx::query("WITH pending AS (
+                UPDATE runtime_jobs j SET owner_request=$2,progress=$3,access_kind=$4
+                FROM project_job_scope p WHERE j.id=$1 AND j.id=p.job_id AND j.state='waiting'
+                 AND j.purpose IN ('execute','integrate')
+                RETURNING j.id,j.employment_id,j.task_id,j.task_version,j.steps)
+                INSERT INTO audit_records(actor_type,actor_agent_id,action,target_type,target_id,after)
+                SELECT 'agent',e.agent_id,'access.request','runtime_job',p.id,
+                    jsonb_build_object('kind',$4::text,'request',$2::text,'step',p.steps,
+                    'employee',p.employment_id,'task',p.task_id,'version',p.task_version)
+                FROM pending p JOIN employments e ON e.id=p.employment_id RETURNING target_id")
+                .bind(job.id).bind(request.trim()).bind(progress).bind(kind)
+                .fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(StoreError::StaleVersion)?;
+            Ok(())
+        }
         Some(Coordination::RequestHelp { request, progress }) => {
             sqlx::query("UPDATE runtime_jobs SET owner_request=$2,progress=$3
                 WHERE id=$1 AND state='waiting' AND purpose IN ('execute','integrate') RETURNING id")

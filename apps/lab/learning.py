@@ -145,6 +145,7 @@ class Learning:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "graph.json"
         self.env, self.exe, self.commit = env, exe, commit
+        self.failed_urls = set()
         self.tools = dict(FILE_TOOLS)
         if env.get("RUNTIME_SANDBOX_IMAGE"):
             self.tools.update(shell=["command"], run_python=["code"])
@@ -226,9 +227,21 @@ class Learning:
                         png=preview["url"].removeprefix("data:image/png;base64,"))
         else:
             title, body, links, jpeg = research.extract(doc, image_links=True)
-            if (urlsplit(doc.url).path.startswith("/captcha/") or
-                    title in ("安全验证码-独立验证", "Just a moment...", "搜索 - Microsoft 必应")):
-                raise research.ResearchError("站点返回验证页或搜索首页，请换用其他来源")
+            if doc.mime in ("text/html", "application/xhtml+xml"):
+                page = urlsplit(doc.url)
+                path = page.path.rstrip("/")
+                search_page = (page.hostname in ("www.bing.com", "cn.bing.com", "bing.com")
+                               and path in ("", "/search", "/images/search")
+                               or page.hostname in ("html.duckduckgo.com", "duckduckgo.com") and path in ("", "/html")
+                               or page.hostname == "openclipart.org" and path == "/search")
+                if (search_page or path == "/captcha" or path.startswith("/captcha/") or
+                        normalized(title) in ("安全验证码-独立验证", "百度安全验证", "安全验证 - 知乎",
+                                              "just a moment...", "搜索 - microsoft 必应")):
+                    raise research.ResearchError("站点返回验证页或搜索首页，请换用其他来源")
+                if body.strip() == title:
+                    if not links:
+                        raise research.ResearchError("站点仅返回了标题，请换用其他来源")
+                    body = ""
             data = dict(text=body, links=links, jpeg=jpeg)
         directory = self.root / "materials"
         directory.mkdir(exist_ok=True)
@@ -254,7 +267,7 @@ class Learning:
     def record_case(self, case):
         last = self.state["last"] or {}
         if (not isinstance(case, dict) or type(case.get("source")) is not int
-                or case["source"] != last.get("source") or not (last.get("text") or last.get("image"))):
+                or case["source"] != last.get("source") or not (last.get("text", "").strip() or last.get("image"))):
             raise InvalidAction("请先 read 具体案例所在的原文或图片，再随下一项操作附 case，source 对应刚读的资料")
         entry = {key: text(case, key, 180) for key in ("name", "good", "bad", "check")}
         if normalized(entry["good"]) == normalized(entry["bad"]):
@@ -275,11 +288,13 @@ class Learning:
             start = action.get("offset", 0)
             body = data["text"][start:start+CHUNK]
             result.update(offset=start, text=body, image=bool(data.get("jpeg") or data.get("png")))
+            if result["image"]:
+                source["image_shown"] = True
             # Ranges are deliveries, not a claim that the employee understood
             # the text. Jumping ahead must never mark a skipped page as seen.
             source["length"] = result["length"]
             spans = source.setdefault("shown", [])
-            if body:
+            if body.strip():
                 merged = []
                 for a, b in sorted([*spans, [start, start + len(body)]]):
                     if merged and a <= merged[-1][1]:
@@ -444,12 +459,16 @@ class Learning:
                 try:
                     doc, reused = self.fetch(url, kind)
                 except research.ResearchError as exc:
+                    self.failed_urls.add(url)
                     if "search" not in action:
                         raise
-                    others = [dict(rank=i, title=h["title"]) for i, h in enumerate(item["results"], 1)
-                              if i != action["rank"] and urlsplit(h["url"]).hostname != urlsplit(url).hostname]
+                    known = {u for d in self.sources for u in (d["url"], d["requested"], *d["aliases"])}
+                    others = [(i, h) for i, h in enumerate(item["results"], 1)
+                              if h["url"] not in self.failed_urls and h["url"] not in known]
+                    host = urlsplit(url).hostname
+                    others.sort(key=lambda pair: urlsplit(pair[1]["url"]).hostname == host)
                     return dict(error=str(exc), search=action["search"], failed_rank=action["rank"],
-                                alternatives=others[:3])
+                                alternatives=[dict(rank=i, title=h["title"]) for i, h in others[:3]])
             else:
                 doc, reused = get_item(self.sources, action.get("source")), True
             if (op == "fetch" and reused and "shown" in doc
@@ -493,11 +512,9 @@ class Learning:
                 # Check the candidate handoff, excluding superseded root citations,
                 # before writing a revision or marking the graph finished.
                 try:
-                    readings = self._handbook_readings(draft, included)
+                    self._handbook_readings(draft, included)
                 except TrainingError as exc:
                     raise InvalidAction(str(exc)) from exc
-                if not any("case" in doc for doc in readings["sources"]):
-                    raise InvalidAction("手册缺少具体成果的好坏对比。请引用已记 case 的资料，或 read 相关案例后随下一项操作附 case")
                 self.state["handbook_goals"] = included
             if current["conclusion"]:
                 self.state["revisions"].append(dict(current, time=timestamp()))
@@ -517,19 +534,30 @@ class Learning:
                     counts=dict(goals=len(self.goals), edges=len(self.edges), sources=len(self.sources),
                                 practices=len(self.practices), searches=len(self.state["searches"])))
 
+    @staticmethod
+    def shown(doc):
+        return bool(doc.get("shown") or doc.get("image_shown"))
+
+    def turn_limit(self):
+        missing = 2 - sum(self.shown(d) for d in self.sources)
+        detail = f"还缺 {missing} 份不同原文或图片，" if missing > 0 else (
+            "还缺案例对比，" if not any("case" in doc for doc in self.sources) else "")
+        return TurnLimit(f"学习轮次已用完，{detail}可追加预算后继续")
+
     def context(self):
         s = self.state
         last = s["last"]
         # The checkpoint still needs timestamps and action hashes for audit and loop detection.
-        recent = [{k: h[k] for k in ("step", "action", "goal", "search", "source", "practice", "repeat_of", "error")
+        recent = [{k: h[k] for k in ("step", "action", "goal", "search", "failed_rank", "source", "practice", "repeat_of", "error")
                    if h.get(k) is not None}
                   for h in s["history"][-5:]]
         for entry in recent:
             if "search" in entry and entry["search"] != (last or {}).get("search"):
                 entry["query"] = get_item(s["searches"], entry["search"])["query"][:80]
         pending = []
-        if len(self.sources) < 2:
-            pending.append(f"还缺 {2-len(self.sources)} 份不同原文或图片，search 后用 fetch 加 search 编号和 rank 取回")
+        shown = sum(self.shown(d) for d in self.sources)
+        if shown < 2:
+            pending.append(f"还缺 {2-shown} 份不同原文或图片，按编号 read 正文或用 fetch 加 search 编号和 rank 取回")
         if not any("case" in doc for doc in self.sources):
             pending.append("缺好坏对比，看到具体案例时立即随操作附 case" if (last or {}).get("source")
                            else "缺好坏对比，研究具体成果后记录 case")
@@ -550,7 +578,9 @@ class Learning:
         # Lookups are read-only. Compare what they actually returned, including
         # the practice ID, rather than treating different queries as progress.
         history = self.state["history"]
-        if entry["action"] == "search":
+        if entry["action"] == "fetch":
+            digest = "failed:" + entry["key"]
+        elif entry["action"] == "search":
             digest = "search:" + str(result.get("same_as", result["search"]))
         else:
             digest = sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
@@ -560,7 +590,9 @@ class Learning:
                 break
             if prior["review"] == digest:
                 entry["repeat_of"] = prior["step"]
-                advice = ("请换首词或检索类型，或按 search 和 rank 获取合适的结果。"
+                advice = ("该资料未能取回，请换用其他来源或暂停说明资源需求。"
+                          if entry["action"] == "fetch" else
+                          "请换首词或检索类型，或按 search 和 rank 获取合适的结果。"
                           if entry["action"] == "search" else
                           "请停止来回查看，根据 pending 和已有观察获取新依据、记录结论、改进练习或结束研究。")
                 result["notice"] = f"与第 {prior['step']} 轮结果相同，没有新信息。" + advice
@@ -591,7 +623,7 @@ class Learning:
                            + instruction)
         while not s["finished"]:
             if s["used"] >= s["limit"]:
-                raise TurnLimit("学习轮次已用完，可追加预算后继续")
+                raise self.turn_limit()
             # Reserve before inference. A restart cannot grant free repeated turns.
             s["used"] += 1
             self.checkpoint("自主研究与练习", reservation=True)
@@ -622,7 +654,7 @@ class Learning:
                     if case is not None and op != "pause":
                         self.record_case(case)
                     result = self.apply(action)
-                    for field in ("practice", "source", "search"):
+                    for field in ("practice", "source", "search", "failed_rank"):
                         if field in result:
                             entry[field] = result[field]
                     if op in ("recall", "inspect", "catalog", "results", "search"):
@@ -631,9 +663,12 @@ class Learning:
                         result["notice"] = "已连续两轮执行相同操作，再次重复会暂停。请核对结果并改变方法。"
             except (InvalidAction, research.ResearchError) as exc:
                 result = dict(error=str(exc))
+            if not repeat and op == "fetch" and "error" in result:
+                repeat = self.review(entry, result)
             if repeat:
                 entry["blocked"] = True
                 result = dict(error="连续三轮回复格式无效，未执行操作，已暂停" if action is None else
+                              "重复取回失败，已暂停，请检查资料站点或换用其他来源" if op == "fetch" and "repeat_of" in entry else
                               "连续重复查阅没有新信息，已暂停" if "repeat_of" in entry else
                               "检测到连续重复操作，已暂停，请变更方法或查阅既有结果")
             s["last"] = result
@@ -675,6 +710,11 @@ class Learning:
             readings["approach"] = dict(root["approach"], practices=root["practices"])
         if require_sources:
             self.handbook_sources(readings)
+            for doc in originals:
+                if not self.shown(doc):
+                    raise TrainingError(f"资料 {doc['id']} 尚未展示正文或图片，请用 read 查阅或更换引用")
+            if not any("case" in doc for doc in originals):
+                raise TrainingError("手册缺少具体成果的好坏对比。请引用已记 case 的资料，或 read 相关案例后随下一项操作附 case")
         if len(json.dumps(readings, ensure_ascii=False, separators=(",", ":"))) > MAX_READINGS_CHARS:
             raise TrainingError("手册资料过长。可在 finish 附 include_goals 数组选择子目标，"
                                 "[] 只带入岗位总结和它引用的资料。其他结论仍保留在学习档案。")

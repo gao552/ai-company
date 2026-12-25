@@ -9,7 +9,7 @@ use crate::{
 use ai_company_application::{
     context::{child_brief, Source},
     employee::{EmployeeToolError as Error, Result},
-    project::{ExtraWork, Iteration},
+    project::{AccessDecision, ExtraWork, InputReplacement, InputUpdate, Iteration},
     task::{Proposal, TaskError},
 };
 use ai_company_domain::{identity::TaskId, task::Participant, EmploymentId};
@@ -197,6 +197,198 @@ pub(super) async fn reopen(
     Ok(json!({"reopened":ids}))
 }
 
+// An owner may repair a pending handoff, never discard a running employee's
+// checkpoint, reopen a submission, or silently drop a forwarded obligation.
+async fn editable(tx: &mut Tx<'_>, pid: Uuid, task: Uuid, expected: Option<i32>) -> Result<Uuid> {
+    let parent = sqlx::query_scalar(
+        "SELECT t.parent_id FROM tasks t JOIN tasks p ON p.id=t.parent_id
+         WHERE t.id=$1 AND t.project_id=$2 AND ($3::int IS NULL OR t.version=$3)
+           AND p.state IN ('working','blocked') AND t.state IN ('proposed','working','blocked')
+           AND t.pending_objective IS NULL AND (t.candidate IS NULL OR t.state='proposed')
+         FOR UPDATE OF p,t",
+    )
+    .bind(task)
+    .bind(pid)
+    .bind(expected)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(Error::Conflict)?;
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM tasks t JOIN runtime_jobs j ON j.task_id=t.id AND j.task_version=t.version
+         WHERE t.id=$1 AND j.purpose IN ('plan','execute','integrate','unblock','kickoff')
+           AND (j.state<>'done' OR j.purpose IN ('execute','integrate','unblock')))")
+        .bind(task).fetch_one(&mut **tx).await.map_err(db_error)?;
+    if busy {
+        return Err(Error::Conflict);
+    }
+    Ok(parent)
+}
+
+async fn replace_input(
+    tx: &mut Tx<'_>,
+    actor: Participant,
+    pid: Uuid,
+    update: InputUpdate,
+) -> Result<Value> {
+    use ai_company_application::delivery::matches_kind;
+    let InputUpdate {
+        task_id: task,
+        expected,
+        ref input,
+        replacement,
+        reason,
+    } = update;
+    required(&reason)?;
+    let parent = editable(tx, pid, task, Some(expected)).await?;
+    let previous: Value = sqlx::query_scalar(
+        "SELECT to_jsonb(b) FROM task_bindings b WHERE target=$1 AND input_name=$2 FOR UPDATE",
+    )
+    .bind(task)
+    .bind(input)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(Error::Conflict)?;
+    let kind = previous["kind"].as_str().unwrap();
+    let phase = previous["required_at"].as_str().unwrap();
+    let affected: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.target FROM input_routes r JOIN tasks t ON t.id=r.target
+         WHERE r.binding_task=$1 AND r.input_name=$2 AND r.target<>$1 AND t.state<>'declined' ORDER BY r.target")
+        .bind(task).bind(input).fetch_all(&mut **tx).await.map_err(db_error)?;
+    for child in &affected {
+        editable(tx, pid, *child, None).await?;
+    }
+    match &replacement {
+        InputReplacement::Owner { value } => {
+            if !matches!(kind, "integer" | "text") || !matches_kind(value, kind) {
+                return Err(Error::Invalid);
+            }
+            sqlx::query(
+                "UPDATE task_bindings SET source=NULL, owner_value=$3,owner_version=$4
+                WHERE target=$1 AND input_name=$2",
+            )
+            .bind(task)
+            .bind(input)
+            .bind(value)
+            .bind(expected + 1)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        }
+        InputReplacement::Binding {
+            source,
+            output,
+            required_at,
+        } => {
+            if !matches!(required_at.as_str(), "execute" | "integrate") || *source == task {
+                return Err(Error::Invalid);
+            }
+            let (state, value): (String,Option<Value>) = sqlx::query_as(
+                "SELECT s.state,l.outputs->$3::text FROM tasks s LEFT JOIN latest_submission l ON l.task_id=s.id
+                 WHERE s.parent_id=$1 AND s.id=$2 AND s.project_id=$4 AND s.state<>'declined'
+                  AND s.brief->'outputs' ? $3 AND NOT EXISTS(SELECT FROM impacted_tasks($5) i WHERE i=$2)
+                  AND NOT EXISTS(SELECT FROM task_bindings WHERE source=$2 AND output_name=$3 AND kind<>$6)
+                  AND ($7 OR NOT EXISTS(SELECT FROM whole_assignments w JOIN tasks c ON c.id=w.id
+                      WHERE w.parent_id=$5 AND c.state<>'declined')) FOR UPDATE OF s")
+                .bind(parent).bind(source).bind(output).bind(pid).bind(task).bind(kind).bind(phase==required_at)
+                .fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(Error::Conflict)?;
+            if matches!(state.as_str(), "submitted" | "completed")
+                && !value.is_some_and(|v| matches_kind(&v, kind))
+            {
+                return Err(Error::Invalid);
+            }
+            sqlx::query("UPDATE task_bindings SET source=$3,output_name=$4,required_at=$5,owner_value=NULL,owner_version=NULL
+                WHERE target=$1 AND input_name=$2")
+                .bind(task).bind(input).bind(source).bind(output).bind(required_at).execute(&mut **tx).await.map_err(db_error)?;
+        }
+    }
+    for id in std::iter::once(&task).chain(&affected) {
+        changed(
+            tx,
+            actor,
+            *id,
+            "replace_input",
+            &format!("{input} · {reason}"),
+        )
+        .await?;
+    }
+    Ok(
+        json!({"task":task,"version":expected+1,"previous":previous,"replacement":replacement,
+              "affected":affected,"reason":reason}),
+    )
+}
+
+async fn decide_access(
+    tx: &mut Tx<'_>,
+    actor: Participant,
+    pid: Uuid,
+    decision: AccessDecision,
+) -> Result<Value> {
+    use ai_company_application::project::{Audience, Change};
+    let AccessDecision {
+        job,
+        step,
+        approve,
+        material,
+        note,
+    } = decision;
+    required(&note)?;
+    let (employee, kind, request, task, version): (Uuid, String, String, Uuid, i32) =
+        sqlx::query_as(
+            "SELECT j.employment_id,j.access_kind,j.owner_request,t.id,t.version
+         FROM runtime_jobs j JOIN scoped_runtime_jobs s ON s.id=j.id
+         JOIN tasks t ON t.id=j.task_id AND j.task_version=t.version
+         JOIN employments e ON e.id=j.employment_id
+         WHERE j.id=$1 AND j.steps=$2 AND t.project_id=$3 AND j.state='waiting'
+           AND j.access_kind IS NOT NULL AND t.assignee=j.employment_id
+         FOR UPDATE OF j,t FOR SHARE OF e",
+        )
+        .bind(job)
+        .bind(step)
+        .bind(pid)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(Error::Conflict)?;
+    if material.is_some() != (approve && kind == "material") {
+        return Err(Error::Invalid);
+    }
+    let outcome = if let Some(material) = material {
+        let (expected,readers):(i32,Option<Vec<Uuid>>)=sqlx::query_as(
+            "SELECT audience_version,readers FROM project_library WHERE project_id=$1 AND material_id=$2 FOR UPDATE")
+            .bind(pid).bind(material).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or(Error::Conflict)?;
+        if let Some(mut employees) = readers {
+            if !employees.contains(&employee) {
+                employees.push(employee);
+                crate::project::change(
+                    tx,
+                    actor,
+                    pid,
+                    Change::Access {
+                        material,
+                        expected,
+                        audience: Audience::Named { employees },
+                    },
+                )
+                .await?;
+            }
+        }
+        format!("已获准阅读项目资料 {material}，可用 read_material 查阅。")
+    } else if approve {
+        "所有者已批准并确认环境资源已准备，请在当前权限下核实。".into()
+    } else {
+        "所有者驳回申请，原有授权不变。".into()
+    };
+    sqlx::query("UPDATE runtime_jobs SET state='ready',access_kind=NULL,owner_request=NULL,queue_position=DEFAULT,
+        updated_at=now(),progress=progress || chr(10) || $2 WHERE id=$1")
+        .bind(job).bind(format!("{outcome} {note}")).execute(&mut **tx).await.map_err(db_error)?;
+    Ok(
+        json!({"job":job,"step":step,"employee":employee,"task":task,"version":version,
+        "kind":kind,"request":request,"approve":approve,"material":material,"note":note}),
+    )
+}
+
 pub(super) async fn apply(
     tx: &mut Tx<'_>,
     actor: Participant,
@@ -206,6 +398,49 @@ pub(super) async fn apply(
     let (owner, employee) = principal(tx, actor).await?;
     let lead = lock_project(tx, pid).await?;
     let (event, info) = match op {
+        Iteration::Dependency {
+            task_id,
+            expected,
+            prerequisite,
+            required: add,
+            reason,
+        } => {
+            owner.ok_or(Error::Forbidden)?;
+            required(&reason)?;
+            let parent = editable(tx, pid, task_id, Some(expected)).await?;
+            let result = if add {
+                sqlx::query("INSERT INTO task_dependencies(task_id,prerequisite)
+                    SELECT $1,id FROM tasks WHERE id=$2 AND parent_id=$3 AND id<>$1 AND project_id=$4
+                    AND state<>'declined' AND NOT EXISTS(SELECT FROM impacted_tasks($1) i WHERE i=$2)
+                    ON CONFLICT DO NOTHING")
+                    .bind(task_id).bind(prerequisite).bind(parent).bind(pid).execute(&mut **tx).await
+            } else {
+                sqlx::query("DELETE FROM task_dependencies WHERE task_id=$1 AND prerequisite=$2")
+                    .bind(task_id).bind(prerequisite).execute(&mut **tx).await
+            }.map_err(db_error)?;
+            if result.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+            changed(tx, actor, task_id, "dependency", &reason).await?;
+            (
+                "project.dependency",
+                json!({"task":task_id,"version":expected+1,"prerequisite":prerequisite,"required":add,"reason":reason}),
+            )
+        }
+        Iteration::ReplaceInput(update) => {
+            owner.ok_or(Error::Forbidden)?;
+            (
+                "project.replace_input",
+                replace_input(tx, actor, pid, update).await?,
+            )
+        }
+        Iteration::DecideAccess(decision) => {
+            owner.ok_or(Error::Forbidden)?;
+            (
+                "project.access_decision",
+                decide_access(tx, actor, pid, decision).await?,
+            )
+        }
         Iteration::Verify {
             task_id,
             version,

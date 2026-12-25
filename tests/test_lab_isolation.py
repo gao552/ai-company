@@ -102,6 +102,39 @@ class LabIsolationTest(unittest.TestCase):
         for key in ("DATABASE_URL", "AI_COMPANY_PROJECTS_ROOT", "RUNTIME_HARNESS_BINDINGS"):
             self.assertNotIn(key, train)
 
+    @unittest.skipUnless(os.name == "nt", "Windows native workspace")
+    def test_native_codex_override_requires_workspace_check_before_switch_and_reopen(self):
+        self.lab.execution_policy = None
+        self.lab.harness = "codex"
+        status = "deferred_no_project"
+
+        def native(args, *, env, **kwargs):
+            backend = env["RUNTIME_HARNESS"]
+            self.calls.append(backend)
+            if backend == "codex" and self.lab.project_id:
+                self.assertEqual(env["AI_COMPANY_PROJECT_SOURCE"], self.lab.source)
+                self.assertNotIn("DATABASE_URL", env)
+            proof = dict(backend=backend, workspace_preflight=status)
+            return subprocess.CompletedProcess(args, 0, json.dumps(proof))
+
+        self.preflight = native
+        self.launch()
+        self.assertNotIn("codex", self.lab._verified_backends)
+        self.lab.harness, self.lab.project_id = "dsh", "example"
+        self.launch()
+        self.assertEqual(self.calls, ["codex", "dsh"])
+        employee = str(uuid4())
+        with patch.object(room.subprocess, "run", side_effect=native):
+            with self.assertRaisesRegex(RuntimeError, "工作区预检"):
+                self.lab.set_harness(employee, "codex")
+            self.assertEqual(room.read_json(self.bindings), {})
+            status = "passed"
+            self.lab.set_harness(employee, "codex")
+            self.lab.set_harness(str(uuid4()), "codex")
+        self.assertEqual(self.calls, ["codex", "dsh", "codex", "codex"])
+        self.launch()
+        self.assertEqual(self.calls[-2:], ["dsh", "codex"])
+
     def test_switch_checks_before_persisting_and_rechecks_on_restart(self):
         self.launch()
         self.lab.phase = "company"

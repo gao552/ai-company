@@ -148,6 +148,11 @@ pub enum Coordination {
         request: String,
         progress: String,
     },
+    RequestAccess {
+        kind: String,
+        request: String,
+        progress: String,
+    },
     CancelPlan {
         plan_id: Uuid,
         progress: String,
@@ -457,11 +462,18 @@ impl Coordination {
                 Some(command)
             }
             Self::CheckSupport | Self::DeclineSupport if purpose == "agenda" => Some(command),
+            Self::RequestAccess { kind, .. }
+                if !matches!(kind.as_str(), "material" | "environment") =>
+            {
+                None
+            }
             Self::RequestHelp { request, progress }
-                if matches!(purpose, "execute" | "integrate")
-                    && valid(progress)
-                    && valid(request)
-                    && request.chars().count() <= 300 =>
+            | Self::RequestAccess {
+                request, progress, ..
+            } if matches!(purpose, "execute" | "integrate")
+                && valid(progress)
+                && valid(request)
+                && request.chars().count() <= 300 =>
             {
                 Some(command)
             }
@@ -594,6 +606,9 @@ pub fn available(job: &Job) -> Vec<&'static str> {
         if data["project"].is_object() {
             if job.purpose != "agenda" {
                 result.extend(["request_support", "report_issue"]);
+                if matches!(job.purpose.as_str(), "execute" | "integrate") {
+                    result.push("request_access");
+                }
                 if data["project"]["goal"].is_object() {
                     result.push("read_project_goal");
                 }
@@ -751,6 +766,7 @@ pub fn is_coordination(job: &Job, raw: &str) -> bool {
                     | "check_support"
                     | "decline_support"
                     | "request_help"
+                    | "request_access"
             )
         )
 }

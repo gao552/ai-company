@@ -376,6 +376,9 @@ impl Settings {
             if actions.contains(&"idle") {
                 system.push_str(r#" 本次是可选的个人自主时段。可用 {"action":"idle"} 结束，无需新增工作或说明理由。"#);
             }
+            if actions.contains(&"request_access") {
+                system.push_str(r#" 缺少项目资料阅读权限或环境资源时可申请 {"action":"request_access","kind":"material","request":"所需资料或能力及用途，最多300字","progress":"本人私有进度"}。kind 可选 material（项目资料）或 environment（环境资源）。申请后等待所有者决定，批准不代表可绕过沙箱，勿发送凭据。"#);
+            }
             if actions.contains(&"request_help") {
                 system.push_str(r#" 需要所有者在本机操作（登录验证、安装确认等）时可返回 {"action":"request_help","request":"服务名及需要本人完成的操作，最多300字","progress":"本人工作进度"}。任务将暂停直至所有者答复。不要提交密码、验证码、登录链接或令牌。"#);
             }
@@ -2301,7 +2304,7 @@ fn scope_checkpoint(
                 changed = true;
                 let inputs = data
                     .get("resolved_inputs")
-                    .map(|v| format!("\n\n已验收输入：{v}"));
+                    .map(|v| format!("\n\n任务指定输入：{v}"));
                 if let Some(Value::String(text)) = data.get_mut("work_prompt") {
                     if let Some(pos) = text.rfind("\n\n退回意见与本人上次交付引用：")
                     {

@@ -135,9 +135,51 @@ pub struct ExtraWork {
     pub bindings: Vec<crate::delivery::Binding>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InputReplacement {
+    Owner {
+        value: Value,
+    },
+    Binding {
+        source: Uuid,
+        output: String,
+        required_at: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputUpdate {
+    pub task_id: Uuid,
+    pub expected: i32,
+    pub input: String,
+    pub replacement: InputReplacement,
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessDecision {
+    pub job: Uuid,
+    pub step: i64,
+    pub approve: bool,
+    pub material: Option<Uuid>,
+    pub note: String,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Iteration {
+    Dependency {
+        task_id: Uuid,
+        expected: i32,
+        prerequisite: Uuid,
+        required: bool,
+        reason: String,
+    },
+    ReplaceInput(InputUpdate),
+    DecideAccess(AccessDecision),
     Verify {
         task_id: Uuid,
         version: i32,
@@ -233,6 +275,12 @@ pub enum Operation {
     Retry {
         job: Uuid,
         step: i64,
+    },
+    ConfirmRecovery {
+        job: Uuid,
+        step: i64,
+        attempt: Uuid,
+        note: String,
     },
 }
 

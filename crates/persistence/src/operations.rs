@@ -127,10 +127,37 @@ pub(super) async fn apply(
                 sqlx::query("UPDATE runtime_jobs j SET state='ready',updated_at=clock_timestamp(),queue_position=DEFAULT
                     FROM job_projects x JOIN restartable_jobs s ON s.id=x.id
                     WHERE x.project_id=$1 AND x.id=$2 AND j.id=x.id AND j.steps=$3
-                    AND j.state IN ('failed','waiting') AND j.owner_request IS NULL
+                    AND j.state IN ('failed','waiting') AND j.owner_request IS NULL AND j.recovery_attempt IS NULL
                     RETURNING j.id")
                     .bind(id).bind(job).bind(step).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(Error::Conflict)?;
                 "automation.retry"
+            }
+            Operation::ConfirmRecovery {
+                job,
+                step,
+                attempt,
+                ref note,
+            } => {
+                if note.trim().is_empty() || note.chars().count() > 1000 {
+                    return Err(Error::Invalid);
+                }
+                sqlx::query(
+                    "UPDATE runtime_jobs j SET state='ready',updated_at=clock_timestamp(),queue_position=DEFAULT,
+                       recovery_attempt=NULL,recovery_note=concat_ws(chr(10),j.recovery_note,$5::text)
+                     FROM job_projects x JOIN restartable_jobs s ON s.id=x.id
+                     WHERE x.project_id=$1 AND x.id=$2 AND j.id=x.id AND j.steps=$3
+                     AND j.state='failed' AND j.recovery_attempt=$4 RETURNING j.id",
+                )
+                .bind(id)
+                .bind(job)
+                .bind(step)
+                .bind(attempt)
+                .bind(note.trim())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .ok_or(Error::Conflict)?;
+                "automation.confirm_recovery"
             }
         };
         audit(&mut tx, actor, id, event, json!(op)).await?;
@@ -141,7 +168,11 @@ pub(super) async fn apply(
             j.owner_request IS NOT NULL AS assistance,
             CASE WHEN j.state='failed' THEN (SELECT retry_at FROM ({}) recovery
                 WHERE recovery.id=j.id AND recovery.steps=j.steps) END AS retry_at,
-            EXISTS(SELECT FROM restartable_jobs r WHERE r.id=j.id) AS restartable
+            j.recovery_attempt IS NULL AND EXISTS(SELECT FROM restartable_jobs r WHERE r.id=j.id) AS restartable,
+            (SELECT jsonb_build_object('attempt',a.id,'step',a.step,'outcome',a.outcome,
+                'tools',(SELECT jsonb_agg(to_jsonb(c)-'attempt_id' ORDER BY c.started_at,c.id)
+                      FROM work_tool_calls c WHERE c.attempt_id=a.id))
+             FROM work_attempts a WHERE a.id=j.recovery_attempt) AS recovery
             FROM job_projects x
             JOIN runtime_jobs j ON j.id=x.id JOIN scoped_runtime_jobs s ON s.id=j.id
             WHERE x.project_id=$1 AND j.state<>'done'

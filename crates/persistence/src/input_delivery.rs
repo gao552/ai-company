@@ -48,7 +48,7 @@ pub(super) fn attach(
         serde_json::from_str(&job.prompt).map_err(|_| StoreError::StaleVersion)?;
     let key = if job.purpose == "execute" {
         if let Some(Value::String(text)) = prompt.get_mut("work_prompt") {
-            text.push_str(&format!("\n\n负责人转交的已验收输入：{contents}"));
+            text.push_str(&format!("\n\n负责人转交的指定输入：{contents}"));
         }
         "resolved_inputs"
     } else {

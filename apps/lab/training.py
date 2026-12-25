@@ -403,7 +403,7 @@ class Onboarding:
                 except TransientModelError as exc:
                     update()
                     if not learning.state["finished"] and learning.state["used"] >= learning.state["limit"]:
-                        raise Paused("学习轮次已用完，可追加预算后继续") from None
+                        raise learning.turn_limit() from None
                     if record["turns"] > completed:
                         failures = 0
                     if failures == 2:

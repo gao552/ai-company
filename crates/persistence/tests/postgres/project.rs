@@ -405,6 +405,89 @@ async fn project_reporting_controls_kickoff_delegation_and_pinned_inputs() {
         .unwrap();
         let work = db.next_job(staff.id).await.unwrap().unwrap();
         assert_eq!(work.purpose, "execute");
+        let restricted = upload(db, Human(owner), "补充参考").await;
+        db.publish_material(
+            Human(owner),
+            project,
+            Publication {
+                readers: Some(vec![manager.into_uuid()]),
+                ..publish(restricted)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.original(Employee(employee), restricted).await.is_err());
+        let request = |kind: &str| {
+            json!({"action":"request_access","kind":kind,"request":"需要补充参考","progress":"个人草稿"}).to_string()
+        };
+        assert!(action::decision(&work, &request("admin")).is_none());
+        let (out, raw) = action::decision(&work, &request("material")).unwrap();
+        db.checkpoint_session(&work, &step(out, &raw), Some(b"saved"))
+            .await
+            .unwrap();
+        let pending = db.assistance_requests(owner).await.unwrap();
+        assert_eq!(pending[0]["access_kind"], "material");
+        assert!(!pending.to_string().contains("个人草稿"));
+        assert!(db
+            .answer_assistance(owner, work.id, work.steps + 1, true)
+            .await
+            .is_err());
+        let decide_access = |step, approve, material: Option<Uuid>| {
+            serde_json::from_value(json!({
+            "action":"decide_access","job":work.id,"step":step,"approve":approve,
+            "material":material,"note":"已核对申请范围"}))
+            .unwrap()
+        };
+        for (by, n, id) in [
+            (Employee(manager), work.steps + 1, restricted),
+            (Human(owner), work.steps, restricted),
+            (Human(owner), work.steps + 1, Uuid::new_v4()),
+        ] {
+            assert!(db
+                .iteration(by, project, decide_access(n, true, Some(id)))
+                .await
+                .is_err());
+        }
+        assert!(db.original(Employee(employee), restricted).await.is_err());
+        db.iteration(
+            Human(owner),
+            project,
+            decide_access(work.steps + 1, true, Some(restricted)),
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .iteration(
+                Human(owner),
+                project,
+                decide_access(work.steps + 1, true, Some(restricted))
+            )
+            .await
+            .is_err());
+        assert!(db.original(Employee(employee), restricted).await.is_ok());
+        assert!(db.original(Employee(manager), restricted).await.is_ok());
+        let resumed_access = db.next_job(staff.id).await.unwrap().unwrap();
+        assert_eq!(resumed_access.id, work.id);
+        assert_eq!(
+            db.tool_session(&resumed_access).await.unwrap().unwrap(),
+            b"saved"
+        );
+        assert!(resumed_access.progress.contains("已获准阅读"));
+        let (out, raw) = action::decision(&resumed_access, &request("environment")).unwrap();
+        db.checkpoint(&resumed_access, &step(out, &raw))
+            .await
+            .unwrap();
+        db.iteration(
+            Human(owner),
+            project,
+            decide_access(resumed_access.steps + 1, false, None),
+        )
+        .await
+        .unwrap();
+        let work = db.next_job(staff.id).await.unwrap().unwrap();
+        assert!(work.progress.contains("驳回"));
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_records WHERE action IN ('access.request','project.access_decision')
+                    AND NOT after::text LIKE '%个人草稿%'").fetch_one(db.pool()).await.unwrap(),4);
         assert!(db
             .change_project(
                 Human(owner),
@@ -1058,6 +1141,162 @@ async fn revisions_append_impact_issues_and_restoring_an_accepted_stage_are_vers
 }
 
 #[tokio::test]
+async fn owner_repairs_pending_dependencies_without_accepting_upstream() {
+    async fn check(db: &Database) {
+        let (org, root, lead) = setup(db).await;
+        let assignment = Assignment {
+            manager_id: Some(lead),
+            ..root
+        };
+        let (_, manager) = org.hire(profile("部门负责人"), assignment).await.unwrap();
+        let manager = manager.snapshot().id;
+        let (agent, staff) = org.hire(profile("员工"), assignment).await.unwrap();
+        let staff = staff.snapshot().id.into_uuid();
+        let owner = owner(db).await;
+        let actor = Human(owner);
+        let pid = db
+            .create_project(
+                owner,
+                NewProject {
+                    id: Uuid::new_v4(),
+                    name: "交接".into(),
+                    lead: lead.into_uuid(),
+                    members: vec![manager.into_uuid()],
+                },
+            )
+            .await
+            .unwrap();
+        db.change_project(
+            actor,
+            pid,
+            Change::Assign {
+                employee: staff,
+                reports_to: Some(manager.into_uuid()),
+                support_minutes: None,
+            },
+        )
+        .await
+        .unwrap();
+        let [parent, source, target, leaf] = std::array::from_fn(|_| Uuid::new_v4());
+        let brief = json!({"source":{"id":pid,"version":1},"inputs":[{"key":"a","text":"原文"}],"outputs":["result"],"checks":[]});
+        for (id, previous, employee) in [
+            (parent, None, lead.into_uuid()),
+            (source, Some(parent), manager.into_uuid()),
+            (target, Some(parent), manager.into_uuid()),
+            (leaf, Some(target), staff),
+        ] {
+            sqlx::query("INSERT INTO tasks(id,parent_id,human_reviewer,objective,criteria,assignee,state,version,brief,autonomous,project_id)
+                VALUES($1,$2,CASE WHEN $2 IS NULL THEN $3::uuid END,'交付','准确',$4,'working',1,$5,true,$6)")
+                .bind(id).bind(previous).bind(owner.into_uuid()).bind(employee).bind(&brief).bind(pid).execute(db.pool()).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO task_bindings(target,input_name,source,output_name,kind,required_at)
+            VALUES($1,'number',$2,'result','integer','execute')",
+        )
+        .bind(target)
+        .bind(source)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO task_input_transfers(target,input_name,required_at,manager,employee)
+            VALUES($1,'number','execute',$2,$3)",
+        )
+        .bind(leaf)
+        .bind(manager.into_uuid())
+        .bind(staff)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let edge = |task, prerequisite, expected, required| {
+            serde_json::from_value(json!({"action":"dependency",
+            "task_id":task,"prerequisite":prerequisite,"expected":expected,"required":required,"reason":"核对开工条件"})).unwrap()
+        };
+        let replace = |expected, replacement: Value| {
+            serde_json::from_value(json!({"action":"replace_input",
+            "task_id":target,"expected":expected,"input":"number","replacement":replacement,"reason":"由所有者提供"})).unwrap()
+        };
+        let supplied = json!({"type":"owner","value":21});
+        assert!(db
+            .iteration(Employee(lead), pid, replace(1, supplied.clone()))
+            .await
+            .is_err());
+        assert!(db
+            .iteration(actor, pid, edge(source, target, 1, true))
+            .await
+            .is_err());
+        assert!(db
+            .iteration(actor, pid, edge(target, leaf, 1, true))
+            .await
+            .is_err());
+        db.iteration(actor, pid, edge(target, source, 1, true))
+            .await
+            .unwrap();
+        assert!(db
+            .iteration(actor, pid, replace(1, supplied.clone()))
+            .await
+            .is_err());
+        assert!(db
+            .iteration(
+                actor,
+                pid,
+                replace(2, json!({"type":"owner","value":"wrong"}))
+            )
+            .await
+            .is_err());
+        let audit = db
+            .iteration(actor, pid, replace(2, supplied))
+            .await
+            .unwrap();
+        assert_eq!(audit["previous"]["source"], json!(source));
+        assert_eq!(audit["affected"], json!([leaf]));
+        let pending = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM project_waits WHERE task=$1 AND source=$2",
+            )
+            .bind(target)
+            .bind(source)
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+        };
+        assert_eq!(pending().await, 1);
+        db.iteration(actor, pid, edge(target, source, 3, false))
+            .await
+            .unwrap();
+        assert_eq!(pending().await, 0);
+        let binding =
+            json!({"type":"binding","source":source,"output":"result","required_at":"execute"});
+        db.iteration(actor, pid, replace(4, binding)).await.unwrap();
+        assert_eq!(pending().await, 1);
+        db.iteration(actor, pid, replace(5, json!({"type":"owner","value":23})))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT state FROM tasks WHERE id=$1")
+                .bind(source)
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            "working"
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_records WHERE target_id=$1 AND action='project.replace_input'")
+            .bind(pid).fetch_one(db.pool()).await.unwrap(),3);
+        db.advance_deliveries().await.unwrap();
+        let work = db.next_job(agent.id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&work.prompt).unwrap()["resolved_inputs"]["number"],
+            23
+        );
+        assert!(db
+            .iteration(actor, pid, replace(6, json!({"type":"owner","value":24})))
+            .await
+            .is_err());
+    }
+    with_db(check).await;
+}
+
+#[tokio::test]
 async fn folder_membership_is_stable_scoped_and_independent_from_attendance() {
     async fn check(db: &Database) {
         let (org, root, boss) = setup(db).await;
@@ -1280,7 +1519,101 @@ async fn owner_can_recover_only_the_failed_seat_and_limit_only_automatic_dispatc
             .unwrap()
             .iter()
             .any(|j| j["failures"] == 2));
-        db.operations(human, pid, retry(2)).await.unwrap();
+        let pending = |state: &Value| {
+            state["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|job| job["id"] == first.to_string())
+                .unwrap()["recovery"]
+                .clone()
+        };
+        let receipt = pending(&state);
+        assert_eq!(receipt["step"], 2);
+        assert_eq!(receipt["tools"][0]["tool"], "write");
+        assert_eq!(receipt["tools"][0]["outcome"], "interrupted");
+        let confirm = |attempt, note: &str| {
+            Some(ConfirmRecovery {
+                job: first,
+                step: 2,
+                attempt,
+                note: note.into(),
+            })
+        };
+        let attempt: Uuid = serde_json::from_value(receipt["attempt"].clone()).unwrap();
+        assert!(db.operations(human, pid, retry(2)).await.is_err());
+        assert!(db.resume(staff, first).await.is_err());
+        assert!(db
+            .operations(human, pid, confirm(attempt, " "))
+            .await
+            .is_err());
+        assert!(db
+            .operations(human, other, confirm(attempt, "已查"))
+            .await
+            .is_err());
+        db.operations(human, pid, confirm(attempt, "已写入文件"))
+            .await
+            .unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        assert!(job.progress.contains("private error"));
+        assert!(job.progress.contains("已写入文件"));
+        // A crash after a successful receipt has no checkpoint. It must not
+        // replay, even if the previous confirmation named the same step.
+        let crash = db.start_attempt(&job).await.unwrap();
+        let call = Uuid::new_v4();
+        crash
+            .tool_started(call, "shell", chrono::Utc::now())
+            .await
+            .unwrap();
+        crash
+            .tool_finished(call, "ok", Some(0), chrono::Utc::now())
+            .await
+            .unwrap();
+        db.interrupt_unfinished_work().await.unwrap();
+        db.interrupt_unfinished_work().await.unwrap();
+        age_failure(db, first).await;
+        db.advance_deliveries().await.unwrap();
+        assert!(db.automatic_job(person.id).await.unwrap().is_none());
+        let state = db.operations(human, pid, None).await.unwrap();
+        let receipt = pending(&state);
+        assert_eq!(receipt["step"], 3);
+        assert_eq!(receipt["outcome"], "interrupted");
+        assert_eq!(receipt["tools"][0]["outcome"], "ok");
+        assert!(db
+            .operations(human, pid, confirm(attempt, "旧记录"))
+            .await
+            .is_err());
+        let current: Uuid = serde_json::from_value(receipt["attempt"].clone()).unwrap();
+        db.operations(human, pid, confirm(current, "命令已执行"))
+            .await
+            .unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        assert_eq!(job.steps, 2);
+        assert!(job.progress.contains("命令已执行"));
+        assert!(job.progress.contains("已写入文件"));
+        let unsaved = db.start_attempt(&job).await.unwrap();
+        unsaved
+            .tool_started(Uuid::new_v4(), "edit", chrono::Utc::now())
+            .await
+            .unwrap();
+        unsaved.abandon_attempt("checkpoint_error").await.unwrap();
+        assert!(db.automatic_job(person.id).await.unwrap().is_none());
+        let receipt = pending(&db.operations(human, pid, None).await.unwrap());
+        assert_eq!(receipt["outcome"], "checkpoint_error");
+        let current: Uuid = serde_json::from_value(receipt["attempt"].clone()).unwrap();
+        db.operations(human, pid, confirm(current, "编辑未发生"))
+            .await
+            .unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        let read = db.start_attempt(&job).await.unwrap();
+        read.tool_started(Uuid::new_v4(), "read", chrono::Utc::now())
+            .await
+            .unwrap();
+        db.interrupt_unfinished_work().await.unwrap();
+        let job = db.automatic_job(person.id).await.unwrap().unwrap();
+        // An interrupted turn without any tool remains safe to resume.
+        db.start_attempt(&job).await.unwrap();
+        db.interrupt_unfinished_work().await.unwrap();
         let job = db.automatic_job(person.id).await.unwrap().unwrap();
         db.checkpoint(&job, &step(Outcome::Done, "公开意见"))
             .await
