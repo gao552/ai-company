@@ -36,6 +36,8 @@ mod association;
 mod boundary;
 #[path = "runtime/evidence.rs"]
 mod evidence;
+#[path = "runtime/input_review.rs"]
+mod input_review;
 #[path = "runtime/inspection.rs"]
 mod inspection;
 #[path = "runtime/memory_index.rs"]
@@ -346,6 +348,9 @@ impl Settings {
             }
             if actions.contains(&"request_support") {
                 system.push_str(r#" 可向一人或多人请求限时协助 {"action":"request_support","recipients":["同事任职 UUID"],"topic":"对方可见的具体问题","minutes":30,"progress":"本人私有进度"}。minutes 为自行确定的等待分钟数，可附本人有权分享的 materials。回复、婉拒或到期后恢复，结果见 support。协助不改变任务归属。"#);
+            }
+            if actions.contains(&"request_input_review") {
+                system.push_str(input_review::GUIDE);
             }
             if actions.contains(&"decline_support") {
                 let options = if actions.contains(&"check_support")
@@ -1299,7 +1304,9 @@ minutes 仅供了解启动会协调结果。依据正式任务派工，不得把
             db.check_execution(job).await?;
             research::observe(&mut step, observe).await?;
         }
-        if job.purpose == "execute" && step.outcome == Outcome::Done && delivery_keys(job).is_some()
+        if step.outcome == Outcome::Done
+            && ((job.purpose == "execute" && delivery_keys(job).is_some())
+                || input_review::inputs(job).is_some())
         {
             let parsed_session = session
                 .as_deref()

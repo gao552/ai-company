@@ -151,17 +151,34 @@ impl Settings {
         runtime: Option<&dyn AgentRuntime>,
     ) -> Result<()> {
         let scope: Value = serde_json::from_str(&job.prompt).unwrap_or_default();
-        let Some(criteria) = scope["training"]["standards"].as_array() else {
+        let criteria = scope["training"]["standards"]
+            .as_array()
+            .filter(|_| job.purpose == "execute");
+        let accepted = input_review::inputs(job);
+        if criteria.is_none() && accepted.is_none() {
             return Ok(());
-        };
+        }
         let mut delivery: Value = serde_json::from_str(&step.progress)?;
         if delivery["action"] == "block" {
             return Ok(());
         }
-        let outputs = delivery["outputs"]
-            .as_object()
-            .context("missing outputs for assessment")?;
         db.check_execution(job).await?;
+        if job.purpose == "review" && delivery["action"] == "return" {
+            self.review_input_use(job, step, &delivery, &scope, None, runtime)
+                .await;
+            return Ok(());
+        }
+        let outputs = if job.purpose == "review" {
+            &scope["outputs"]
+        } else {
+            &delivery["outputs"]
+        }
+        .as_object()
+        .context("missing outputs for assessment")?;
+        if accepted.is_some_and(|items| input_review::changed_integer(items, outputs)) {
+            input_review::correct(job, step);
+            return Ok(());
+        }
 
         let artifact_store = resolve_artifact_store(session);
         let git_repo = resolve_git_repo(session);
@@ -169,6 +186,16 @@ impl Settings {
             evidence::assessment_bundle(outputs, artifact_store.as_ref(), git_repo.as_ref())
                 .await?;
 
+        if accepted.is_some() {
+            self.review_input_use(job, step, &delivery, &scope, Some(&bundle), runtime)
+                .await;
+            if step.outcome != Outcome::Done {
+                return Ok(());
+            }
+        }
+        let Some(criteria) = criteria else {
+            return Ok(());
+        };
         let input = json!({
             "requirements": scope["work_prompt"],
             "deliverables": scope["delivery_keys"],
